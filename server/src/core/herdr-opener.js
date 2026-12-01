@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { serverConfig } from '../config.js';
 import { buildCodebuddyCliArguments } from './codebuddy-terminal-opener.js';
+import { resolveCodebuddyHerdrCommand } from './codebuddy-cli-resolver.js';
 import { ValidationError } from './errors.js';
 
 /** 调 herdr CLI 并把 JSON 输出解析为对象（herdr 的 workspace 类命令默认输出单行 JSON） */
@@ -399,7 +400,13 @@ export function startCodebuddyTuiInHerdrPane({ herdrExecutable, workspaceId, wor
   }
   const paneId = resolveWorkspacePaneId(resolvedExecutable, workspaceId);
   runCommandInPane(resolvedExecutable, paneId, `cd "${workingDirectoryPath}"`);
-  const tuiCommand = ['codebuddy', ...buildCodebuddyCliArguments({ port, sessionId })].join(' ');
+  // 走 codebuddy-herdr（有则用）：supervisor 会把 hook 状态转成 OSC 7501，herdr 才认成 agent
+  const resolvedCodebuddyCommand = resolveCodebuddyHerdrCommand();
+  // 路径可能带空格，拼进 shell 命令前要加引号（命令名本身不需要）
+  const quotedCodebuddyCommand = /\s/.test(resolvedCodebuddyCommand)
+    ? `"${resolvedCodebuddyCommand}"`
+    : resolvedCodebuddyCommand;
+  const tuiCommand = [quotedCodebuddyCommand, ...buildCodebuddyCliArguments({ port, sessionId })].join(' ');
   runCommandInPane(resolvedExecutable, paneId, tuiCommand);
   return { paneId, command: tuiCommand };
 }

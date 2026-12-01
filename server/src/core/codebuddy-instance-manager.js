@@ -5,7 +5,7 @@ import fsp from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { persistenceManager } from '../storage/persistence-manager.js';
-import { resolveCodebuddyExecutable } from './codebuddy-cli-resolver.js';
+import { resolveCodebuddyExecutable, resolveCodebuddyHerdrCommand } from './codebuddy-cli-resolver.js';
 import { buildCodebuddyCliArguments, listRunningInteractiveSessions } from './codebuddy-terminal-opener.js';
 import { startCommandInHerdrApp } from './herdr-app-opener.js';
 import { openWorkspaceInHerdr, resolveHerdrExecutable, startCodebuddyTuiInHerdrPane } from './herdr-opener.js';
@@ -571,7 +571,8 @@ export async function startCodebuddyInstance(startInput) {
        * 只传参数会让终端把 `--port` 当成命令（CommandNotFoundException）。
        * 且 Windows 下 codebuddy 是 .CMD 包装脚本，不能被 CreateProcess 直接执行，需要 cmd /c。
        */
-      const appLaunchArgumentList = ['cmd', '/c', executablePath, ...appCliArgumentList];
+      // 走 codebuddy-herdr（有则用）：supervisor 把 hook 状态转成 OSC 7501，herdr 才把标签认成 agent
+      const appLaunchArgumentList = ['cmd', '/c', resolveCodebuddyHerdrCommand(), ...appCliArgumentList];
       const appLaunchResult = await startCommandInHerdrApp({
         // codebuddy 跑在 worktree 目录（--resume 按工作目录找会话）
         workingDirectoryPath: tuiWorkingDirectory,

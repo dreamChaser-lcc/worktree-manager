@@ -1,29 +1,11 @@
 import React from 'react';
+import { formatRelativeTime } from '../utils/format-relative-time.js';
 
 /**
  * 终端会话选择弹窗：列出该需求 worktree 下的历史会话，选一个续接，或开新会话。
  * 之所以要选：`codebuddy --resume` 的会话按目录作用域查找，
  * 拿别的目录的 sessionId 续接会报 "No conversation found with session ID"。
  */
-
-/** 时间戳（毫秒，可能是浮点）→ 相对时间文案 */
-function formatRelativeTime(timestampValue) {
-  const milliseconds = Number(timestampValue);
-  if (!Number.isFinite(milliseconds) || milliseconds <= 0) {
-    return '';
-  }
-  const elapsedSeconds = Math.max(0, Math.floor((Date.now() - milliseconds) / 1000));
-  if (elapsedSeconds < 60) {
-    return '刚刚';
-  }
-  if (elapsedSeconds < 3600) {
-    return `${Math.floor(elapsedSeconds / 60)} 分钟前`;
-  }
-  if (elapsedSeconds < 86400) {
-    return `${Math.floor(elapsedSeconds / 3600)} 小时前`;
-  }
-  return `${Math.floor(elapsedSeconds / 86400)} 天前`;
-}
 
 export function CodebuddySessionPickerDialog({
   taskName,

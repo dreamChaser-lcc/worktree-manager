@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { TaskLogPanel } from './TaskLogPanel.jsx';
 import { deriveProjectNameFromPath } from './RequirementTaskForm.jsx';
+import { formatRelativeTime } from '../utils/format-relative-time.js';
 import {
   activateCodebuddyInstance,
   fetchCodebuddyOverview,
@@ -597,6 +598,9 @@ export function RequirementTaskDetailDialog({
                             </span>
                             <span className="codebuddy-session-item-meta">
                               {sessionEntry.isRunning ? '运行中' : `${sessionEntry.messageCount} 条消息`}
+                              {sessionEntry.updatedAt
+                                ? ` · ${formatRelativeTime(sessionEntry.updatedAt)}`
+                                : ''}
                               <span className="codebuddy-session-item-id">
                                 {sessionEntry.id.slice(0, 8)}
                               </span>

@@ -37,6 +37,33 @@ function locateOnPath(commandText) {
   }
 }
 
+/**
+ * 在 herdr 里启动 CodeBuddy 时用的命令名。
+ *
+ * herdr 只把「终端输出里的 OSC 7501」当成 agent 状态，裸 codebuddy 不发这个消息，
+ * 标签就不会被识别成 agent（app/status 都是 null）。本机若装了 herdr 的状态桥接脚本
+ * codebuddy-herdr（supervisor 把 hook 写的状态转成 OSC 7501），优先用它，否则回退 codebuddy。
+ */
+export function resolveCodebuddyHerdrCommand() {
+  // 返回绝对路径而不是命令名：hc 拉起的 shell（powershell）不一定带 ~/bin 到 PATH，
+  // 实测只有 bash/cmd 能解析到命令名，ps 会报 CommandNotFoundException。
+  const locatedCommand = locateOnPath('codebuddy-herdr');
+  if (locatedCommand) {
+    return locatedCommand;
+  }
+  // 从资源管理器/start.bat 起的服务进程，PATH 里没有 ~/bin（实测 where 找不到），
+  // 按 herdr 桥接脚本的安装约定兜底找一次
+  const homeCandidatePath = path.join(
+    os.homedir(),
+    'bin',
+    process.platform === 'win32' ? 'codebuddy-herdr.cmd' : 'codebuddy-herdr'
+  );
+  if (fs.existsSync(homeCandidatePath)) {
+    return homeCandidatePath;
+  }
+  return 'codebuddy';
+}
+
 /** 解析 codebuddy 可执行文件绝对路径；未安装时返回 null */
 export function resolveCodebuddyExecutable() {
   return locateOnPath('codebuddy') || locateOnPath('cbc');
