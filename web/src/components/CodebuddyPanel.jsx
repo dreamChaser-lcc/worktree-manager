@@ -511,6 +511,7 @@ export function CodebuddyPanel() {
             type="button"
             className="codebuddy-notice-close"
             title="关闭提示"
+            aria-label="关闭提示"
             onClick={() => setOverviewError(null)}
           >
             ×
@@ -573,6 +574,7 @@ export function CodebuddyPanel() {
             type="button"
             className="codebuddy-notice-close"
             title="关闭提示"
+            aria-label="关闭提示"
             onClick={() => setNoticeMessage(null)}
           >
             ×

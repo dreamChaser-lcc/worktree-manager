@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { fetchWorktreeHistory, clearWorktreeHistory } from '../api/client.js';
+import { formatDateTimeText } from '../utils/format-date-time.js';
 
-function formatTimeText(isoText) {
-  return isoText ? isoText.replace('T', ' ').slice(0, 19) : '—';
-}
+// 时间格式统一走 Intl，不再手写 ISO 字符串截取
+const formatTimeText = formatDateTimeText;
 
 /** Worktree 创建历史区块：成功/失败均留痕，永久保留 + 手动确认清空 */
 export function CreationHistoryPanel() {

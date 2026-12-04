@@ -87,7 +87,13 @@ export function HelpGuideDialog({ onClose }) {
 
   return (
     <div className="picker-overlay" onClick={onClose}>
-      <div className="picker-dialog help-guide-dialog" onClick={(clickEvent) => clickEvent.stopPropagation()}>
+      <div
+        className="picker-dialog help-guide-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="使用指南"
+        onClick={(clickEvent) => clickEvent.stopPropagation()}
+      >
         <div className="picker-toolbar">
           <span className="picker-current-path">使用指南（按 Esc 或点击遮罩关闭）</span>
           <button type="button" className="button-secondary" onClick={onClose}>

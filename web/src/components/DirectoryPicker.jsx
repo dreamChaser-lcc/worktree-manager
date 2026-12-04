@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { fetchDriveList, fetchDirectoryListing } from '../api/client.js';
+import { useDialogDismiss } from '../utils/useDialogDismiss.js';
 
 /**
  * 目录选择器：只读输入框 + 弹层目录树。
@@ -38,6 +39,9 @@ export function DirectoryPicker({
   const [newSubdirectoryName, setNewSubdirectoryName] = useState('');
   const [directoryFilterText, setDirectoryFilterText] = useState('');
   const initialPathAppliedRef = useRef(false);
+
+  // 弹层通用行为：Esc 关闭 + 打开期间锁页面滚动
+  useDialogDismiss(() => setPickerVisible(false), pickerVisible);
 
   // 打开选择器时预填建议的子目录名（如按项目名/需求名建子目录）
   useEffect(() => {
@@ -134,7 +138,13 @@ export function DirectoryPicker({
 
       {pickerVisible ? (
         <div className="picker-overlay" onClick={() => setPickerVisible(false)}>
-          <div className="picker-dialog" onClick={(clickEvent) => clickEvent.stopPropagation()}>
+          <div
+            className="picker-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="选择目录"
+            onClick={(clickEvent) => clickEvent.stopPropagation()}
+          >
             <div className="picker-toolbar">
               <span className="picker-current-path" title={currentPath || ''}>
                 {currentPath || '请选择驱动器'}

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useDialogDismiss } from '../utils/useDialogDismiss.js';
 
 /**
  * 独立安装选项弹窗：默认按包管理器 install 执行（与原有行为一致），
@@ -18,9 +19,18 @@ export function DependencyInstallDialog({
     ? `${packageManagerName} install`
     : '自动检测（worktree lockfile → 主仓库 lockfile → npm 兜底）';
 
+  // 弹层通用行为：Esc 关闭 + 锁页面滚动
+  useDialogDismiss(onCancel);
+
   return (
     <div className="picker-overlay" onClick={onCancel}>
-      <div className="picker-dialog" onClick={(clickEvent) => clickEvent.stopPropagation()}>
+      <div
+        className="picker-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`独立安装 — ${projectName}`}
+        onClick={(clickEvent) => clickEvent.stopPropagation()}
+      >
         <div className="picker-toolbar">
           <span className="picker-current-path">独立安装 — {projectName}</span>
           <button type="button" className="button-secondary" onClick={onCancel}>

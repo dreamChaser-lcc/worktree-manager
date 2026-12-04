@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { fetchTaskList, fetchTaskDetail, deleteTaskRecord } from '../api/client.js';
 import { usePendingActions } from '../utils/usePendingActions.js';
+import { formatDateTimeText } from '../utils/format-date-time.js';
 
 const TASK_STATUS_LABEL_MAP = {
   running: '执行中',
@@ -23,7 +24,7 @@ function taskBadgeClassName(statusText) {
 }
 
 function formatTimeText(isoText) {
-  return isoText ? isoText.replace('T', ' ').slice(0, 19) : '—';
+  return formatDateTimeText(isoText);
 }
 
 /** 任务记录面板：内存任务 + 持久化历史合并展示，可查看任意任务的完整日志，已结束任务可删除记录 */

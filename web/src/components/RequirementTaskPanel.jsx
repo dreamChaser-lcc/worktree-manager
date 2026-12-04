@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { RequirementTaskForm } from './RequirementTaskForm.jsx';
 import { RequirementTaskDetailDialog } from './RequirementTaskDetailDialog.jsx';
 import { DependencyInstallDialog } from './DependencyInstallDialog.jsx';
-import { TaskActionsRow } from './TaskActionsRow.jsx';
+import { TaskLifecycleTag } from './TaskLifecycleTag.jsx';
 import { usePendingActions } from '../utils/usePendingActions.js';
+import { formatDateTimeText } from '../utils/format-date-time.js';
 import {
   fetchRequirementTaskList,
   updateRequirementTask,
@@ -26,9 +27,8 @@ import {
   reorderRequirementTasks
 } from '../api/client.js';
 
-function formatTimeText(isoText) {
-  return isoText ? isoText.replace('T', ' ').slice(0, 19) : '—';
-}
+// 时间格式统一走 Intl，不再手写 ISO 字符串截取
+const formatTimeText = formatDateTimeText;
 
 /**
  * 需求任务列表 tab：statusKey 与后端 status 查询参数一一对应。
@@ -932,7 +932,7 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
 
       {taskList.length > 0 ? (
         <div className="table-scroll">
-        <table className="record-table">
+        <table className="record-table requirement-task-table">
           <thead>
             <tr>
               <th>需求链接</th>
@@ -962,11 +962,25 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                         复制
                       </button>
                     </div>
-                    {taskEntry.deletedAt ? <span className="badge-status badge-occupied">已删除</span> : null}
-                    {taskEntry.lifecycle === '已发布' ? (
-                    <span className="badge-status badge-main">已发布</span>
-                  ) : null}
-                  {taskEntry.deletedAt ? <span className="badge-status badge-dirty">已删除</span> : null}
+                    {taskEntry.deletedAt ? (
+                      <div className="requirement-status-row">
+                        <span
+                          className="badge-status badge-occupied"
+                          title={`删除于 ${formatTimeText(taskEntry.deletedAt)}${
+                            taskEntry.lifecycleBeforeDelete ? ` · 删除前「${taskEntry.lifecycleBeforeDelete}」` : ''
+                          }`}
+                        >
+                          已删除
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="requirement-status-row">
+                        <TaskLifecycleTag
+                          currentLifecycle={taskEntry.lifecycle}
+                          onSelectLifecycle={(nextLifecycle) => handleSetLifecycle(taskEntry, nextLifecycle)}
+                        />
+                      </div>
+                    )}
                   </td>
                   <td>
                     <div className="branch-name-cell">
@@ -1025,6 +1039,29 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                         </RowActionsMore>
                       ) : (
                         <RowActionsMore>
+                            {activeStatusTab !== 'all' && taskEntry.lifecycle !== '已发布' ? (
+                              <button
+                                type="button"
+                                className="actions-dropdown-item"
+                                disabled={taskList.findIndex((taskEntryItem) => taskEntryItem.id === taskEntry.id) === 0}
+                                onClick={() => handleMoveTask(taskEntry, 'up')}
+                              >
+                                上移
+                              </button>
+                            ) : null}
+                            {activeStatusTab !== 'all' && taskEntry.lifecycle !== '已发布' ? (
+                              <button
+                                type="button"
+                                className="actions-dropdown-item"
+                                disabled={
+                                  taskList.findIndex((taskEntryItem) => taskEntryItem.id === taskEntry.id) ===
+                                  taskList.length - 1
+                                }
+                                onClick={() => handleMoveTask(taskEntry, 'down')}
+                              >
+                                下移
+                              </button>
+                            ) : null}
                             <button
                               type="button"
                               className="actions-dropdown-item"
@@ -1047,18 +1084,8 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                       )}</div>
                   </td>
                 </tr>
-                <TaskActionsRow
-                  taskEntry={taskEntry}
-                  activeStatusTab={activeStatusTab}
-                  canMoveUp={taskList.findIndex((taskEntryItem) => taskEntryItem.id === taskEntry.id) > 0}
-                  canMoveDown={
-                    taskList.findIndex((taskEntryItem) => taskEntryItem.id === taskEntry.id) < taskList.length - 1
-                  }
-                  onMoveUp={() => handleMoveTask(taskEntry, 'up')}
-                  onMoveDown={() => handleMoveTask(taskEntry, 'down')}
-                  onSetLifecycle={(nextLifecycle) => handleSetLifecycle(taskEntry, nextLifecycle)}
-                  onRestore={() => handleRestore(taskEntry)}
-                />
+                {/* 备注行按需渲染：无备注且未在编辑时不占行，避免每条任务固定多一行 */}
+                {taskEntry.reservedContent || remarkEditingTaskId === taskEntry.id ? (
                 <tr className="remark-row">
                   <td colSpan={5}>
                     {remarkEditingTaskId === taskEntry.id ? (
@@ -1102,6 +1129,7 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                             type="button"
                             className="remark-pencil"
                             title="编辑备注"
+                            aria-label="编辑备注"
                             onClick={() => handleStartRemarkEdit(taskEntry)}
                           >
                             <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
@@ -1118,6 +1146,7 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                     )}
                   </td>
                 </tr>
+                ) : null}
               </React.Fragment>
             ))}
           </tbody>

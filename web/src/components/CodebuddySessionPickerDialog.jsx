@@ -1,5 +1,6 @@
 import React from 'react';
 import { formatRelativeTime } from '../utils/format-relative-time.js';
+import { useDialogDismiss } from '../utils/useDialogDismiss.js';
 
 /**
  * 终端会话选择弹窗：列出该需求 worktree 下的历史会话，选一个续接，或开新会话。
@@ -37,10 +38,16 @@ export function CodebuddySessionPickerDialog({
         ? '选择要在 herdr 中打开的会话'
         : '选择要打开的终端会话';
 
+  // 弹层通用行为：Esc 关闭 + 锁页面滚动
+  useDialogDismiss(onClose);
+
   return (
     <div className="picker-overlay" onClick={onClose}>
       <div
         className="picker-dialog codebuddy-session-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={dialogTitle}
         onClick={(clickEvent) => clickEvent.stopPropagation()}
       >
         <div className="picker-toolbar">

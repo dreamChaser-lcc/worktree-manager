@@ -1,0 +1,147 @@
+/* ============================================================
+ * 设计 token：全站唯一色值/字号/间距来源
+ *
+ * 约定：
+ * 1. 除本文件外，任何样式文件不得出现颜色字面量（一律 var(--...)）。
+ * 2. 主题切换只切 <html data-theme="light|dark">，不写第二套组件样式。
+ * 3. 主题偏好存 localStorage（键 worktreeTheme），首屏跟随系统。
+ * ============================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* ── 面与画布 ───────────────────────── */
+  --color-canvas: #fbfbfc;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f7f8fa;
+  --color-surface-sunken: #f0f2f4;
+  --color-hover: #f3f4f6;
+  --color-scrim: rgba(23, 24, 28, 0.45);
+
+  /* ── 描边 ───────────────────────────── */
+  --color-border: #e6e8ec;
+  --color-border-strong: #d4d8de;
+  --color-border-muted: #eff1f4;
+
+  /* ── 文本 ───────────────────────────── */
+  --color-text: #17181c;
+  --color-text-secondary: #5b6472;
+  --color-text-muted: #8b94a3;
+  --color-on-action: #ffffff;
+
+  /* ── 主操作（近黑实心，替代原来的满屏蓝按钮） ── */
+  --color-action: #17181c;
+  --color-action-hover: #2b2d34;
+
+  /* ── 强调（只给链接、当前页签、选中态） ── */
+  --color-accent: #4c5fd5;
+  --color-accent-strong: #3a4bc0;
+  --color-accent-subtle: #eef0fe;
+  --color-accent-border: #b9c1f5;
+  --color-focus-ring: rgba(76, 95, 213, 0.38);
+
+  /* ── 语义状态 ───────────────────────── */
+  --color-success: #0f7b5f;
+  --color-success-subtle: #e8f6f1;
+  --color-success-border: #b3e0d2;
+
+  --color-warning: #b45309;
+  --color-warning-subtle: #fef6e7;
+  --color-warning-border: #f6d9a8;
+
+  --color-danger: #b42318;
+  --color-danger-subtle: #fdf1f0;
+  --color-danger-border: #f3c0bb;
+
+  --color-caution: #8a5a00;
+  --color-caution-subtle: #fdf6e3;
+  --color-caution-border: #efd9a4;
+
+  --color-neutral: #6b7280;
+  --color-neutral-subtle: #f3f4f6;
+  --color-neutral-border: #e0e3e8;
+
+  /* ── 代码 / 终端块 ──────────────────── */
+  --color-code-bg: #16181c;
+  --color-code-text: #c9d1d9;
+
+  /* ── 阴影（克制的两级：浮层 + 极细描边） ── */
+  --shadow-hairline: 0 0 0 1px rgba(23, 24, 28, 0.06);
+  --shadow-pop: 0 8px 24px rgba(23, 24, 28, 0.12), 0 1px 2px rgba(23, 24, 28, 0.08);
+
+  /* ── 字体 ───────────────────────────── */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
+  --font-size-xs: 12px;
+  --font-size-sm: 13px;
+  --font-size-md: 15px;
+  --font-size-lg: 20px;
+  --line-height: 1.5;
+
+  /* ── 圆角 / 间距 ────────────────────── */
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-pill: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+}
+
+/* 暗色主题：同形变量，只换值 */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-canvas: #16181c;
+  --color-surface: #1c1f24;
+  --color-surface-subtle: #191c21;
+  --color-surface-sunken: #22262c;
+  --color-hover: #24282f;
+  --color-scrim: rgba(0, 0, 0, 0.62);
+
+  --color-border: #2a2f36;
+  --color-border-strong: #363c45;
+  --color-border-muted: #23272d;
+
+  --color-text: #e6e8ec;
+  --color-text-secondary: #9aa3b0;
+  --color-text-muted: #6f7887;
+  --color-on-action: #16181c;
+
+  --color-action: #e6e8ec;
+  --color-action-hover: #ffffff;
+
+  --color-accent: #8b9bff;
+  --color-accent-strong: #a7b3ff;
+  --color-accent-subtle: #232a45;
+  --color-accent-border: #3b4a86;
+  --color-focus-ring: rgba(139, 155, 255, 0.45);
+
+  --color-success: #4bc9a5;
+  --color-success-subtle: #14302a;
+  --color-success-border: #2b5a4d;
+
+  --color-warning: #e8a15c;
+  --color-warning-subtle: #382a18;
+  --color-warning-border: #63482a;
+
+  --color-danger: #f2756b;
+  --color-danger-subtle: #3a1f1e;
+  --color-danger-border: #6b3230;
+
+  --color-caution: #e0b357;
+  --color-caution-subtle: #342a14;
+  --color-caution-border: #5c4a22;
+
+  --color-neutral: #9aa3b0;
+  --color-neutral-subtle: #24282f;
+  --color-neutral-border: #333941;
+
+  --color-code-bg: #101216;
+  --color-code-text: #c9d1d9;
+
+  --shadow-hairline: 0 0 0 1px rgba(0, 0, 0, 0.5);
+  --shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.55), 0 1px 2px rgba(0, 0, 0, 0.4);
+}

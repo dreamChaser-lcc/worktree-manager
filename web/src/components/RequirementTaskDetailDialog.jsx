@@ -3,6 +3,7 @@ import { TaskLogPanel } from './TaskLogPanel.jsx';
 import { SearchableSelect } from './SearchableSelect.jsx';
 import { deriveProjectNameFromPath } from './RequirementTaskForm.jsx';
 import { formatRelativeTime } from '../utils/format-relative-time.js';
+import { useDialogDismiss } from '../utils/useDialogDismiss.js';
 import {
   activateCodebuddyInstance,
   fetchCodebuddyOverview,
@@ -148,6 +149,9 @@ export function RequirementTaskDetailDialog({
   const [lifecyclePending, setLifecyclePending] = useState(false);
   // 提 MR 浮层：只拼 GitLab 新建页链接并交浏览器打开，不调 API、不存 token
   const [mergeRequestPanel, setMergeRequestPanel] = useState(null);
+
+  // 弹层通用行为：Esc 关闭 + 锁页面滚动
+  useDialogDismiss(onClose);
 
   // ===== CodeBuddy 实例（一个需求一个实例，入口在这个弹窗里） =====
   const [codebuddyInstance, setCodebuddyInstance] = useState(null);
@@ -389,7 +393,13 @@ export function RequirementTaskDetailDialog({
 
   return (
     <div className="picker-overlay" onClick={onClose}>
-      <div className="picker-dialog requirement-detail-dialog" onClick={(clickEvent) => clickEvent.stopPropagation()}>
+      <div
+        className="picker-dialog requirement-detail-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="需求明细"
+        onClick={(clickEvent) => clickEvent.stopPropagation()}
+      >
         <div className="picker-toolbar">
           <span className="picker-current-path">
             需求明细 — {requirementTask.requirementName || requirementTask.branchName}
