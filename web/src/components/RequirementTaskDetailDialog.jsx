@@ -392,9 +392,9 @@ export function RequirementTaskDetailDialog({
   }
 
   return (
-    <div className="picker-overlay" onClick={onClose}>
+    <div className="side-panel-overlay" onClick={onClose}>
       <div
-        className="picker-dialog requirement-detail-dialog"
+        className="picker-dialog requirement-detail-dialog side-panel-dialog"
         role="dialog"
         aria-modal="true"
         aria-label="需求明细"

@@ -17,6 +17,8 @@
   --color-surface-sunken: #f0f2f4;
   --color-hover: #f3f4f6;
   --color-scrim: rgba(23, 24, 28, 0.45);
+  /* 抽屉遮罩：只压暗一点，列表仍然可读 */
+  --color-scrim-soft: rgba(23, 24, 28, 0.18);
 
   /* ── 描边 ───────────────────────────── */
   --color-border: #e6e8ec;
@@ -100,6 +102,7 @@
   --color-surface-sunken: #22262c;
   --color-hover: #24282f;
   --color-scrim: rgba(0, 0, 0, 0.62);
+  --color-scrim-soft: rgba(0, 0, 0, 0.45);
 
   --color-border: #2a2f36;
   --color-border-strong: #363c45;

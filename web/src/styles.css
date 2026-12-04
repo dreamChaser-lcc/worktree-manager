@@ -2812,6 +2812,10 @@ body {
     animation-duration: 2s;
   }
 
+  .side-panel-dialog {
+    animation: none;
+  }
+
   .button-primary,
   .button-secondary,
   .button-ghost,
@@ -2820,5 +2824,43 @@ body {
   .stage-tag,
   .app-nav-item {
     transition: none;
+  }
+}
+
+/* ── 右侧抽屉：长内容不再居中遮挡整页 ─────────── */
+.side-panel-overlay {
+  position: fixed;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 60;
+  display: flex;
+  justify-content: flex-end;
+  background-color: var(--color-scrim-soft);
+}
+
+.side-panel-dialog {
+  width: 560px;
+  max-width: 92vw;
+  height: 100vh;
+  max-height: 100vh;
+  border-color: var(--color-border);
+  border-style: solid;
+  border-width: 0 0 0 1px;
+  border-radius: 0;
+  box-shadow: -16px 0 40px rgba(0, 0, 0, 0.14);
+  animation: side-panel-slide-in 160ms ease-out;
+}
+
+@keyframes side-panel-slide-in {
+  from {
+    transform: translateX(32px);
+    opacity: 0.5;
+  }
+
+  to {
+    transform: translateX(0);
+    opacity: 1;
   }
 }
