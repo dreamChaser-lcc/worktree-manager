@@ -564,7 +564,7 @@ export function RequirementTaskDetailDialog({
                 </button>
                 <button
                   type="button"
-                  className="button-secondary"
+                  className="button-ghost"
                   title="关闭该需求在 herdr app 里的 space（space 内的终端会一并结束）"
                   disabled={pathActionPending.isPending(`herdr-app-close:${requirementTask.workspaceFilePath}`)}
                   onClick={async () => {
@@ -589,7 +589,7 @@ export function RequirementTaskDetailDialog({
                 </button>
                 <button
                   type="button"
-                  className="button-secondary"
+                  className="button-ghost"
                   title="关闭该需求在 herdr 里的工作区（终端内运行的进程会一并结束）"
                   disabled={pathActionPending.isPending(`herdr-close:${requirementTask.workspaceFilePath}`)}
                   onClick={async () => {

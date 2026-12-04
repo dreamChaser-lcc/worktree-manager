@@ -2067,3 +2067,92 @@
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
 }
+
+/* ── 明细抽屉：单滚动区 + 分区节奏 ─────────── */
+/* 原来拆成两个 flex 子滚动区，各自压缩导致内容挤在一起；改为整抽屉一个滚动区 */
+.requirement-detail-dialog {
+  padding: 0;
+  overflow-y: auto;
+}
+
+.requirement-detail-dialog .picker-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 14px 20px;
+  margin-bottom: 0;
+  background-color: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.requirement-detail-body {
+  flex: 0 0 auto;
+  min-height: auto;
+  padding: 0 20px;
+  overflow: visible;
+}
+
+.requirement-detail-body:last-child {
+  padding-bottom: 24px;
+}
+
+/* 分区标题：与内容拉开距离，形成可扫读的段落 */
+.requirement-detail-body > .form-label {
+  display: block;
+  margin: 24px 0 10px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.requirement-detail-body > .form-label:first-child {
+  margin-top: 20px;
+}
+
+/* 抽屉内路径：等宽 + 最多两行，避免长路径把版面撑开 */
+.requirement-detail-body .settings-current-path {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+  word-break: break-all;
+}
+
+/* 操作按钮成组时统一小一号，减少"按钮墙"的压迫感 */
+.requirement-detail-body .cell-actions > button {
+  padding: 4px 10px;
+  font-size: var(--font-size-xs);
+}
+
+.requirement-detail-body .cell-actions {
+  margin-top: 10px;
+}
+
+/* 关联项目卡片：加大内边距，卡片之间留白 */
+.requirement-detail-body .project-detail-card {
+  padding: 14px;
+  margin-bottom: 12px;
+  border-color: var(--color-border-muted);
+  background-color: var(--color-surface-subtle);
+}
+
+.requirement-detail-body .project-detail-header {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.requirement-detail-body .project-detail-line {
+  margin-bottom: 8px;
+}
+
+.requirement-detail-body .detail-line-label {
+  width: 64px;
+  font-weight: 500;
+  font-size: var(--font-size-xs);
+}
+
+.requirement-detail-body .detail-line-value {
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
