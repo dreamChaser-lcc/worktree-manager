@@ -131,6 +131,10 @@ export function WorktreeListPanel({ repoPath, onRepoPathChange, recentRepoList, 
 
   return (
     <div>
+      <header className="page-header">
+        <h2 className="page-title">Worktree 管理</h2>
+        <p className="page-subtitle">查看、刷新与清理当前主仓库下的所有 worktree</p>
+      </header>
       <RecentRepoBar repoPath={repoPath} recentRepoList={recentRepoList} onRepoPathChange={onRepoPathChange} />
       <DirectoryPicker
         label="选择主仓库"

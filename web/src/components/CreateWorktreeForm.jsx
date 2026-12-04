@@ -132,6 +132,10 @@ export function CreateWorktreeForm({
 
   return (
     <div>
+      <header className="page-header">
+        <h2 className="page-title">创建 Worktree</h2>
+        <p className="page-subtitle">选择主仓库与分支，按依赖策略创建独立的开发目录</p>
+      </header>
       <RecentRepoBar repoPath={repoPath} recentRepoList={recentRepoList} onRepoPathChange={(selectedPath) => {
         onRepoPathChange(selectedPath);
         resetResult();

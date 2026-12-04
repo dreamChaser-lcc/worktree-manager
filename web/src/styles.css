@@ -2864,3 +2864,21 @@ body {
     opacity: 1;
   }
 }
+
+/* ── 页面标题区：内容区顶部统一节奏 ─────────── */
+.page-header {
+  margin-bottom: 16px;
+}
+
+.page-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.page-subtitle {
+  margin: 4px 0 0;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+}

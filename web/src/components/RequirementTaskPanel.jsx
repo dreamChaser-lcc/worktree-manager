@@ -775,6 +775,10 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
 
   return (
     <div>
+      <header className="page-header">
+        <h2 className="page-title">需求任务</h2>
+        <p className="page-subtitle">按生命周期跟踪需求分支，点「查看」在右侧打开明细</p>
+      </header>
       <div className="status-tab-row">
           {REQUIREMENT_STATUS_TAB_LIST.map((statusTabItem) => (
             <button

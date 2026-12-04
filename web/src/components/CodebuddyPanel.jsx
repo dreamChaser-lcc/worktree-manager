@@ -504,6 +504,10 @@ export function CodebuddyPanel() {
 
   return (
     <div className="codebuddy-workbench">
+      <header className="page-header">
+        <h2 className="page-title">CodeBuddy</h2>
+        <p className="page-subtitle">每个需求一个实例，左侧选任务，右侧开会话与终端</p>
+      </header>
       {overviewError ? (
         <div className="alert-error codebuddy-notice-bar">
           <span className="codebuddy-notice-text">{overviewError}</span>

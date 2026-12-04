@@ -189,6 +189,10 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
 
   return (
     <div>
+      <header className="page-header">
+        <h2 className="page-title">设置</h2>
+        <p className="page-subtitle">项目存放目录、工作区文件目录与主题偏好</p>
+      </header>
       <div className="form-row">
         <label className="form-label">当前数据目录</label>
         <div className="settings-current-path">{currentDataDirectory || '（未初始化）'}</div>

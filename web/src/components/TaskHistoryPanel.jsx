@@ -89,6 +89,10 @@ export function TaskHistoryPanel() {
 
   return (
     <div>
+      <header className="page-header">
+        <h2 className="page-title">任务记录</h2>
+        <p className="page-subtitle">内存任务与历史记录合并展示，可查看任意任务的完整日志</p>
+      </header>
       <div className="list-toolbar">
         <button
           type="button"
