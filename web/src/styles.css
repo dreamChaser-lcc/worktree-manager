@@ -999,11 +999,10 @@
   color: var(--color-text-muted);
 }
 
-/* 需求明细弹窗：列表「查看」以弹窗展示工作区文件与关联 worktree（替代原行内展开） */
+/* 需求明细弹窗：列表「查看」以抽屉展示工作区文件与关联 worktree（替代原行内展开）
+   尺寸与定位统一由 components.css 的 .side-panel-dialog 决定，这里不再覆盖宽高 */
 .requirement-detail-dialog {
-  width: 900px;
-  max-width: 94%;
-  max-height: 88vh;
+  align-items: stretch;
 }
 
 .requirement-detail-body {
@@ -2010,3 +2009,61 @@
   margin-bottom: 4px;
 }
 
+
+/* worktree 表：固定列宽，路径列吃剩余空间，操作列不贴容器边 */
+.worktree-table {
+  table-layout: fixed;
+}
+
+.worktree-table th:nth-child(1) {
+  width: 34%;
+}
+
+.worktree-table th:nth-child(2) {
+  width: 22%;
+}
+
+.worktree-table th:nth-child(3) {
+  width: 10%;
+}
+
+.worktree-table th:nth-child(4) {
+  width: 14%;
+}
+
+.worktree-table th:nth-child(5) {
+  width: 20%;
+}
+
+.worktree-table td {
+  overflow: hidden;
+}
+
+.worktree-table td:last-child {
+  padding-right: 12px;
+  white-space: nowrap;
+}
+
+.worktree-table .cell-path {
+  max-width: none;
+}
+
+/* 状态徽标与操作按钮都不折行，避免单字竖排 */
+.worktree-table .badge-main,
+.worktree-table .badge-clean,
+.worktree-table .badge-dirty,
+.worktree-table .badge-occupied,
+.worktree-table .badge-status,
+.worktree-table td button {
+  white-space: nowrap;
+}
+
+/* 分支与 HEAD 是机器标识符：等宽 + 单行省略，避免半截字符串 */
+.worktree-table td:nth-child(2),
+.worktree-table td:nth-child(3) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
