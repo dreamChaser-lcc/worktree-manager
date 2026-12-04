@@ -7,6 +7,7 @@ import { TaskHistoryPanel } from './components/TaskHistoryPanel.jsx';
 import { CreationHistoryPanel } from './components/CreationHistoryPanel.jsx';
 import { SettingsPanel } from './components/SettingsPanel.jsx';
 import { HelpGuideDialog } from './components/HelpGuideDialog.jsx';
+import { AppSidebar } from './components/AppSidebar.jsx';
 import { fetchRecentRepositories, fetchSettings } from './api/client.js';
 import {
   THEME_DARK,
@@ -33,6 +34,8 @@ export function App() {
   const [helpDialogVisible, setHelpDialogVisible] = useState(false);
   // 主题：默认跟随系统，手动切换后记住选择
   const [theme, setTheme] = useState(() => resolveInitialTheme());
+  // 侧栏折叠：仅在 ≥1100px 时生效，窄窗口由媒体查询强制折叠
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   useEffect(() => {
     applyThemeToDocument(theme);
@@ -77,111 +80,62 @@ export function App() {
   }, []);
 
   return (
-    <div className={activeTab === 'codebuddy' ? 'app-shell app-shell-wide' : 'app-shell'}>
-      <header className="app-header">
-        <h1 className="app-title">Worktree 管理器</h1>
-        <span className={serverReady ? 'server-badge server-badge-online' : 'server-badge server-badge-offline'}>
-          {serverReady ? '服务已连接' : '服务未连接'}
-        </span>
-        <span className="app-header-spacer" />
-        <button
-          type="button"
-          className="button-ghost theme-toggle-button"
-          onClick={handleToggleTheme}
-          title={theme === THEME_DARK ? '当前为暗色主题，点击切到浅色' : '当前为浅色主题，点击切到暗色'}
-        >
-          {theme === THEME_DARK ? '浅色' : '暗色'}
-        </button>
-        <button
-          type="button"
-          className="button-secondary help-entry-button"
-          onClick={() => setHelpDialogVisible(true)}
-        >
-          使用指南
-        </button>
-      </header>
-      <nav className="app-tabs">
-        <button
-          type="button"
-          className={activeTab === 'requirements' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setActiveTab('requirements')}
-        >
-          需求任务
-        </button>
-        <button
-          type="button"
-          className={activeTab === 'codebuddy' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setActiveTab('codebuddy')}
-        >
-          CodeBuddy
-        </button>
-        <button
-          type="button"
-          className={activeTab === 'task-records' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setActiveTab('task-records')}
-        >
-          任务记录
-        </button>
-        <button
-          type="button"
-          className={activeTab === 'create' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setActiveTab('create')}
-        >
-          创建 Worktree
-        </button>
-        <button
-          type="button"
-          className={activeTab === 'manage' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setActiveTab('manage')}
-        >
-          Worktree 管理
-        </button>
-        <button
-          type="button"
-          className={activeTab === 'settings' ? 'tab-button tab-button-active' : 'tab-button'}
-          onClick={() => setActiveTab('settings')}
-        >
-          设置
-        </button>
-      </nav>
-      <main className="app-main">
-        {activeTab === 'create' ? (
-          <CreateWorktreeForm
-            repoPath={repoPath}
-            onRepoPathChange={setRepoPath}
-            recentRepoList={recentRepoList}
-            initialBrowsePath={projectDirectory}
-            workspaceDirectory={workspaceDirectory}
-            workspaceLayoutEnabled={workspaceLayoutEnabled}
-          />
-        ) : null}
-        {activeTab === 'manage' ? (
-          <div>
-            <WorktreeListPanel
+    <div className={sidebarCollapsed ? 'app-frame app-frame-collapsed' : 'app-frame'}>
+      <AppSidebar
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        repoPath={repoPath}
+        recentRepoList={recentRepoList}
+        onRepoPathChange={setRepoPath}
+        serverReady={serverReady}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+        onOpenHelp={() => setHelpDialogVisible(true)}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((currentValue) => !currentValue)}
+      />
+      <div className="app-content">
+        {/* 侧栏承载品牌，主内容区保留页面主标题，避免无 h1 */}
+        <h1 className="app-visually-hidden">Worktree 管理器</h1>
+        <main className="app-main">
+          {activeTab === 'create' ? (
+            <CreateWorktreeForm
               repoPath={repoPath}
               onRepoPathChange={setRepoPath}
               recentRepoList={recentRepoList}
               initialBrowsePath={projectDirectory}
+              workspaceDirectory={workspaceDirectory}
+              workspaceLayoutEnabled={workspaceLayoutEnabled}
             />
-            <CreationHistoryPanel />
-          </div>
-        ) : null}
-        {activeTab === 'requirements' ? (
-          <RequirementTaskPanel
-            initialBrowsePath={projectDirectory}
-            workspaceDirectory={workspaceDirectory}
-            workspaceLayoutEnabled={workspaceLayoutEnabled}
-          />
-        ) : null}
-        {activeTab === 'settings' ? (
-          <SettingsPanel
-            onProjectDirectoryChange={setProjectDirectory}
-            onWorkspaceLayoutChange={setWorkspaceLayoutEnabled}
-          />
-        ) : null}
-        {activeTab === 'codebuddy' ? <CodebuddyPanel /> : null}
-        {activeTab === 'task-records' ? <TaskHistoryPanel /> : null}
-      </main>
+          ) : null}
+          {activeTab === 'manage' ? (
+            <div>
+              <WorktreeListPanel
+                repoPath={repoPath}
+                onRepoPathChange={setRepoPath}
+                recentRepoList={recentRepoList}
+                initialBrowsePath={projectDirectory}
+              />
+              <CreationHistoryPanel />
+            </div>
+          ) : null}
+          {activeTab === 'requirements' ? (
+            <RequirementTaskPanel
+              initialBrowsePath={projectDirectory}
+              workspaceDirectory={workspaceDirectory}
+              workspaceLayoutEnabled={workspaceLayoutEnabled}
+            />
+          ) : null}
+          {activeTab === 'settings' ? (
+            <SettingsPanel
+              onProjectDirectoryChange={setProjectDirectory}
+              onWorkspaceLayoutChange={setWorkspaceLayoutEnabled}
+            />
+          ) : null}
+          {activeTab === 'codebuddy' ? <CodebuddyPanel /> : null}
+          {activeTab === 'task-records' ? <TaskHistoryPanel /> : null}
+        </main>
+      </div>
       {helpDialogVisible ? <HelpGuideDialog onClose={() => setHelpDialogVisible(false)} /> : null}
     </div>
   );
