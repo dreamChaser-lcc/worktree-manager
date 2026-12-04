@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { TaskLogPanel } from './TaskLogPanel.jsx';
+import { SearchableSelect } from './SearchableSelect.jsx';
 import { deriveProjectNameFromPath } from './RequirementTaskForm.jsx';
 import { formatRelativeTime } from '../utils/format-relative-time.js';
 import {
@@ -9,6 +10,13 @@ import {
   startCodebuddyInstance,
   stopCodebuddyInstance
 } from '../api/codebuddy-client.js';
+import { fetchBranchOverview, fetchDefaultBaseRef } from '../api/client.js';
+import {
+  buildGitLabMergeRequestUrl,
+  buildMergeRequestTitle,
+  isUnsupportedPlatformWebUrl,
+  UNSUPPORTED_PLATFORM_MESSAGE
+} from '../utils/gitlab-merge-request.js';
 
 /** 路径宽松比较（斜杠/大小写不敏感），用于匹配 worktree 清单条目 */
 function isSameLoosePath(firstPath, secondPath) {
@@ -75,6 +83,33 @@ function renderBranchLocationInfo(locateEntry, projectEntry, requirementBranchNa
 }
 
 /**
+ * 「提 MR」按钮的悬停提示：说明当前项目为什么能提 / 不能提。
+ */
+function getMergeRequestButtonHint(locateEntry, sourceBranchName) {
+  if (!locateEntry) {
+    return '正在查询仓库地址';
+  }
+  if (!locateEntry.gitWebUrl) {
+    return '该项目没有可用的远程仓库地址';
+  }
+  if (isUnsupportedPlatformWebUrl(locateEntry.gitWebUrl)) {
+    return UNSUPPORTED_PLATFORM_MESSAGE;
+  }
+  return `打开 GitLab 新建合并请求页：${sourceBranchName}`;
+}
+
+/** 「提 MR」浮层里目标分支下拉的占位文案 */
+function getTargetBranchPlaceholder(mergeRequestPanel) {
+  if (mergeRequestPanel.pending) {
+    return '加载中...';
+  }
+  if (mergeRequestPanel.targetBranchList.length === 0) {
+    return '无可用远程分支';
+  }
+  return '请选择目标分支';
+}
+
+/**
  * 需求明细弹窗：以弹窗形式集中展示工作区文件、涉及项目与关联 worktree、
  * 依赖状态与分支位置、独立安装日志；数据与动作由父组件（需求任务面板）注入。
  */
@@ -111,6 +146,8 @@ export function RequirementTaskDetailDialog({
   // 生命周期切换的结果提示与请求中状态
   const [lifecycleNotice, setLifecycleNotice] = useState(null);
   const [lifecyclePending, setLifecyclePending] = useState(false);
+  // 提 MR 浮层：只拼 GitLab 新建页链接并交浏览器打开，不调 API、不存 token
+  const [mergeRequestPanel, setMergeRequestPanel] = useState(null);
 
   // ===== CodeBuddy 实例（一个需求一个实例，入口在这个弹窗里） =====
   const [codebuddyInstance, setCodebuddyInstance] = useState(null);
@@ -263,6 +300,91 @@ export function RequirementTaskDetailDialog({
     } finally {
       setCodebuddyPending('');
     }
+  }
+
+  /**
+   * 打开「提 MR」浮层：按该项目的远程分支拉出可选合并目标分支，默认选中远程默认分支；
+   * 没有远程地址或不属于 GitLab 时直接在浮层里说明原因。
+   */
+  async function handleOpenMergeRequestPanel(projectIndex, projectEntry, locateEntry) {
+    const repositoryWebUrl = (locateEntry && locateEntry.gitWebUrl) || null;
+    const webUrlUnsupported = isUnsupportedPlatformWebUrl(repositoryWebUrl);
+    const shouldLoadBranchList = Boolean(repositoryWebUrl) && !webUrlUnsupported;
+    setMergeRequestPanel({
+      projectIndex,
+      projectName: projectEntry.projectName || '',
+      repoPath: projectEntry.repoPath || '',
+      repositoryWebUrl,
+      sourceBranch: requirementTask.branchName || '',
+      targetBranchList: [],
+      targetBranch: '',
+      pending: shouldLoadBranchList,
+      errorText: null,
+      unsupported: webUrlUnsupported,
+      missingWebUrl: !repositoryWebUrl
+    });
+    if (!shouldLoadBranchList) {
+      return;
+    }
+
+    try {
+      const [branchOverview, defaultBase] = await Promise.all([
+        fetchBranchOverview(projectEntry.repoPath),
+        fetchDefaultBaseRef(projectEntry.repoPath)
+      ]);
+      const preferredRemoteName = (defaultBase && defaultBase.remoteName) || 'origin';
+      const remoteBranchPrefix = `${preferredRemoteName}/`;
+      const targetBranchList = Array.from(
+        new Set(
+          (branchOverview.remoteBranches || [])
+            .filter((remoteBranchName) => remoteBranchName.startsWith(remoteBranchPrefix))
+            .map((remoteBranchName) => remoteBranchName.slice(remoteBranchPrefix.length))
+            .filter(Boolean)
+        )
+      );
+      const defaultBaseRef = (defaultBase && defaultBase.baseRef) || '';
+      const detectedTargetBranch = defaultBaseRef.startsWith(remoteBranchPrefix)
+        ? defaultBaseRef.slice(remoteBranchPrefix.length)
+        : targetBranchList[0] || '';
+
+      setMergeRequestPanel((previousPanel) =>
+        previousPanel && previousPanel.projectIndex === projectIndex
+          ? {
+              ...previousPanel,
+              pending: false,
+              targetBranchList,
+              targetBranch: detectedTargetBranch,
+              errorText: targetBranchList.length === 0 ? '该仓库没有可用的远程分支，无法确定合并目标' : null
+            }
+          : previousPanel
+      );
+    } catch (branchLoadError) {
+      setMergeRequestPanel((previousPanel) =>
+        previousPanel && previousPanel.projectIndex === projectIndex
+          ? { ...previousPanel, pending: false, errorText: branchLoadError.message }
+          : previousPanel
+      );
+    }
+  }
+
+  /** 按浮层当前选择打开 GitLab 新建合并请求页（标题已按 From 源分支 into 目标分支 预填） */
+  function handleConfirmMergeRequest() {
+    if (!mergeRequestPanel) {
+      return;
+    }
+    const mergeRequestUrl = buildGitLabMergeRequestUrl({
+      repositoryWebUrl: mergeRequestPanel.repositoryWebUrl,
+      sourceBranch: mergeRequestPanel.sourceBranch,
+      targetBranch: mergeRequestPanel.targetBranch
+    });
+    if (!mergeRequestUrl) {
+      setMergeRequestPanel((previousPanel) =>
+        previousPanel ? { ...previousPanel, errorText: '缺少仓库地址或分支信息，无法生成合并请求链接' } : previousPanel
+      );
+      return;
+    }
+    window.open(mergeRequestUrl, '_blank', 'noopener');
+    setMergeRequestPanel(null);
   }
 
   return (
@@ -753,6 +875,19 @@ export function RequirementTaskDetailDialog({
                           '显示'
                         )}
                       </button>
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={
+                          !locateEntry ||
+                          !locateEntry.gitWebUrl ||
+                          isUnsupportedPlatformWebUrl(locateEntry.gitWebUrl)
+                        }
+                        title={getMergeRequestButtonHint(locateEntry, requirementTask.branchName)}
+                        onClick={() => handleOpenMergeRequestPanel(projectIndex, projectEntry, locateEntry)}
+                      >
+                        提 MR
+                      </button>
                     </>
                   ) : null}
                 </div>
@@ -903,6 +1038,82 @@ export function RequirementTaskDetailDialog({
             );
           })}
         </div>
+
+        {mergeRequestPanel ? (
+          <div
+            className="herdr-confirm-overlay"
+            onClick={(clickEvent) => {
+              clickEvent.stopPropagation();
+              setMergeRequestPanel(null);
+            }}
+          >
+            <div className="herdr-confirm-dialog" onClick={(clickEvent) => clickEvent.stopPropagation()}>
+              <div className="herdr-confirm-title">提 MR — {mergeRequestPanel.projectName || '未命名项目'}</div>
+              {mergeRequestPanel.missingWebUrl ? (
+                <p className="herdr-confirm-text">该项目没有可用的远程仓库地址，无法生成合并请求链接。</p>
+              ) : mergeRequestPanel.unsupported ? (
+                <p className="herdr-confirm-text">{UNSUPPORTED_PLATFORM_MESSAGE}。</p>
+              ) : (
+                <>
+                  <p className="herdr-confirm-text">
+                    会打开 GitLab 的新建合并请求页，源分支、目标分支和标题都已预填；在页面上确认后点「创建合并请求」即可。
+                  </p>
+                  <div className="project-detail-line">
+                    <span className="detail-line-label">源分支</span>
+                    <span className="detail-line-value">{mergeRequestPanel.sourceBranch}</span>
+                  </div>
+                  <div className="project-detail-line">
+                    <span className="detail-line-label">目标分支</span>
+                    <span className="detail-line-value">
+                      <SearchableSelect
+                        value={mergeRequestPanel.targetBranch}
+                        onChange={(nextTargetBranch) =>
+                          setMergeRequestPanel((previousPanel) =>
+                            previousPanel ? { ...previousPanel, targetBranch: nextTargetBranch } : previousPanel
+                          )
+                        }
+                        placeholder={getTargetBranchPlaceholder(mergeRequestPanel)}
+                        filterPlaceholder="输入筛选目标分支..."
+                        emptyText="无匹配分支"
+                        disabled={mergeRequestPanel.pending || mergeRequestPanel.targetBranchList.length === 0}
+                        options={mergeRequestPanel.targetBranchList.map((targetBranchName) => ({
+                          value: targetBranchName,
+                          label: targetBranchName
+                        }))}
+                      />
+                    </span>
+                  </div>
+                  <div className="project-detail-line">
+                    <span className="detail-line-label">标题</span>
+                    <span className="detail-line-value">
+                      {mergeRequestPanel.targetBranch
+                        ? buildMergeRequestTitle(mergeRequestPanel.sourceBranch, mergeRequestPanel.targetBranch)
+                        : '—'}
+                    </span>
+                  </div>
+                  {mergeRequestPanel.errorText ? (
+                    <div className="alert-error">{mergeRequestPanel.errorText}</div>
+                  ) : null}
+                </>
+              )}
+              <div className="herdr-confirm-actions">
+                <button type="button" className="button-secondary" onClick={() => setMergeRequestPanel(null)}>
+                  取消
+                </button>
+                {!mergeRequestPanel.missingWebUrl && !mergeRequestPanel.unsupported ? (
+                  <button
+                    type="button"
+                    className="button-primary"
+                    disabled={mergeRequestPanel.pending || !mergeRequestPanel.targetBranch}
+                    onClick={handleConfirmMergeRequest}
+                  >
+                    打开 GitLab 创建页
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : null}
 
         {confirmHerdrStart ? (
           <div
