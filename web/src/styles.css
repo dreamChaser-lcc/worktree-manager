@@ -1164,6 +1164,13 @@ textarea:focus-visible,
   color: var(--color-text-muted);
 }
 
+/* 已删除徽标：走中性灰，不用警示色，避免和「占用/冲突」混淆 */
+.badge-deleted {
+  background-color: var(--color-neutral-subtle);
+  color: var(--color-neutral);
+  border: 1px solid var(--color-neutral-border);
+}
+
 /* 需求列表备注行：收起/展开均显示，占整行，支持就地编辑 */
 .remark-row td {
   background-color: var(--color-surface-subtle);

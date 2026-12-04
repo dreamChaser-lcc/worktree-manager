@@ -965,7 +965,7 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                     {taskEntry.deletedAt ? (
                       <div className="requirement-status-row">
                         <span
-                          className="badge-status badge-occupied"
+                          className="badge-status badge-deleted"
                           title={`删除于 ${formatTimeText(taskEntry.deletedAt)}${
                             taskEntry.lifecycleBeforeDelete ? ` · 删除前「${taskEntry.lifecycleBeforeDelete}」` : ''
                           }`}
