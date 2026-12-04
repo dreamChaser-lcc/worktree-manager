@@ -1,5 +1,4 @@
 import React from 'react';
-import { RecentRepoBar } from './RecentRepoBar.jsx';
 import { THEME_DARK } from '../utils/theme.js';
 
 /** 侧栏图标：统一 16×16、1.4 描边、currentColor，不引入图标库 */
@@ -74,18 +73,16 @@ const NAV_ITEM_LIST = [
 ];
 
 /**
- * 左侧导航栏：全局唯一入口。
+ * 左侧导航栏：只承载导航与全局开关。
  *
  * - 页签从顶部横排迁到这里，消灭「顶部页签 + 页内状态页签」的双层导航；
- * - 最近主仓库切换提到顶部，所有页面共用同一份 repoPath；
+ * - 主仓库上下文只在「创建 Worktree / Worktree 管理」两页生效，
+ *   因此不在侧栏展示，避免在其他页签上变成无效控件；
  * - 底部承载服务状态、主题切换与使用指南入口。
  */
 export function AppSidebar({
   activeTab,
   onTabChange,
-  repoPath,
-  recentRepoList,
-  onRepoPathChange,
   serverReady,
   theme,
   onToggleTheme,
@@ -101,18 +98,6 @@ export function AppSidebar({
         </span>
         <span className="app-sidebar-text app-sidebar-brand-text">Worktree 管理器</span>
       </div>
-
-      {/* 主仓库上下文全局唯一入口，页内不再重复出现 */}
-      {recentRepoList && recentRepoList.length > 0 ? (
-        <div className="app-sidebar-repo">
-          <span className="app-sidebar-text app-sidebar-section-label">主仓库</span>
-          <RecentRepoBar
-            repoPath={repoPath}
-            recentRepoList={recentRepoList}
-            onRepoPathChange={onRepoPathChange}
-          />
-        </div>
-      ) : null}
 
       <nav className="app-sidebar-nav" aria-label="主导航">
         {NAV_ITEM_LIST.map((navItem) => {

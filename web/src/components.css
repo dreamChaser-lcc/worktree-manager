@@ -106,24 +106,6 @@ body {
   white-space: nowrap;
 }
 
-.app-sidebar-repo {
-  padding: 0 2px 12px;
-  margin-bottom: 10px;
-  border-bottom: 1px solid var(--color-border);
-}
-
-.app-sidebar-section-label {
-  display: block;
-  margin-bottom: 6px;
-  font-size: var(--font-size-xs);
-  color: var(--color-text-muted);
-}
-
-/* 侧栏里已经用「主仓库」小标题分组，去掉 RecentRepoBar 自带标签 */
-.app-sidebar-repo .recent-repo-bar .form-label {
-  display: none;
-}
-
 .app-sidebar-nav {
   display: flex;
   flex-direction: column;
@@ -229,10 +211,6 @@ body {
   justify-content: center;
   padding-left: 0;
   padding-right: 0;
-}
-
-.app-sidebar-collapsed .app-sidebar-repo {
-  display: none;
 }
 
 .app-sidebar-collapsed .app-nav-item {
@@ -748,10 +726,6 @@ body {
     justify-content: center;
     padding-left: 0;
     padding-right: 0;
-  }
-
-  .app-sidebar-repo {
-    display: none;
   }
 
   .app-nav-item {

@@ -84,9 +84,6 @@ export function App() {
       <AppSidebar
         activeTab={activeTab}
         onTabChange={setActiveTab}
-        repoPath={repoPath}
-        recentRepoList={recentRepoList}
-        onRepoPathChange={setRepoPath}
         serverReady={serverReady}
         theme={theme}
         onToggleTheme={handleToggleTheme}
