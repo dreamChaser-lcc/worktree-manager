@@ -949,11 +949,84 @@ body {
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   background-color: var(--color-surface);
+  /* 顶部标题与页签固定，只有下面的正文滚动；高度与左侧列表的 72vh 对齐 */
+  max-height: 72vh;
+  overflow: hidden;
 }
 
 .flowkit-docs-task-title {
   margin: 0;
   font-size: var(--font-size-lg);
+}
+
+.flowkit-docs-document {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.flowkit-docs-document-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.flowkit-docs-document-body {
+  display: flex;
+  align-items: stretch;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.flowkit-docs-outline {
+  flex: 0 0 200px;
+  min-height: 0;
+  overflow-y: auto;
+  padding-left: 12px;
+  border-left: 1px solid var(--color-border-muted);
+}
+
+.flowkit-docs-outline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 2px 0;
+  list-style: none;
+}
+
+.flowkit-docs-outline-item {
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+  text-align: left;
+  word-break: break-word;
+  cursor: pointer;
+}
+
+.flowkit-docs-outline-item:hover {
+  background-color: var(--color-hover);
+  color: var(--color-text);
+}
+
+.flowkit-docs-outline-item-level-2 {
+  padding-left: 14px;
+}
+
+.flowkit-docs-outline-item-level-3 {
+  padding-left: 24px;
+}
+
+.flowkit-docs-outline-item-level-4 {
+  padding-left: 34px;
 }
 
 .flowkit-docs-document-bar {
@@ -978,6 +1051,10 @@ body {
   line-height: 1.7;
   color: var(--color-text);
   word-break: break-word;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
 }
 
 .flowkit-markdown h1,

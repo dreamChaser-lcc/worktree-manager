@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { marked } from 'marked';
 import {
   fetchFlowkitFile,
@@ -83,6 +83,9 @@ export function FlowkitDocsPanel() {
   const [currentRelativePath, setCurrentRelativePath] = useState('');
   const [contentError, setContentError] = useState(null);
   const [openError, setOpenError] = useState(null);
+  const articleElementRef = useRef(null);
+  const [outlineItemList, setOutlineItemList] = useState([]);
+  const [outlineVisible, setOutlineVisible] = useState(true);
   const pending = usePendingActions();
 
   async function refreshOverview() {
@@ -120,6 +123,33 @@ export function FlowkitDocsPanel() {
     () => (documentContent ? marked.parse(documentContent) : ''),
     [documentContent]
   );
+
+  // 正文渲染后给标题补锚点并生成右侧目录；文档没有标题时不显示目录
+  useEffect(() => {
+    const articleElement = articleElementRef.current;
+    if (!articleElement) {
+      setOutlineItemList([]);
+      return;
+    }
+    const headingElementList = Array.from(articleElement.querySelectorAll('h1, h2, h3, h4'));
+    const nextOutlineItemList = headingElementList.map((headingElement, headingIndex) => {
+      const headingId = `flowkit-heading-${headingIndex}`;
+      headingElement.id = headingId;
+      return {
+        id: headingId,
+        level: Number(headingElement.tagName.slice(1)),
+        text: headingElement.textContent || ''
+      };
+    });
+    setOutlineItemList(nextOutlineItemList);
+  }, [renderedDocumentHtml]);
+
+  /** 点目录项：在正文滚动容器里定位到对应标题 */
+  function handleOutlineItemClick(headingId) {
+    const headingElement = document.getElementById(headingId);
+    if (!headingElement) return;
+    headingElement.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 
   async function loadDocument(relativePath, documentKey) {
     setContentError(null);
@@ -378,19 +408,52 @@ export function FlowkitDocsPanel() {
               <div className="flowkit-docs-document">
                 <div className="flowkit-docs-document-bar">
                   <span className="flowkit-docs-document-path">{currentRelativePath}</span>
-                  <button
-                    type="button"
-                    className="button-ghost"
-                    onClick={handleOpenInEditor}
-                    disabled={pending.isPending('flowkit-open-editor')}
-                  >
-                    {pending.isPending('flowkit-open-editor') ? '打开中…' : '在编辑器中打开'}
-                  </button>
+                  <div className="flowkit-docs-document-actions">
+                    {outlineItemList.length > 0 ? (
+                      <button
+                        type="button"
+                        className="button-ghost"
+                        onClick={() => setOutlineVisible(!outlineVisible)}
+                        aria-pressed={outlineVisible}
+                      >
+                        {outlineVisible ? '隐藏目录' : '显示目录'}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="button-ghost"
+                      onClick={handleOpenInEditor}
+                      disabled={pending.isPending('flowkit-open-editor')}
+                    >
+                      {pending.isPending('flowkit-open-editor') ? '打开中…' : '在编辑器中打开'}
+                    </button>
+                  </div>
                 </div>
-                <article
-                  className="flowkit-markdown"
-                  dangerouslySetInnerHTML={{ __html: renderedDocumentHtml }}
-                />
+                <div className="flowkit-docs-document-body">
+                  <article
+                    ref={articleElementRef}
+                    className="flowkit-markdown"
+                    dangerouslySetInnerHTML={{ __html: renderedDocumentHtml }}
+                  />
+                  {outlineVisible && outlineItemList.length > 0 ? (
+                    <aside className="flowkit-docs-outline" aria-label="文档目录">
+                      <ul className="flowkit-docs-outline-list">
+                        {outlineItemList.map((outlineItem) => (
+                          <li key={outlineItem.id}>
+                            <button
+                              type="button"
+                              className={`flowkit-docs-outline-item flowkit-docs-outline-item-level-${outlineItem.level}`}
+                              onClick={() => handleOutlineItemClick(outlineItem.id)}
+                              title={outlineItem.text}
+                            >
+                              {outlineItem.text}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </aside>
+                  ) : null}
+                </div>
               </div>
             ) : null}
           </section>
