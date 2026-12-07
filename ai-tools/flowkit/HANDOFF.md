@@ -76,7 +76,7 @@ P0 登记输入 → P1 需求分析与调研 → P2 方案 → G1 → P3 开发 
 
 - 初始化时**选择一次**任务目录，之后不改；换位置必须用户明确同意并 `--force`。
 - 默认建议：worktree-manager 数据目录下 `flowkit/`（当前本机是 `D:\softwares\worktree-manager\flowkit`）。
-- **用户本机的实际位置**：`D:\project\lcc-github\worktree-manager\flowkit-records`（用户第一次使用时自选，2026-12-04 从 `flowkit` 改名为 `flowkit-records`，与记录仓库同名）。已改造成主仓库的子模块，远程是记录仓库 `git@github.com:dreamChaser-lcc/flowkit-records.git`（私有），见 3.17。
+- **用户本机的实际位置**：`D:\project\lcc-github\worktree-manager\flowkit-records`（用户第一次使用时自选，2026-12-04 从 `flowkit` 改名为 `flowkit-records`，与记录仓库同名）。已改造成主仓库的子模块，远程是记录仓库 `git@github.com:dreamChaser-lcc/flowkit-records.git`（私有），见 3.16。
 - 平台未启动时建议 `~/.flowkit/workspace`。
 - 位置指针：`~/.flowkit/config.json`。
 - 任务目录结构：`tasks/<任务ID>/{task.json,input.md,plan.md,测试用例与自测结果.md,verification.md,knowledge-draft.md}`，以及所有任务共用的 `knowledge/`（见 3.14）。
@@ -176,6 +176,16 @@ P0 登记输入 → P1 需求分析与调研 → P2 方案 → G1 → P3 开发 
 - 安全：路径前缀校验 + `lstat` 判断存在 + `realpath` 二次校验（解析失败也拒绝）；单文件超过 2 MB 不返回。Markdown 用 `marked` 渲染，样式用平台现有 CSS 变量。
 - flowkit 侧只改文档（`task-layout.md`、`USAGE.md`），流程规则没动；平台侧新增路由、测试、页面组件、菜单项和一个前端依赖。
 
+### 3.17 缺陷修复（2026-12-06 确认）
+
+- 入口：新增命令 skill `fk-fix`（`/fk-fix`），其余三个命令共用；`task.json` 新增 `taskType`（requirement / bug）与 `bugSeverity`（致命 / 严重 / 一般 / 轻微），都由脚本写入。
+- 缺陷信息优先从 TAPD 拉取并抄成“缺陷快照”，bug 任务的 `input.md` 由 `templates/input-bug.md` 生成；TAPD MCP 不可用时手工录入。MCP 只是工具，规则不依赖它。
+- 七阶段骨架不变：P1 换成“复现与定位”，必须先复现留证据；P2 必须写回归范围（简单缺陷可写“无回归影响”+理由；涉及共用组件、接口字段、布局样式的至少 1 条 `R` 组回归用例）；P5 必须走通复现路径 + 回归用例；P6 生成 `修复说明.md`。
+- **归属判定（用户重点要求）**：只依据四类证据（接口、渲染、报错、数据）。简单缺陷可只说明依据；复杂或判不出来必须自己实测取证（Playwright 独立实例、接口请求、控制台），至少试过三类验证仍判不出才转清单。**每次进 P2 前都要用户确认归属**（用户 Q15 选 B）；不确定就停在 P1，清单写进 `input.md` 的“归属判定与待确认清单”。
+- 硬规则：归属未定或判定为后端时，**禁止任何防御性兼容改动**（前端兜底/过滤/吞异常、后端放宽校验/改默认值），P4 审查列为阻断项。判定为后端默认不改后端代码，只交付证据与建议修法；用户明确给出后端路径并要求一起改时才动。G2 仍要用户接受“本次不修、只交付证据”。
+- 缺陷等级影响默认验收等级：致命、严重默认 L2，一般、轻微默认 L1，改动落在共用组件、布局、样式上一律 L2。
+- `修复说明.md` 只在 P6 生成，不自动写 TAPD；用户确认后才回写评论或状态。
+
 ## 4. 当前实现
 
 ```
@@ -186,7 +196,7 @@ ai-tools/flowkit/
 ├── VERSION.md / CHANGELOG.md                  版本记录
 ├── skills/
 │   ├── flowkit/                               路由：判断阶段、调度、读规则
-│   ├── fk-start/  fk-status/  fk-next/  fk-done/
+│   ├── fk-start/  fk-fix/  fk-status/  fk-next/  fk-done/
 ├── agents/
 │   ├── flowkit-analyst.md                          调研，只读
 │   ├── flowkit-implementer.md                      开发
@@ -195,6 +205,7 @@ ai-tools/flowkit/
 │   ├── cross-cutting.md                       硬规则
 │   ├── phases.md                              七阶段细则
 │   ├── task-layout.md                         任务目录、状态字段、全部命令
+│   ├── bug-fix.md                             缺陷修复：复现、归属判定、后端边界、禁止防御性兼容
 │   ├── project-profile.md                     项目画像规范
 │   ├── platform-link.md                       平台关联/快照/手工路径
 │   ├── figma.md                               Figma 硬门控
@@ -202,8 +213,8 @@ ai-tools/flowkit/
 │   ├── code-review.md                         代码审查清单、严重程度、修复流程
 │   └── knowledge.md                           知识库：结构、读法、候选入库流程
 ├── profiles/_template.md                      项目画像模板（实际画像在任务目录的 knowledge/profiles/）
-├── templates/{input,plan,测试用例与自测结果,verification,knowledge-draft}.md   任务文件模板
-└── scripts/flowkit.mjs                        零依赖状态脚本（create 生成 5 个任务文件，status 返回文件路径和 knowledgeDir）
+├── templates/{input,input-bug,plan,测试用例与自测结果,verification,knowledge-draft,修复说明}.md   任务文件模板
+└── scripts/flowkit.mjs                        零依赖状态脚本（create 按任务类型选输入模板，status 返回类型、等级、文件路径和 knowledgeDir）
 ```
 
 仓库根曾有（2026-12-04 核对时磁盘上已不存在，只剩暂存区里的旧记录；不是 flowkit 改动删除的，恢复与否待用户决定）：
@@ -277,6 +288,14 @@ ai-tools/flowkit/
 - 改名时 `git mv flowkit` 被系统拒绝（目录被占用，根目录下其他目录可以改名），改用逐个搬子项、删空旧目录；`.git` 目录、`tasks/`、`knowledge/` 全部保留，内部仓库历史完整。
 - `git ls-remote` 因无交互凭据做不了；GitHub API 查 `flowkit-records` 返回 404（私有或未建），**用户需确认它已建好并设为私有**，推送由用户执行。
 
+### 第六轮（缺陷修复）
+
+2026-12-06：
+
+- **脚本**（临时目录，已清理）：`create --type bug --severity 严重` 生成缺陷模板的 `input.md`（含“缺陷快照”），`task.json` 写入 `taskType: bug`、`bugSeverity: 严重`；`set bugSeverity 一般` 生效；非法等级、给需求任务设等级、`--type requirement` 带 `--severity` 都被拒（`UNKNOWN_BUG_SEVERITY` / `SEVERITY_REQUIRES_BUG_TASK`）；`status` 返回 `taskType`/`bugSeverity`，`list` 每条带类型与等级。
+- **平台**：任务列表与详情接口返回 `taskType`、`bugSeverity`；页面显示“需求”或“缺陷 · 等级”；10 条接口用例通过；`web` 构建通过。
+- 尚未在真实缺陷任务里跑过：TAPD 拉取快照、复现取证、归属确认门、修复说明生成。
+
 ### 尚未验证
 
 - `/plugin marketplace add` + `/plugin install` 的实际安装（斜杠命令需要你在 IDE 里执行）。
@@ -306,6 +325,8 @@ ai-tools/flowkit/
 14. **经验和画像只写任务目录的 `knowledge/`**，不写插件目录（部署时会丢），角色 agent 只列候选、不直接入库。
 15. **记录是子模块**：`flowkit/` 的 git 操作（提交、推送、切分支）全由用户手动做，flowkit 不碰；改主仓库的 `.gitmodules` 或子模块指针前先问用户。
 16. **文档页的读取接口只有 GET**：唯一的 POST 是“在编辑器中打开”，新增接口时保持这个边界，路径校验不能省。
+17. **缺陷归属没确认不改代码**：不要放宽这条，也不要把防御性兼容改动当成“顺手优化”；P4 审查按阻断处理（见 3.17、`references/bug-fix.md`）。
+18. **bug 任务的输入模板是 `input-bug.md`**，任务目录里文件名仍是 `input.md`；换模板时改脚本的 `TASK_TEMPLATE_OVERRIDE_MAP`。
 
 ## 7. 下一步建议
 
@@ -316,7 +337,8 @@ ai-tools/flowkit/
    插件市场清单恢复后，才可以用 `/plugin marketplace add` + `/plugin install flowkit@worktree-manager-marketplace`。
 2. **重启平台服务**再看“需求文档”页（新路由要重启才生效）：确认菜单出现、任务列表与知识库能打开、编辑器打开按钮可用。前端产物已经重新构建过（`web/dist`）。
 3. 跑一个真实任务，重点看四件事：任何阶段的提问是不是统一格式；P1 有没有读知识库并汇报；P5 有没有把测试账号记进用例文档；P6 有没有逐条问沉淀。
-4. 角色是否注册成功尚未验证：重启后看角色列表里有没有 `flowkit-analyst`、`flowkit-implementer`、`flowkit-reviewer`。
+4. 跑一个真实缺陷任务（`/fk-fix`），重点看：TAPD 快照是否完整、复现证据是否留了、归属有没有在进方案前问你确认、判不出来时是否停在 P1 给清单、P6 有没有生成 `修复说明.md`。
+5. 角色是否注册成功尚未验证：重启后看角色列表里有没有 `flowkit-analyst`、`flowkit-implementer`、`flowkit-reviewer`。
 5. 把记录仓库推上去：先确认 `flowkit-records` 已建好并设为私有，再在 `flowkit/` 里 `git push -u origin main`；之后主仓库里子模块指针才指向一个远程存在的提交。
 6. 第二版再加 Bug 修复/TAPD 分支和接口定义生成分支，规则从零写。
 7. 提交前检查 `git status`：新增 `ai-tools/flowkit/` 与文档页相关文件、修改了 `ai-tools/install.mjs` 和 `web/package.json`；`flowkit` 已是子模块（gitlink）；暂存区里可能还有已经不存在的旧文件（`skills/flowkit-*`、`references/lessons.md`），需要重新 add。

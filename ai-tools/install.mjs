@@ -42,7 +42,7 @@ const deployFlowkitOnly = flagSet.has('--deploy-flowkit-only');
 
 const flowkitPluginSourceDirectory = path.join(aiToolsDirectory, 'flowkit');
 const flowkitSkillSourceDirectory = path.join(aiToolsDirectory, 'flowkit', 'skills');
-const flowkitSkillNameList = ['flowkit', 'fk-start', 'fk-status', 'fk-next', 'fk-done'];
+const flowkitSkillNameList = ['flowkit', 'fk-start', 'fk-fix', 'fk-status', 'fk-next', 'fk-done'];
 const flowkitAgentNameList = ['flowkit-analyst', 'flowkit-implementer', 'flowkit-reviewer'];
 /** skill 和角色文件里引用插件目录的变量，部署时替换成实际的副本目录 */
 const flowkitPluginRootToken = '${CLAUDE_PLUGIN_ROOT}';

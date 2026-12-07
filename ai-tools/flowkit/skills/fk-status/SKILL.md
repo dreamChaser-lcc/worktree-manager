@@ -17,6 +17,7 @@ description: flowkit 命令：查看任务进度并在当前阶段继续工作�
 
 运行 `status <任务ID>`，用几句话告诉用户：
 
+- 任务类型与等级：需求任务写“需求”；缺陷任务写“缺陷 · 等级”（`taskType` / `bugSeverity`）。
 - 当前阶段和它是什么。
 - 还差哪个确认（`nextStep.requiredGate`）。
 - 下一步要做什么。

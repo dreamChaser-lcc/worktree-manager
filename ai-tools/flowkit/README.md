@@ -13,6 +13,7 @@
 
 - **流程通用**：规则不绑定任何项目；项目差异写在各自的项目画像里。
 - **需求先问清**：需求分析阶段用 `grilling` 逐轮向用户提问，结论记进任务输入，再去调研。
+- **缺陷先定归属**：缺陷任务先复现取证，判定【前端】/【后端】并由你确认后才改代码；归属不明不改、不做防御性兼容。
 - **提问格式统一**：任何阶段向用户提问都是同一种格式，编号的问题加推荐答案，回“是”就接受。
 - **知识库**：任务目录下的 `knowledge/` 所有任务共用，先参考再沉淀；入库前逐条向用户确认。
 - **断点续做**：每个任务有独立的状态文件，换会话、换 agent 都能接着做。
@@ -37,12 +38,12 @@ node ai-tools/install.mjs --deploy-flowkit-only
 它做三件事：
 
 - 把整个插件复制到 `%USERPROFILE%\.codebuddy\flowkit\`。脚本、规则、模板都在里面，仓库移动或删除不影响已装的 flowkit。
-- 把 5 个 skill 复制到 `%USERPROFILE%\.codebuddy\skills\`。
+- 把 6 个 skill 复制到 `%USERPROFILE%\.codebuddy\skills\`。
 - 把 3 个角色（`flowkit-analyst`、`flowkit-implementer`、`flowkit-reviewer`）复制到 `%USERPROFILE%\.codebuddy\agents\`。
 
 skill 和角色文件里的插件目录变量会被替换成第一件事里的副本目录，所以不需要再手工告诉 AI 脚本在哪。
 
-重启 CodeBuddy 验证：技能列表里应能看到 `flowkit`、`fk-start`、`fk-status`、`fk-next`、`fk-done`（`fk` 是 flowkit 的缩写）；角色列表里应能看到上面三个角色。
+重启 CodeBuddy 验证：技能列表里应能看到 `flowkit`、`fk-start`、`fk-fix`、`fk-status`、`fk-next`、`fk-done`（`fk` 是 flowkit 的缩写）；角色列表里应能看到上面三个角色。
 
 想连同 worktree-manager 的 skill 和 MCP 配置一起部署，去掉 `-only`：`node ai-tools/install.mjs --deploy-flowkit`。
 
@@ -75,7 +76,8 @@ skill 和角色文件里的插件目录变量会被替换成第一件事里的�
 
 | 命令 | 作用 |
 | --- | --- |
-| `/fk-start <任务ID> "<标题>"` | 开始一个任务 |
+| `/fk-start <任务ID> "<标题>"` | 开始一个需求任务 |
+| `/fk-fix <缺陷ID或链接> "<标题>"` | 开始一个缺陷修复任务 |
 | `/fk-status` | 查看进度，并在当前阶段继续 |
 | `/fk-next` | 推进到下一阶段 |
 | `/fk-done` | 收尾 |
@@ -138,9 +140,9 @@ ai-tools/flowkit/
 ├── plugin.json                 插件清单
 ├── skills/
 │   ├── flowkit/                流程入口：判断从哪里开始、按阶段执行
-│   ├── fk-start/  fk-status/  fk-next/  fk-done/  四个命令（fk 是 flowkit 的缩写）
+│   ├── fk-start/  fk-fix/  fk-status/  fk-next/  fk-done/  五个命令（fk 是 flowkit 的缩写）
 ├── agents/                     flowkit-analyst、flowkit-implementer、flowkit-reviewer
-├── references/                 流程规则、任务目录、验收分级与用例、代码审查、知识库、Figma、平台关联
+├── references/                 流程规则、任务目录、验收分级与用例、代码审查、缺陷修复、知识库、Figma、平台关联
 ├── templates/                  任务的输入、方案、测试用例与自测结果、自检记录、知识库候选模板
 ├── profiles/_template.md       项目画像模板（实际画像放在任务目录的知识库里）
 └── scripts/flowkit.mjs         状态脚本：初始化、建任务、关联需求、门控、推进、知识库骨架

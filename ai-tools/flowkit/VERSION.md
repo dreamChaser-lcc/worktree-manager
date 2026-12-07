@@ -9,12 +9,13 @@
 - 任何阶段向用户提问都用统一格式（编号的问题加推荐答案），编号在一次对话内连续。
 - 知识库：任务目录下所有任务共用的 `knowledge/`，收项目画像、通用经验、验收环境和测试账号；任务中记候选，沉淀阶段逐条向用户确认后入库。
 - 两处用户确认：方案确认后才能开发，验收确认后才能收尾。
-- 四个命令：`/fk-start`、`/fk-status`、`/fk-next`、`/fk-done`（入口 skill 是 `flowkit`）。
+- 缺陷修复：`/fk-fix` 开始，缺陷分四档（致命/严重/一般/轻微）；P1 先复现取证，判定前端还是后端并由用户确认后才改代码；归属不明停在 P1 列待确认清单，禁止防御性兼容；修完生成 `修复说明.md`。
+- 五个命令：`/fk-start`、`/fk-fix`、`/fk-status`、`/fk-next`、`/fk-done`（入口 skill 是 `flowkit`）。
 - 三个角色：`flowkit-analyst`、`flowkit-implementer`、`flowkit-reviewer`。
 - 验收分级 L0 / L1 / L2；L2 默认用 Playwright MCP，复杂任务经用户同意后可用 ego。
 - 每个任务都有一份 `测试用例与自测结果.md`：方案阶段写用例并随方案确认，每条用例的结果和证据回填到同一份文档。
 - 代码审查：开发完按固定清单审查，阻断问题修完才进验收。
 - 任务可关联 worktree-manager 平台需求并保存快照；平台需求删除后任务记录仍可读。
-- 安装方式：用安装脚本 `node ai-tools/install.mjs --deploy-flowkit-only`，一条命令部署完整副本、5 个 skill 和 3 个角色。
+- 安装方式：用安装脚本 `node ai-tools/install.mjs --deploy-flowkit-only`，一条命令部署完整副本、6 个 skill 和 3 个角色。
 
-暂不包含：Bug 修复分支、接口定义生成分支、hooks 强制拦截、单元测试、e2e 脚本、推送用例到 TAPD。
+暂不包含：接口定义生成分支、hooks 强制拦截、单元测试、e2e 脚本、自动推送用例或评论到 TAPD。

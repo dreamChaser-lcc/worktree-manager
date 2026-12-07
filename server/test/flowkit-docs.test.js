@@ -47,6 +47,8 @@ beforeAll(async () => {
     {
       id: 'T-20261204-sample',
       title: '示例任务',
+      taskType: 'bug',
+      bugSeverity: '严重',
       phase: 'P2-plan',
       verifyLevel: 'L2',
       gates: { g1: false, g2: false },
@@ -100,6 +102,10 @@ describe('flowkit 文档接口', () => {
     expect(status).toBe(200);
     expect(body.initialized).toBe(true);
     expect(body.taskList.map((taskItem) => taskItem.id)).toEqual(['T-20261205-newer', 'T-20261204-sample']);
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261204-sample').taskType).toBe('bug');
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261204-sample').bugSeverity).toBe('严重');
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261205-newer').taskType).toBe('requirement');
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261205-newer').bugSeverity).toBe(null);
     expect(body.knowledge.profileNameList).toEqual(['sample-project']);
     expect(body.knowledge.lessonCategoryList).toEqual(['布局与样式']);
   });

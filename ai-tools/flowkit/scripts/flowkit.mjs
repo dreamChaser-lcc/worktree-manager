@@ -5,13 +5,14 @@
  * 任务状态只通过本脚本修改，AI 不手改 task.json。
  *
  *   node flowkit.mjs init [--dir <目录>] [--force]
- *   node flowkit.mjs create <任务ID> --title "<标题>" [--requirement <需求名或平台任务ID>] [--repos <json文件>]
+ *   node flowkit.mjs create <任务ID> --title "<标题>" [--type requirement|bug] [--severity <等级>] [--requirement <需求名或平台任务ID>] [--repos <json文件>]
  *   node flowkit.mjs link <任务ID> --requirement <需求名或平台任务ID>
  *   node flowkit.mjs status [<任务ID>]
  *   node flowkit.mjs list
  *   node flowkit.mjs advance <任务ID> [--to <阶段>]
  *   node flowkit.mjs gate <任务ID> <g1|g2> --confirm
  *   node flowkit.mjs set <任务ID> verifyLevel <L0|L1|L2>
+ *   node flowkit.mjs set <任务ID> bugSeverity <致命|严重|一般|轻微>
  *   node flowkit.mjs set <任务ID> repos <json文件>
  *   node flowkit.mjs refresh <任务ID>
  *
@@ -52,6 +53,10 @@ const GATE_REQUIRED_TO_ENTER = {
   'P6-wrapup': 'g2',
 };
 const VERIFY_LEVEL_LIST = ['L0', 'L1', 'L2'];
+/** 任务类型：需求开发 / 缺陷修复 */
+const TASK_TYPE_LIST = ['requirement', 'bug'];
+/** 缺陷严重程度，只用于 bug 任务 */
+const BUG_SEVERITY_LIST = ['致命', '严重', '一般', '轻微'];
 const DONE_PHASE = 'done';
 /** 建任务时从 templates/ 复制的任务文件；status 按这份清单返回文件路径 */
 const TASK_FILE_NAME_MAP = {
@@ -60,6 +65,10 @@ const TASK_FILE_NAME_MAP = {
   cases: '测试用例与自测结果.md',
   verification: 'verification.md',
   knowledgeDraft: 'knowledge-draft.md',
+};
+/** 按任务类型替换模板来源：bug 任务的 input.md 用缺陷专用模板生成，文件名保持不变 */
+const TASK_TEMPLATE_OVERRIDE_MAP = {
+  bug: { input: 'input-bug.md' },
 };
 /** 知识库的通用经验类别，建骨架时登记到 INDEX.md；新增类别由 AI 在任务中登记 */
 const KNOWLEDGE_LESSON_CATEGORY_LIST = ['布局与样式', '组件与定位', '接口与灰度', '验证'];
@@ -355,11 +364,13 @@ async function attachRequirement(taskObject, requirementQuery) {
   return { linked: true, requirement: requirementSnapshot, repos: taskObject.repos };
 }
 
-function copyTemplateFiles(taskDirectory) {
-  for (const templateName of Object.values(TASK_FILE_NAME_MAP)) {
+function copyTemplateFiles(taskDirectory, taskType) {
+  const templateOverrideMap = TASK_TEMPLATE_OVERRIDE_MAP[taskType] || {};
+  for (const [fileKey, fileName] of Object.entries(TASK_FILE_NAME_MAP)) {
+    const templateName = templateOverrideMap[fileKey] || fileName;
     const templatePath = path.join(templateDirectory, templateName);
     if (!fs.existsSync(templatePath)) continue;
-    fs.copyFileSync(templatePath, path.join(taskDirectory, templateName));
+    fs.copyFileSync(templatePath, path.join(taskDirectory, fileName));
   }
 }
 
@@ -379,17 +390,33 @@ async function handleCreate({ values }, workspaceDir) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
     fail('任务ID只能包含字母、数字、点、下划线、连字符', { code: 'INVALID_TASK_ID', taskId });
   }
+  const taskType = String(values.get('type') || 'requirement').toLowerCase();
+  if (!TASK_TYPE_LIST.includes(taskType)) {
+    fail('任务类型只能是 requirement 或 bug', { code: 'UNKNOWN_TASK_TYPE', taskTypeList: TASK_TYPE_LIST });
+  }
+  const severityValue = values.get('severity') ? String(values.get('severity')).trim() : '';
+  if (severityValue && !BUG_SEVERITY_LIST.includes(severityValue)) {
+    fail(`缺陷等级只能是：${BUG_SEVERITY_LIST.join('、')}`, {
+      code: 'UNKNOWN_BUG_SEVERITY',
+      bugSeverityList: BUG_SEVERITY_LIST,
+    });
+  }
+  if (severityValue && taskType !== 'bug') {
+    fail('只有 bug 任务可以设置缺陷等级', { code: 'SEVERITY_REQUIRES_BUG_TASK' });
+  }
   const taskDirectory = taskDirectoryPath(workspaceDir, taskId);
   if (fs.existsSync(taskDirectory)) {
     fail(`任务已存在：${taskId}`, { code: 'TASK_EXISTS', taskId, taskDirectory });
   }
   fs.mkdirSync(taskDirectory, { recursive: true });
-  copyTemplateFiles(taskDirectory);
+  copyTemplateFiles(taskDirectory, taskType);
   ensureKnowledgeDirectory(workspaceDir);
   const now = new Date().toISOString();
   const taskObject = {
     id: taskId,
     title,
+    taskType,
+    bugSeverity: severityValue || null,
     phase: 'P0-intake',
     verifyLevel: null,
     gates: { g1: false, g2: false },
@@ -437,6 +464,8 @@ function handleStatus({ values }, workspaceDir) {
     files: buildTaskFilePathMap(taskDirectoryPath(workspaceDir, taskId)),
     knowledgeDir: ensureKnowledgeDirectory(workspaceDir),
     phaseLabel: PHASE_LABEL_MAP[taskObject.phase],
+    taskType: taskObject.taskType || 'requirement',
+    bugSeverity: taskObject.bugSeverity || null,
     task: taskObject,
     nextStep: describeNextStep(taskObject),
   });
@@ -452,6 +481,8 @@ function handleList(_argumentObject, workspaceDir) {
     return {
       id: taskId,
       title: taskObject.title,
+      taskType: taskObject.taskType || 'requirement',
+      bugSeverity: taskObject.bugSeverity || null,
       phase: taskObject.phase,
       phaseLabel: PHASE_LABEL_MAP[taskObject.phase],
       verifyLevel: taskObject.verifyLevel,
@@ -538,10 +569,22 @@ function handleSet({ values }, workspaceDir) {
       fail('验收等级只能是 L0、L1、L2', { code: 'UNKNOWN_VERIFY_LEVEL' });
     }
     taskObject.verifyLevel = levelValue;
+  } else if (fieldName === 'bugSeverity') {
+    if ((taskObject.taskType || 'requirement') !== 'bug') {
+      fail('只有 bug 任务可以设置缺陷等级', { code: 'SEVERITY_REQUIRES_BUG_TASK' });
+    }
+    const severityValue = String(values.get('_value') || '').trim();
+    if (!BUG_SEVERITY_LIST.includes(severityValue)) {
+      fail(`缺陷等级只能是：${BUG_SEVERITY_LIST.join('、')}`, {
+        code: 'UNKNOWN_BUG_SEVERITY',
+        bugSeverityList: BUG_SEVERITY_LIST,
+      });
+    }
+    taskObject.bugSeverity = severityValue;
   } else if (fieldName === 'repos') {
     taskObject.repos = readJsonFile(path.resolve(values.get('_value')), []);
   } else {
-    fail('只能设置 verifyLevel 或 repos', { code: 'UNKNOWN_FIELD' });
+    fail('只能设置 verifyLevel、bugSeverity 或 repos', { code: 'UNKNOWN_FIELD' });
   }
   saveTask(workspaceDir, taskObject);
   printResult({ ok: true, action: 'set', field: fieldName, task: taskObject });
@@ -625,13 +668,14 @@ async function main() {
       code: 'UNKNOWN_COMMAND',
       usage: [
         'init [--dir <目录>] [--force]',
-        'create <任务ID> --title "<标题>" [--requirement <需求名或任务ID>] [--repos <json文件>]',
+        'create <任务ID> --title "<标题>" [--type requirement|bug] [--severity <等级>] [--requirement <需求名或任务ID>] [--repos <json文件>]',
         'link <任务ID> --requirement <需求名或任务ID>',
         'status [<任务ID>]',
         'list',
         'advance <任务ID> [--to <阶段>]',
         'gate <任务ID> <g1|g2> --confirm',
         'set <任务ID> verifyLevel <L0|L1|L2>',
+        'set <任务ID> bugSeverity <致命|严重|一般|轻微>',
         'set <任务ID> repos <json文件>',
         'refresh <任务ID>',
       ],

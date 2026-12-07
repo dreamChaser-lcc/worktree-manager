@@ -26,6 +26,20 @@ const FLOWKIT_VIEW_TAB_LIST = [
   { key: 'knowledge', label: '知识库' }
 ];
 
+/** 任务类型显示名：缺陷任务带等级 */
+const FLOWKIT_TASK_TYPE_LABEL_MAP = {
+  requirement: '需求',
+  bug: '缺陷'
+};
+
+function buildTaskTypeText(taskItem) {
+  const typeLabel = FLOWKIT_TASK_TYPE_LABEL_MAP[taskItem.taskType] || FLOWKIT_TASK_TYPE_LABEL_MAP.requirement;
+  if (taskItem.taskType === 'bug' && taskItem.bugSeverity) {
+    return `${typeLabel} · ${taskItem.bugSeverity}`;
+  }
+  return typeLabel;
+}
+
 const FLOWKIT_PHASE_FILTER_OPTION_LIST = ['全部', ...Object.keys(FLOWKIT_PHASE_LABEL_MAP)];
 const FLOWKIT_LEVEL_FILTER_OPTION_LIST = ['全部', 'L0', 'L1', 'L2'];
 
@@ -273,6 +287,7 @@ export function FlowkitDocsPanel() {
                       >
                         <span className="flowkit-docs-item-title">{taskItem.title || taskItem.id}</span>
                         <span className="flowkit-docs-item-meta">
+                          {buildTaskTypeText(taskItem)} ·{' '}
                           {FLOWKIT_PHASE_LABEL_MAP[taskItem.phase] || taskItem.phase}
                           {taskItem.verifyLevel ? ` · ${taskItem.verifyLevel}` : ''}
                           {taskItem.updatedAt ? ` · ${formatDateTimeText(taskItem.updatedAt)}` : ''}
@@ -316,7 +331,8 @@ export function FlowkitDocsPanel() {
                 <div>
                   <h3 className="flowkit-docs-task-title">{taskDetail.task.title || taskDetail.task.id}</h3>
                   <p className="flowkit-docs-item-meta">
-                    {taskDetail.task.id} · {FLOWKIT_PHASE_LABEL_MAP[taskDetail.task.phase] || taskDetail.task.phase}
+                    {taskDetail.task.id} · {buildTaskTypeText(taskDetail.task)} ·{' '}
+                    {FLOWKIT_PHASE_LABEL_MAP[taskDetail.task.phase] || taskDetail.task.phase}
                     {taskDetail.task.verifyLevel ? ` · ${taskDetail.task.verifyLevel}` : ''} · 方案确认
                     {taskDetail.task.gates.g1 ? '已确认' : '未确认'} · 验收确认
                     {taskDetail.task.gates.g2 ? '已确认' : '未确认'}

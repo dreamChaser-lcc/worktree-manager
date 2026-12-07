@@ -99,6 +99,8 @@ function readTaskSummary(workspaceDirectory, taskId) {
     return {
       id: typeof taskObject.id === 'string' ? taskObject.id : taskId,
       title: taskObject.title || '',
+      taskType: taskObject.taskType || 'requirement',
+      bugSeverity: taskObject.bugSeverity || null,
       phase: taskObject.phase || '',
       verifyLevel: taskObject.verifyLevel || null,
       gates: taskObject.gates || { g1: false, g2: false },

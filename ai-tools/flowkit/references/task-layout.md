@@ -19,12 +19,13 @@
 │   └── lessons/<类别>.md
 └── tasks/
     └── <任务ID>/
-        ├── task.json       状态：阶段、验收等级、Gate、需求快照、项目路径、历史
-        ├── input.md        原始输入
+        ├── task.json       状态：类型、阶段、验收等级、缺陷等级、Gate、需求快照、项目路径、历史
+        ├── input.md        原始输入（bug 任务由缺陷模板生成，含缺陷快照与归属判定）
         ├── plan.md         方案
         ├── 测试用例与自测结果.md   测试用例、每条用例的结果、发现的问题
         ├── verification.md 自检记录：诊断、代码审查问题、未验证项
-        └── knowledge-draft.md     知识库候选，P6 逐条确认后入库
+        ├── knowledge-draft.md     知识库候选，P6 逐条确认后入库
+        └── 修复说明.md     仅 bug 任务，P6 生成，可粘贴到 TAPD
 ```
 
 两份记录的分工：`测试用例与自测结果.md` 回答“需求做对了没有”，`verification.md` 回答“代码本身有没有问题”。`status` 命令会返回这些文件的完整路径（`files`）和知识库的完整路径（`knowledgeDir`）。知识库目录不存在时，`init`、`create`、`status` 会自动建好骨架。
@@ -34,6 +35,8 @@
 | 字段 | 含义 |
 | --- | --- |
 | `phase` | 当前阶段，取值见 `references/phases.md` |
+| `taskType` | 任务类型：`requirement` 需求开发 / `bug` 缺陷修复 |
+| `bugSeverity` | 缺陷等级：`致命` / `严重` / `一般` / `轻微`；需求任务为 `null` |
 | `verifyLevel` | 验收等级：`L0` / `L1` / `L2`，方案阶段确定 |
 | `gates.g1` / `gates.g2` | 方案确认、验收确认是否已由用户确认 |
 | `requirement` | 平台需求的快照；删除平台需求后仍然保留 |
@@ -52,13 +55,14 @@
 | 命令 | 作用 |
 | --- | --- |
 | `init [--dir <目录>]` | 初始化；已初始化则保持不变 |
-| `create <任务ID> --title "<标题>" [--requirement <需求名或任务ID>]` | 建任务，可同时关联平台需求 |
+| `create <任务ID> --title "<标题>" [--type requirement\|bug] [--severity <等级>] [--requirement <需求名或任务ID>]` | 建任务，可同时关联平台需求；bug 任务用缺陷模板生成 `input.md` |
 | `link <任务ID> --requirement <需求名或任务ID>` | 给已有任务关联或更换平台需求 |
 | `list` | 列出全部任务 |
 | `status [<任务ID>]` | 查看阶段、Gate、下一步和任务文件的完整路径；省略 ID 时取最近操作的任务 |
 | `advance <任务ID> [--to <阶段>]` | 推进到下一阶段，或回退到更早的阶段 |
 | `gate <任务ID> <g1\|g2> --confirm` | 用户确认后置位 Gate |
 | `set <任务ID> verifyLevel <L0\|L1\|L2>` | 设置验收等级 |
+| `set <任务ID> bugSeverity <致命\|严重\|一般\|轻微>` | 设置缺陷等级，只对 bug 任务有效 |
 | `set <任务ID> repos <json文件>` | 平台不可用时手工登记项目路径 |
 | `refresh <任务ID>` | 重新从平台抄一次快照 |
 

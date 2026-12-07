@@ -1,6 +1,6 @@
 ---
 name: flowkit
-description: 前端需求开发工作流，适用于在已有前端项目里开发一个需求或优化项，例如有 Figma 设计稿或接口文档，需要调研、出方案、开发、自检、验收、沉淀经验。当用户说“按工作流做这个需求”“开发这个需求”“还原这个 Figma”“对接这个接口”“优化这个页面”，或提到 flowkit、需求工作流时使用。不用于只需要回答问题、只解释代码，或用户明确说直接改不走流程的情况。
+description: 前端需求开发工作流，适用于在已有前端项目里开发一个需求或优化项，例如有 Figma 设计稿或接口文档，需要调研、出方案、开发、自检、验收、沉淀经验。当用户说“按工作流做这个需求”“开发这个需求”“还原这个 Figma”“对接这个接口”“优化这个页面”，或提到 flowkit、需求工作流时使用。给出缺陷、要求修 bug 时转到 `fk-fix`。不用于只需要回答问题、只解释代码，或用户明确说直接改不走流程的情况。
 ---
 
 # flowkit
@@ -11,6 +11,8 @@ description: 前端需求开发工作流，适用于在已有前端项目里开�
 
 需求分析阶段（P1）会调用 `grilling` skill 逐轮向用户提问，把需求问清楚后再调研；用户说“不用问，直接做”时跳过。
 
+缺陷任务（`taskType: bug`）走 `fk-fix`，P1 换成复现与定位，**前端/后端归属没经用户确认前不改代码**；规则见 `references/bug-fix.md`。
+
 ## 先判断从哪里开始
 
 运行 `node ${CLAUDE_PLUGIN_ROOT}/scripts/flowkit.mjs list`（变量没有被替换成实际路径时，用 flowkit 目录下的 `scripts/flowkit.mjs`）。
@@ -19,6 +21,7 @@ description: 前端需求开发工作流，适用于在已有前端项目里开�
 | --- | --- |
 | 还没初始化（返回 `NOT_INITIALIZED`） | 转到 `fk-start`，它会引导用户选择任务目录 |
 | 用户给出新需求 | 转到 `fk-start` |
+| 用户给出缺陷、要求修 bug | 转到 `fk-fix`，缺陷任务要判定前端/后端归属 |
 | 用户说“继续”“接着做”“看一下进度” | 转到 `fk-status`，再按当前阶段执行 |
 | 用户要推进、收尾 | 转到 `fk-next` 或 `fk-done` |
 
@@ -55,6 +58,7 @@ description: 前端需求开发工作流，适用于在已有前端项目里开�
 | 文件 | 什么时候读 |
 | --- | --- |
 | `references/knowledge.md` | P1 读知识库；任务中记候选；P6 入库 |
+| `references/bug-fix.md` | 缺陷任务（`taskType: bug`）全程：P1 复现与归属判定、后端边界、修复说明 |
 | `references/verification.md` | 写测试用例（P2），以及确定验收等级、执行验收、记录测试账号时 |
 | `references/code-review.md` | P4 代码审查，以及修复审查问题时 |
 | `references/project-profile.md` | 第一次在某个项目上使用，或需要补充项目画像 |
