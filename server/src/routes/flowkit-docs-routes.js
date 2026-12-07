@@ -155,8 +155,9 @@ function readFlowkitKnowledgeSummary(workspaceDirectory) {
 /**
  * 任务详情页的文档清单：标准文档按固定顺序在前（缺失的也保留，页签置灰提示缺什么），
  * 任务目录里其余的文件（接口文档副本、task.json 等）按文件名排在后面，全部可读。
+ * 任务已完成时把“测试用例与自测结果”挪到第一位：已完成的任务看结果比看输入更有用。
  */
-function buildFlowkitTaskDocumentList(taskDirectory, taskId) {
+function buildFlowkitTaskDocumentList(taskDirectory, taskId, taskPhase) {
   const standardDocumentList = FLOWKIT_TASK_DOCUMENT_LIST.map((documentItem) => {
     const documentPath = path.join(taskDirectory, documentItem.fileName);
     const documentExists = fs.existsSync(documentPath);
@@ -181,7 +182,16 @@ function buildFlowkitTaskDocumentList(taskDirectory, taskId) {
     exists: true,
     sizeByteCount: fs.statSync(path.join(taskDirectory, fileName)).size
   }));
-  return [...standardDocumentList, ...extraDocumentList];
+  const documentList = [...standardDocumentList, ...extraDocumentList];
+  if (taskPhase === 'done') {
+    const casesDocumentIndex = documentList.findIndex((documentItem) => documentItem.key === 'cases');
+    if (casesDocumentIndex > 0) {
+      const casesDocumentItem = documentList[casesDocumentIndex];
+      documentList.splice(casesDocumentIndex, 1);
+      documentList.unshift(casesDocumentItem);
+    }
+  }
+  return documentList;
 }
 
 /**
@@ -224,7 +234,7 @@ export function registerFlowkitDocsRoutes(router) {
         details: { code: 'FLOWKIT_TASK_STATE_BROKEN', taskId }
       });
     }
-    const documentList = buildFlowkitTaskDocumentList(taskDirectory, taskId);
+    const documentList = buildFlowkitTaskDocumentList(taskDirectory, taskId, taskSummary.phase);
     context.body = { task: taskSummary, documentList };
   });
 

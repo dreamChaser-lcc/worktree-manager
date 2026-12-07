@@ -68,7 +68,7 @@ beforeAll(async () => {
       createdAt: '2026-12-05T10:00:00.000Z',
       updatedAt: '2026-12-05T11:00:00.000Z'
     },
-    { 'input.md': '# 输入2\n' }
+    { 'input.md': '# 输入2\n', '测试用例与自测结果.md': '# 用例2\n' }
   );
   writeWorkspaceFile('knowledge/INDEX.md', '# 知识库目录\n');
   writeWorkspaceFile('knowledge/profiles/sample-project.md', '# 项目画像\n');
@@ -126,6 +126,15 @@ describe('flowkit 文档接口', () => {
       'knowledgeDraft'
     ]);
     expect(body.documentList.slice(5).map((item) => item.fileName)).toEqual(['apidoc-frontend.md', 'task.json']);
+  });
+
+  it('已完成的任务把测试用例页签放到第一位', async () => {
+    const { status, body } = await requestJson('GET', '/api/flowkit/tasks/T-20261205-newer');
+    expect(status).toBe(200);
+    expect(body.task.phase).toBe('done');
+    expect(body.documentList[0].key).toBe('cases');
+    expect(body.documentList[0].exists).toBe(true);
+    expect(body.documentList[1].key).toBe('input');
   });
 
   it('读文件返回内容', async () => {
