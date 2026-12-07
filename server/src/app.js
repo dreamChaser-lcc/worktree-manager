@@ -13,6 +13,7 @@ import { registerRecordRoutes } from './routes/record-routes.js';
 import { registerSettingsRoutes } from './routes/settings-routes.js';
 import { registerRequirementTaskRoutes } from './routes/requirement-task-routes.js';
 import { registerCodebuddyRoutes } from './routes/codebuddy-routes.js';
+import { registerFlowkitDocsRoutes } from './routes/flowkit-docs-routes.js';
 import { AppError } from './core/errors.js';
 
 /** 组装 Koa 应用：路由注册 + 静态托管 + 统一错误处理 */
@@ -29,6 +30,7 @@ export function createApp() {
   registerSettingsRoutes(apiRouter);
   registerRequirementTaskRoutes(apiRouter);
   registerCodebuddyRoutes(apiRouter);
+  registerFlowkitDocsRoutes(apiRouter);
 
   koaApplication.use(async (context, next) => {
     try {
