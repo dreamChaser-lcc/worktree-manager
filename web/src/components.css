@@ -1154,3 +1154,34 @@ body {
   border-top: 1px solid var(--color-border);
   margin: 16px 0;
 }
+
+/* 侧栏分组：不常用入口收进可展开的分组，收起侧栏时只显示分组图标 */
+.app-nav-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.app-nav-item-chevron {
+  margin-left: auto;
+  padding-left: 6px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.app-nav-item-group-active {
+  color: var(--color-text);
+}
+
+.app-nav-group-children {
+  display: flex;
+  flex-direction: column;
+}
+
+.app-nav-item-child {
+  padding-left: 30px;
+}
+
+.app-sidebar-collapsed .app-nav-item-chevron,
+.app-sidebar-collapsed .app-nav-group-children {
+  display: none;
+}
