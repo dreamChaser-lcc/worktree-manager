@@ -829,3 +829,251 @@ body {
   font-size: var(--font-size-sm);
   color: var(--color-text-muted);
 }
+
+/* flowkit 需求文档页：任务记录与知识库的只读浏览 */
+.flowkit-docs {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.flowkit-docs-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.flowkit-docs-tabs,
+.flowkit-docs-document-tabs {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  padding: 2px;
+  background-color: var(--color-surface-subtle);
+}
+
+.flowkit-docs-tabs,
+.flowkit-docs-document-tabs {
+  flex-wrap: wrap;
+}
+
+.flowkit-docs-tab,
+.flowkit-docs-document-tab {
+  border-radius: var(--radius-pill) !important;
+}
+
+.flowkit-docs-tab-active {
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-hairline);
+}
+
+.flowkit-docs-body {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.flowkit-docs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-surface);
+  max-height: 72vh;
+  overflow-y: auto;
+}
+
+.flowkit-docs-filters {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.flowkit-docs-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.flowkit-docs-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.flowkit-docs-item:hover {
+  background-color: var(--color-hover);
+}
+
+.flowkit-docs-item-active {
+  border-color: var(--color-accent-border);
+  background-color: var(--color-accent-subtle);
+}
+
+.flowkit-docs-item-title {
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height);
+  word-break: break-word;
+}
+
+.flowkit-docs-item-meta {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  word-break: break-all;
+}
+
+.flowkit-docs-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-surface);
+}
+
+.flowkit-docs-task-title {
+  margin: 0;
+  font-size: var(--font-size-lg);
+}
+
+.flowkit-docs-document-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.flowkit-docs-document-path {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  word-break: break-all;
+}
+
+/* Markdown 正文：表格、代码块、引用按平台配色统一，不引第三方样式 */
+.flowkit-markdown {
+  font-size: var(--font-size-sm);
+  line-height: 1.7;
+  color: var(--color-text);
+  word-break: break-word;
+}
+
+.flowkit-markdown h1,
+.flowkit-markdown h2,
+.flowkit-markdown h3,
+.flowkit-markdown h4 {
+  margin: 20px 0 8px;
+  line-height: 1.4;
+}
+
+.flowkit-markdown h1 {
+  font-size: var(--font-size-lg);
+}
+
+.flowkit-markdown h2 {
+  font-size: var(--font-size-md);
+}
+
+.flowkit-markdown h3,
+.flowkit-markdown h4 {
+  font-size: var(--font-size-sm);
+}
+
+.flowkit-markdown p,
+.flowkit-markdown ul,
+.flowkit-markdown ol,
+.flowkit-markdown blockquote,
+.flowkit-markdown pre,
+.flowkit-markdown table {
+  margin: 8px 0;
+}
+
+.flowkit-markdown ul,
+.flowkit-markdown ol {
+  padding-left: 20px;
+}
+
+.flowkit-markdown li + li {
+  margin-top: 4px;
+}
+
+.flowkit-markdown a {
+  color: var(--color-action);
+}
+
+.flowkit-markdown code {
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-code-bg);
+  color: var(--color-code-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+
+.flowkit-markdown pre {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-code-bg);
+  overflow-x: auto;
+}
+
+.flowkit-markdown pre code {
+  padding: 0;
+  background-color: transparent;
+}
+
+.flowkit-markdown blockquote {
+  margin-left: 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--color-border-strong);
+  color: var(--color-text-secondary);
+}
+
+.flowkit-markdown table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.flowkit-markdown th,
+.flowkit-markdown td {
+  padding: 6px 10px;
+  border: 1px solid var(--color-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.flowkit-markdown th {
+  background-color: var(--color-surface-subtle);
+}
+
+.flowkit-markdown tr:nth-child(even) td {
+  background-color: var(--color-surface-sunken);
+}
+
+.flowkit-markdown hr {
+  border: none;
+  border-top: 1px solid var(--color-border);
+  margin: 16px 0;
+}

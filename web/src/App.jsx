@@ -4,6 +4,7 @@ import { WorktreeListPanel } from './components/WorktreeListPanel.jsx';
 import { RequirementTaskPanel } from './components/RequirementTaskPanel.jsx';
 import { CodebuddyPanel } from './components/CodebuddyPanel.jsx';
 import { TaskHistoryPanel } from './components/TaskHistoryPanel.jsx';
+import { FlowkitDocsPanel } from './components/FlowkitDocsPanel.jsx';
 import { CreationHistoryPanel } from './components/CreationHistoryPanel.jsx';
 import { SettingsPanel } from './components/SettingsPanel.jsx';
 import { HelpGuideDialog } from './components/HelpGuideDialog.jsx';
@@ -131,6 +132,7 @@ export function App() {
           ) : null}
           {activeTab === 'codebuddy' ? <CodebuddyPanel /> : null}
           {activeTab === 'task-records' ? <TaskHistoryPanel /> : null}
+          {activeTab === 'requirement-docs' ? <FlowkitDocsPanel /> : null}
         </main>
       </div>
       {helpDialogVisible ? <HelpGuideDialog onClose={() => setHelpDialogVisible(false)} /> : null}

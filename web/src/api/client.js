@@ -230,3 +230,23 @@ export function startRequirementIndependentInstall(taskId, worktreePath, customS
 export function restoreSharedDependencies(taskId, worktreePath) {
   return postJson(`/api/requirement-tasks/${encodeURIComponent(taskId)}/restore-shared`, { worktreePath });
 }
+
+/** flowkit 文档：任务目录概况（是否初始化、任务列表、知识库概况） */
+export function fetchFlowkitOverview() {
+  return getJson('/api/flowkit/overview');
+}
+
+/** flowkit 文档：单个任务的状态与可查看的文档清单 */
+export function fetchFlowkitTaskDetail(taskId) {
+  return getJson(`/api/flowkit/tasks/${encodeURIComponent(taskId)}`);
+}
+
+/** flowkit 文档：按相对路径读任务目录里的文件（服务端会做路径与大小校验） */
+export function fetchFlowkitFile(relativePath) {
+  return getJson(`/api/flowkit/file?path=${encodeURIComponent(relativePath)}`);
+}
+
+/** flowkit 文档：用设置里的编辑器打开任务目录里的文件 */
+export function openFlowkitFileInEditor(relativePath) {
+  return postJson('/api/flowkit/open-in-editor', { path: relativePath });
+}

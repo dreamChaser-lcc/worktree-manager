@@ -54,6 +54,15 @@ function SidebarIcon({ iconType }) {
       </svg>
     );
   }
+  if (iconType === 'docs') {
+    return (
+      <svg {...commonProps}>
+        <path d="M4 2.8h5.2L12 5.6v7.6H4z" />
+        <path d="M9 3v3h3" />
+        <path d="M5.8 8.6h4.4M5.8 10.8h3.2" />
+      </svg>
+    );
+  }
   return (
     <svg {...commonProps}>
       <path d="M3 4.5h10M3 8h10M3 11.5h5" />
@@ -67,6 +76,7 @@ const NAV_ITEM_LIST = [
   { key: 'requirements', label: '需求任务', iconType: 'requirements' },
   { key: 'codebuddy', label: 'CodeBuddy', iconType: 'codebuddy' },
   { key: 'task-records', label: '任务记录', iconType: 'history' },
+  { key: 'requirement-docs', label: '需求文档', iconType: 'docs' },
   { key: 'create', label: '创建 Worktree', iconType: 'create' },
   { key: 'manage', label: 'Worktree 管理', iconType: 'manage' },
   { key: 'settings', label: '设置', iconType: 'settings' }
