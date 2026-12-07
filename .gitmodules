@@ -1,3 +1,3 @@
 [submodule "flowkit"]
-	path = flowkit
+	path = flowkit-records
 	url = https://github.com/dreamChaser-lcc/flowkit-records.git
