@@ -1,0 +1,53 @@
+---
+name: fk-start
+description: flowkit 命令：开始一个需求任务。当用户输入 /fk-start，或给出一个新需求并希望按工作流处理，例如说“按工作流做这个需求”“开发这个需求”“开始做这个 Figma”时使用。
+---
+
+# fk-start：开始任务
+
+用法：`/fk-start <任务ID> "<标题>"`，也可以不带参数，由对话内容里提取。
+
+脚本：`${CLAUDE_PLUGIN_ROOT}/scripts/flowkit.mjs`（变量没有被替换成实际路径时，用 flowkit 目录下的 `scripts/flowkit.mjs`）。
+
+## 1. 确认任务目录
+
+先运行 `init --print-only`（只给出建议位置，不创建任何文件）。
+
+- 返回 `alreadyInitialized`：直接使用，不再询问位置。
+- 返回建议的 `workspaceDir`（默认是 worktree-manager 数据目录下的 `flowkit/`）：把它告诉用户并等确认。
+  - 用户同意：运行 `init --dir <该目录>`。
+  - 用户要换位置：运行 `init --dir <用户指定的目录>`。
+  - 位置一经确定不再更改；确需更换要用户明确同意并加 `--force`。
+
+## 2. 建任务
+
+- 任务 ID：用户给了就用；没给就生成 `T-<yyyyMMdd>-<简短名称>` 并告知。
+- 标题：用用户的需求标题。
+- 需求名：用户提到某个需求名或平台任务时，加 `--requirement`。
+
+```
+node <脚本> create <任务ID> --title "<标题>" [--requirement "<需求名或平台任务ID>"]
+```
+
+根据返回的 `requirementLink` 处理，规则见 `references/platform-link.md`：
+
+- `linked: true`：把关联到的需求名、分支、涉及项目列给用户确认。
+- `MULTIPLE_MATCH`：把候选列表给用户选，确认后运行 `link <任务ID> --requirement <平台任务ID>`。
+- `NOT_FOUND` / `PLATFORM_UNREACHABLE`：询问用户是换个名字再关联（`link`），还是手工提供项目路径；手工路径按 `references/task-layout.md` 写入。
+
+## 3. 登记输入
+
+填写任务目录下的 `input.md`：
+
+- Figma 链接，逐条写出节点 ID。
+- 接口文档路径或链接。
+- 用户的文字说明、截图路径。
+- 用户明确提出的要求，逐条列出，不要改写。
+- 用户说过的测试限制，原样记入“测试安全约定”；没说就写“无”，不要自己编。
+- 涉及的项目。
+
+信息缺得无法开展时先问用户；能开始调研的不要反复追问。向用户提问一律用 `references/cross-cutting.md` 的统一提问格式。
+
+## 4. 推进到调研
+
+`advance <任务ID>` 进入 P1。先按 `references/phases.md` 的 P1 小节读任务目录下的知识库（`status` 返回的 `knowledgeDir`），用一句普通汇报告诉用户这次参考了哪些；再做需求澄清（调用 `grilling` skill 逐轮提问，结论写入 `input.md` 的“需求澄清结论”），然后调研。开始改代码之前必须经过 G1。

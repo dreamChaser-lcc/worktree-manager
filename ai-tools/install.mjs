@@ -7,6 +7,12 @@
  *   node ai-tools/install.mjs --global            装到用户目录（所有项目可用）
  *   node ai-tools/install.mjs --install-deps      额外执行 mcp-server 的 npm install
  *   node ai-tools/install.mjs --print-only        只打印配置，不改磁盘
+ *   node ai-tools/install.mjs --deploy-flowkit    额外部署 flowkit：完整副本到 ~/.codebuddy/flowkit，
+ *                                                  skill 到 ~/.codebuddy/skills/，角色到 ~/.codebuddy/agents/
+ *                                                  （skill 和角色里的 ${CLAUDE_PLUGIN_ROOT} 会替换成副本目录）
+ *   node ai-tools/install.mjs --deploy-flowkit-only  只部署 flowkit，跳过 worktree-manager 的 skill 和 MCP 部分
+ *
+ * flowkit 的完整安装方式（插件 / 手动复制 / 本脚本）见 ai-tools/flowkit/README.md。
  *
  * 全局安装会额外把 mcp-server 复制到 ~/.codebuddy/mcp-servers/worktree-manager/，
  * 与仓库解耦：仓库移动或删除都不影响已装的工具；升级时重跑本脚本覆盖即可。
@@ -14,7 +20,7 @@
  * 换电脑后的完整流程见 ai-tools/README.md。
  */
 
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -31,8 +37,19 @@ const flagSet = new Set(argumentList.filter((argumentItem) => argumentItem.start
 const printOnly = flagSet.has('--print-only');
 const installDeps = flagSet.has('--install-deps');
 const globalInstall = flagSet.has('--global');
+const deployFlowkit = flagSet.has('--deploy-flowkit') || flagSet.has('--deploy-flowkit-only');
+const deployFlowkitOnly = flagSet.has('--deploy-flowkit-only');
+
+const flowkitPluginSourceDirectory = path.join(aiToolsDirectory, 'flowkit');
+const flowkitSkillSourceDirectory = path.join(aiToolsDirectory, 'flowkit', 'skills');
+const flowkitSkillNameList = ['flowkit', 'fk-start', 'fk-status', 'fk-next', 'fk-done'];
+const flowkitAgentNameList = ['flowkit-analyst', 'flowkit-implementer', 'flowkit-reviewer'];
+/** skill 和角色文件里引用插件目录的变量，部署时替换成实际的副本目录 */
+const flowkitPluginRootToken = '${CLAUDE_PLUGIN_ROOT}';
 
 const userCodeBuddyDirectory = path.join(os.homedir(), '.codebuddy');
+/** flowkit 的完整副本放这里：脚本、规则、模板都在其中，仓库移动或删除不影响已装的 flowkit */
+const flowkitRuntimeDirectory = path.join(userCodeBuddyDirectory, 'flowkit');
 
 /** skill 部署目标：项目级 .codebuddy/skills 或用户级 ~/.codebuddy/skills */
 const skillTargetDirectory = globalInstall
@@ -147,13 +164,113 @@ function installMcpDependencies() {
   }
 }
 
+/** 把 skill / 角色文件里的插件目录变量替换成已部署的 flowkit 目录后写出 */
+function writeMarkdownWithResolvedRoot(sourceFilePath, targetFilePath) {
+  const fileContent = readFileSync(sourceFilePath, 'utf8');
+  mkdirSync(path.dirname(targetFilePath), { recursive: true });
+  writeFileSync(
+    targetFilePath,
+    fileContent.replaceAll(flowkitPluginRootToken, flowkitRuntimeDirectory),
+    'utf8'
+  );
+}
+
+/**
+ * flowkit：不装插件时的完整部署方式。
+ * 1. 整个插件复制到 ~/.codebuddy/flowkit（脚本、规则、模板都在这里）
+ * 2. 5 个 skill 复制到用户级 skills 目录，并把插件目录变量替换成副本目录
+ * 3. 3 个角色复制到用户级 agents 目录，同样替换变量
+ */
+function deployFlowkitPlugin() {
+  if (!deployFlowkit) {
+    return;
+  }
+  printHeader('部署 flowkit');
+  if (!existsSync(flowkitPluginSourceDirectory)) {
+    console.error(`✗ 找不到 flowkit 源目录：${flowkitPluginSourceDirectory}`);
+    process.exitCode = 1;
+    return;
+  }
+  const flowkitAgentTargetDirectory = path.join(userCodeBuddyDirectory, 'agents');
+  if (printOnly) {
+    console.log(`[dry-run] 将复制完整插件 ${flowkitPluginSourceDirectory}`);
+    console.log(`       →  ${flowkitRuntimeDirectory}`);
+    for (const skillName of flowkitSkillNameList) {
+      console.log(`[dry-run] 将部署 skill ${skillName} → ${path.join(userCodeBuddyDirectory, 'skills', skillName)}`);
+    }
+    for (const agentName of flowkitAgentNameList) {
+      console.log(`[dry-run] 将部署角色 ${agentName} → ${path.join(flowkitAgentTargetDirectory, agentName + '.md')}`);
+    }
+    console.log(`[dry-run] skill 和角色文件里的 ${flowkitPluginRootToken} 将替换为 ${flowkitRuntimeDirectory}`);
+    return;
+  }
+
+  // 整体覆盖副本，避免升级时残留旧文件
+  rmSync(flowkitRuntimeDirectory, { recursive: true, force: true });
+  cpSync(flowkitPluginSourceDirectory, flowkitRuntimeDirectory, { recursive: true });
+  console.log(`✓ 完整副本 → ${flowkitRuntimeDirectory}`);
+
+  for (const skillName of flowkitSkillNameList) {
+    const sourceDirectory = path.join(flowkitSkillSourceDirectory, skillName);
+    const targetDirectory = path.join(userCodeBuddyDirectory, 'skills', skillName);
+    if (!existsSync(path.join(sourceDirectory, 'SKILL.md'))) {
+      console.error(`✗ 找不到 flowkit skill：${sourceDirectory}`);
+      process.exitCode = 1;
+      continue;
+    }
+    // 先删旧目录再复制，避免覆盖时残留旧文件
+    rmSync(targetDirectory, { recursive: true, force: true });
+    cpSync(sourceDirectory, targetDirectory, { recursive: true });
+    writeMarkdownWithResolvedRoot(
+      path.join(sourceDirectory, 'SKILL.md'),
+      path.join(targetDirectory, 'SKILL.md')
+    );
+    console.log(`✓ skill ${skillName} → ${targetDirectory}`);
+  }
+
+  for (const agentName of flowkitAgentNameList) {
+    const sourceFilePath = path.join(flowkitPluginSourceDirectory, 'agents', `${agentName}.md`);
+    if (!existsSync(sourceFilePath)) {
+      console.error(`✗ 找不到 flowkit 角色：${sourceFilePath}`);
+      process.exitCode = 1;
+      continue;
+    }
+    const targetFilePath = path.join(flowkitAgentTargetDirectory, `${agentName}.md`);
+    writeMarkdownWithResolvedRoot(sourceFilePath, targetFilePath);
+    console.log(`✓ 角色 ${agentName} → ${targetFilePath}`);
+  }
+
+  if (!process.exitCode) {
+    console.log(`  skill 和角色文件里的 ${flowkitPluginRootToken} 已替换为 ${flowkitRuntimeDirectory}`);
+  }
+}
+
+function printFlowkitNextStep() {
+  printHeader('flowkit 下一步');
+  console.log('1. 重启 CodeBuddy，技能列表里应出现 flowkit、fk-start、fk-status、fk-next、fk-done');
+  console.log('2. 角色列表里应出现 flowkit-analyst、flowkit-implementer、flowkit-reviewer');
+  console.log('3. 新会话里说「按工作流做这个需求」或输入 /fk-start');
+  console.log(`4. 状态脚本在 ${path.join(flowkitRuntimeDirectory, 'scripts', 'flowkit.mjs')}`);
+}
+
 function main() {
   console.log('worktree-manager AI 工具安装');
+  if (deployFlowkitOnly) {
+    console.log('安装模式：仅 flowkit（跳过 worktree-manager 的 skill 与 MCP）');
+    deployFlowkitPlugin();
+    if (process.exitCode) {
+      console.log('\n存在失败项，请按上面的提示处理后重跑。');
+      return;
+    }
+    printFlowkitNextStep();
+    return;
+  }
   console.log(`安装模式：${globalInstall ? '全局（用户目录，所有项目可用）' : '项目级（仅当前仓库）'}`);
   console.log(`仓库根目录：${projectRootDirectory}`);
 
   deploySkill();
   deployMcpServer();
+  deployFlowkitPlugin();
   printMcpConfig();
   installMcpDependencies();
 
@@ -166,6 +283,11 @@ function main() {
   console.log('2. 编辑 mcp.json 加入上面的片段（如已存在同名项则替换）');
   console.log('3. 重启 CodeBuddy，在 MCP 面板确认 worktree-manager 已连接');
   console.log('4. 新会话里问「列出最近的需求任务」验证工具可用');
+  if (deployFlowkit) {
+    printFlowkitNextStep();
+  } else {
+    console.log('5. 需求开发工作流 flowkit：加 --deploy-flowkit-only 安装，说明见 ai-tools/flowkit/README.md');
+  }
 }
 
 main();

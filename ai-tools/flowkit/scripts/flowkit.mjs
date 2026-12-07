@@ -1,0 +1,644 @@
+#!/usr/bin/env node
+/**
+ * flowkit 状态脚本（零依赖，Node >= 18）
+ *
+ * 任务状态只通过本脚本修改，AI 不手改 task.json。
+ *
+ *   node flowkit.mjs init [--dir <目录>] [--force]
+ *   node flowkit.mjs create <任务ID> --title "<标题>" [--requirement <需求名或平台任务ID>] [--repos <json文件>]
+ *   node flowkit.mjs link <任务ID> --requirement <需求名或平台任务ID>
+ *   node flowkit.mjs status [<任务ID>]
+ *   node flowkit.mjs list
+ *   node flowkit.mjs advance <任务ID> [--to <阶段>]
+ *   node flowkit.mjs gate <任务ID> <g1|g2> --confirm
+ *   node flowkit.mjs set <任务ID> verifyLevel <L0|L1|L2>
+ *   node flowkit.mjs set <任务ID> repos <json文件>
+ *   node flowkit.mjs refresh <任务ID>
+ *
+ * 环境变量：
+ *   FLOWKIT_CONFIG          配置指针文件位置（默认 ~/.flowkit/config.json），测试时用
+ *   WORKTREE_MANAGER_API    worktree-manager 平台地址（默认 http://127.0.0.1:5210）
+ */
+
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const PHASE_LIST = [
+  'P0-intake',
+  'P1-research',
+  'P2-plan',
+  'P3-implement',
+  'P4-selfcheck',
+  'P5-verify',
+  'P6-wrapup',
+  'done',
+];
+const PHASE_LABEL_MAP = {
+  'P0-intake': '登记输入',
+  'P1-research': '需求分析与调研',
+  'P2-plan': '方案',
+  'P3-implement': '开发',
+  'P4-selfcheck': '自检',
+  'P5-verify': '验收',
+  'P6-wrapup': '文档与经验沉淀',
+  done: '已完成',
+};
+// 进入某阶段前必须已确认的 Gate
+const GATE_REQUIRED_TO_ENTER = {
+  'P3-implement': 'g1',
+  'P6-wrapup': 'g2',
+};
+const VERIFY_LEVEL_LIST = ['L0', 'L1', 'L2'];
+const DONE_PHASE = 'done';
+/** 建任务时从 templates/ 复制的任务文件；status 按这份清单返回文件路径 */
+const TASK_FILE_NAME_MAP = {
+  input: 'input.md',
+  plan: 'plan.md',
+  cases: '测试用例与自测结果.md',
+  verification: 'verification.md',
+  knowledgeDraft: 'knowledge-draft.md',
+};
+/** 知识库的通用经验类别，建骨架时登记到 INDEX.md；新增类别由 AI 在任务中登记 */
+const KNOWLEDGE_LESSON_CATEGORY_LIST = ['布局与样式', '组件与定位', '接口与灰度', '验证'];
+
+const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
+const pluginRootDirectory = path.resolve(scriptDirectory, '..');
+const templateDirectory = path.join(pluginRootDirectory, 'templates');
+const platformBaseUrl = (process.env.WORKTREE_MANAGER_API || 'http://127.0.0.1:5210').replace(/\/$/, '');
+const configFilePath =
+  process.env.FLOWKIT_CONFIG || path.join(os.homedir(), '.flowkit', 'config.json');
+
+/** 解析命令行为 { flags: Map, values: Map, positional: [] } */
+function parseArguments(argumentList) {
+  const flags = new Set();
+  const values = new Map();
+  const positionalList = [];
+  for (let index = 0; index < argumentList.length; index += 1) {
+    const argumentItem = argumentList[index];
+    if (!argumentItem.startsWith('--')) {
+      positionalList.push(argumentItem);
+      continue;
+    }
+    const [rawKey, inlineValue] = argumentItem.slice(2).split('=');
+    const key = rawKey.replace(/-([a-z])/g, (_, char) => char.toUpperCase());
+    if (inlineValue !== undefined) {
+      values.set(key, inlineValue);
+      continue;
+    }
+    const nextItem = argumentList[index + 1];
+    if (nextItem !== undefined && !nextItem.startsWith('--')) {
+      values.set(key, nextItem);
+      index += 1;
+      continue;
+    }
+    flags.add(key);
+  }
+  return { flags, values, positionalList };
+}
+
+function printResult(resultObject) {
+  console.log(JSON.stringify(resultObject, null, 2));
+}
+
+function fail(message, extraObject = {}) {
+  console.error(JSON.stringify({ ok: false, error: message, ...extraObject }, null, 2));
+  process.exit(1);
+}
+
+function readJsonFile(filePath, fallbackValue = null) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return fallbackValue;
+    throw error;
+  }
+}
+
+function writeJsonFile(filePath, valueObject) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(valueObject, null, 2) + '\n', 'utf8');
+}
+
+function readConfig() {
+  return readJsonFile(configFilePath);
+}
+
+function requireWorkspace() {
+  const configObject = readConfig();
+  if (!configObject || !configObject.workspaceDir) {
+    fail('flowkit 尚未初始化，请先运行 init 并选择任务目录', {
+      code: 'NOT_INITIALIZED',
+      configFilePath,
+    });
+  }
+  return configObject.workspaceDir;
+}
+
+/** 平台数据目录可达时，默认把任务目录放在它下面的 flowkit/ */
+async function suggestWorkspaceDirectory() {
+  try {
+    const response = await fetch(`${platformBaseUrl}/api/settings`, {
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const settingsObject = await response.json();
+    if (settingsObject && settingsObject.dataDirectory) {
+      return path.join(settingsObject.dataDirectory, 'flowkit');
+    }
+  } catch (error) {
+    // 平台未启动时使用用户目录下的默认位置
+  }
+  return path.join(os.homedir(), '.flowkit', 'workspace');
+}
+
+/**
+ * 确保任务目录下有知识库骨架（knowledge/、profiles/、lessons/、INDEX.md）。
+ * 已存在的文件一律不动；老版本初始化的任务目录在 init / create / status 时会自动补上。
+ */
+function ensureKnowledgeDirectory(workspaceDir) {
+  const knowledgeDirectory = path.join(workspaceDir, 'knowledge');
+  for (const subDirectoryName of ['', 'profiles', 'lessons']) {
+    fs.mkdirSync(path.join(knowledgeDirectory, subDirectoryName), { recursive: true });
+  }
+  const indexPath = path.join(knowledgeDirectory, 'INDEX.md');
+  if (!fs.existsSync(indexPath)) {
+    const categoryRows = KNOWLEDGE_LESSON_CATEGORY_LIST.map(
+      (categoryName) => `| ${categoryName} | lessons/${categoryName}.md | 0 |`
+    );
+    fs.writeFileSync(
+      indexPath,
+      [
+        '# 知识库目录',
+        '',
+        '> 所有任务共用的知识库。结构和读写规则见 flowkit 的 `references/knowledge.md`。',
+        '',
+        '## 项目画像',
+        '',
+        '| 项目 | 文件 | 简述 |',
+        '| --- | --- | --- |',
+        '',
+        '## 通用经验',
+        '',
+        '| 类别 | 文件 | 条数 |',
+        '| --- | --- | --- |',
+        ...categoryRows,
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+  }
+  return knowledgeDirectory;
+}
+
+async function handleInit({ values, flags }) {
+  const existingConfig = readConfig();
+  if (existingConfig && existingConfig.workspaceDir && !flags.has('force')) {
+    printResult({
+      ok: true,
+      action: 'init',
+      alreadyInitialized: true,
+      message: 'flowkit 已初始化，位置保持不变；确需更换请加 --force',
+      configFilePath,
+      knowledgeDir: ensureKnowledgeDirectory(existingConfig.workspaceDir),
+      ...existingConfig,
+    });
+    return;
+  }
+  const workspaceDir = path.resolve(values.get('dir') || (await suggestWorkspaceDirectory()));
+  if (flags.has('printOnly')) {
+    printResult({ ok: true, action: 'init', printOnly: true, workspaceDir });
+    return;
+  }
+  fs.mkdirSync(path.join(workspaceDir, 'tasks'), { recursive: true });
+  const knowledgeDirectory = ensureKnowledgeDirectory(workspaceDir);
+  const readmePath = path.join(workspaceDir, 'README.md');
+  if (!fs.existsSync(readmePath)) {
+    fs.writeFileSync(
+      readmePath,
+      '# flowkit 任务目录\n\n这里存放每个任务的输入、方案、测试用例与自测结果、自检记录和状态，以及所有任务共用的知识库（knowledge/）。\n规则和模板在 flowkit 插件目录里，不往插件目录里写经验或画像。\n',
+      'utf8'
+    );
+  }
+  writeJsonFile(configFilePath, {
+    workspaceDir,
+    createdAt: new Date().toISOString(),
+  });
+  printResult({ ok: true, action: 'init', workspaceDir, knowledgeDir: knowledgeDirectory, configFilePath });
+}
+
+async function fetchPlatformTaskList() {
+  const response = await fetch(
+    `${platformBaseUrl}/api/requirement-tasks?status=all&page=1&pageSize=200`,
+    { signal: AbortSignal.timeout(5000) }
+  );
+  if (!response.ok) throw new Error(`平台返回 HTTP ${response.status}`);
+  const responseBody = await response.json();
+  return Array.isArray(responseBody.tasks) ? responseBody.tasks : [];
+}
+
+function matchPlatformTask(platformTaskList, queryText) {
+  const normalizedQuery = String(queryText || '').trim();
+  const exactMatchList = platformTaskList.filter(
+    (taskItem) =>
+      String(taskItem.id) === normalizedQuery || taskItem.requirementName === normalizedQuery
+  );
+  if (exactMatchList.length > 0) return exactMatchList;
+  return platformTaskList.filter((taskItem) =>
+    String(taskItem.requirementName || '').includes(normalizedQuery)
+  );
+}
+
+function readGitRemoteUrl(repositoryPath) {
+  try {
+    return execFileSync('git', ['-C', repositoryPath, 'remote', 'get-url', 'origin'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch (error) {
+    return '';
+  }
+}
+
+/** 把平台任务抄成快照：之后读任务不再依赖平台 */
+function buildRequirementSnapshot(platformTask) {
+  const projectList = Array.isArray(platformTask.projectList) ? platformTask.projectList : [];
+  return {
+    taskId: platformTask.id,
+    requirementName: platformTask.requirementName || '',
+    branchName: platformTask.branchName || '',
+    stageTag: platformTask.stageTag || '',
+    projectList,
+    capturedAt: new Date().toISOString(),
+  };
+}
+
+function buildRepoListFromSnapshot(requirementSnapshot) {
+  return (requirementSnapshot.projectList || []).map((projectItem) => ({
+    name: projectItem.projectName || path.basename(projectItem.repoPath || ''),
+    mainRepoPath: projectItem.repoPath || '',
+    worktreePath: projectItem.worktreePath || '',
+    remoteUrl: projectItem.repoPath ? readGitRemoteUrl(projectItem.repoPath) : '',
+  }));
+}
+
+function taskDirectoryPath(workspaceDir, taskId) {
+  return path.join(workspaceDir, 'tasks', taskId);
+}
+
+function loadTask(workspaceDir, taskId) {
+  const taskObject = readJsonFile(path.join(taskDirectoryPath(workspaceDir, taskId), 'task.json'));
+  if (!taskObject) fail(`找不到任务：${taskId}`, { code: 'TASK_NOT_FOUND', taskId });
+  return taskObject;
+}
+
+function saveTask(workspaceDir, taskObject) {
+  taskObject.updatedAt = new Date().toISOString();
+  writeJsonFile(path.join(taskDirectoryPath(workspaceDir, taskObject.id), 'task.json'), taskObject);
+}
+
+function markLastTask(workspaceDir, taskId) {
+  writeJsonFile(path.join(workspaceDir, 'workspace.json'), { lastTaskId: taskId });
+}
+
+function describeNextStep(taskObject) {
+  if (taskObject.phase === DONE_PHASE) return { nextPhase: null, requiredGate: null };
+  const currentIndex = PHASE_LIST.indexOf(taskObject.phase);
+  const nextPhase = PHASE_LIST[currentIndex + 1];
+  const currentGate = GATE_REQUIRED_TO_ENTER[taskObject.phase];
+  const blockedGate =
+    currentGate && !taskObject.gates[currentGate] ? currentGate : null;
+  return {
+    nextPhase,
+    nextPhaseLabel: PHASE_LABEL_MAP[nextPhase],
+    requiredGate: GATE_REQUIRED_TO_ENTER[nextPhase] || blockedGate || null,
+    blockedGate,
+  };
+}
+
+async function attachRequirement(taskObject, requirementQuery) {
+  let platformTaskList;
+  try {
+    platformTaskList = await fetchPlatformTaskList();
+  } catch (error) {
+    return {
+      linked: false,
+      reason: 'PLATFORM_UNREACHABLE',
+      message: `平台未启动或无法连接（${error.message}），可手工提供项目路径`,
+    };
+  }
+  const candidateList = matchPlatformTask(platformTaskList, requirementQuery);
+  if (candidateList.length === 0) {
+    return {
+      linked: false,
+      reason: 'NOT_FOUND',
+      message: `平台中没有找到需求「${requirementQuery}」`,
+    };
+  }
+  if (candidateList.length > 1) {
+    return {
+      linked: false,
+      reason: 'MULTIPLE_MATCH',
+      message: '匹配到多个需求，请用平台任务ID精确指定',
+      candidateList: candidateList.map((taskItem) => ({
+        taskId: taskItem.id,
+        requirementName: taskItem.requirementName,
+        branchName: taskItem.branchName,
+      })),
+    };
+  }
+  const requirementSnapshot = buildRequirementSnapshot(candidateList[0]);
+  taskObject.requirement = requirementSnapshot;
+  taskObject.repos = buildRepoListFromSnapshot(requirementSnapshot);
+  return { linked: true, requirement: requirementSnapshot, repos: taskObject.repos };
+}
+
+function copyTemplateFiles(taskDirectory) {
+  for (const templateName of Object.values(TASK_FILE_NAME_MAP)) {
+    const templatePath = path.join(templateDirectory, templateName);
+    if (!fs.existsSync(templatePath)) continue;
+    fs.copyFileSync(templatePath, path.join(taskDirectory, templateName));
+  }
+}
+
+/** 任务文件的完整路径，由 status 返回，方便调用方直接打开 */
+function buildTaskFilePathMap(taskDirectory) {
+  return Object.fromEntries(
+    Object.entries(TASK_FILE_NAME_MAP).map(([fileKey, fileName]) => [
+      fileKey,
+      path.join(taskDirectory, fileName),
+    ])
+  );
+}
+
+async function handleCreate({ values }, workspaceDir) {
+  const taskId = values.get('_taskId');
+  const title = values.get('_title');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
+    fail('任务ID只能包含字母、数字、点、下划线、连字符', { code: 'INVALID_TASK_ID', taskId });
+  }
+  const taskDirectory = taskDirectoryPath(workspaceDir, taskId);
+  if (fs.existsSync(taskDirectory)) {
+    fail(`任务已存在：${taskId}`, { code: 'TASK_EXISTS', taskId, taskDirectory });
+  }
+  fs.mkdirSync(taskDirectory, { recursive: true });
+  copyTemplateFiles(taskDirectory);
+  ensureKnowledgeDirectory(workspaceDir);
+  const now = new Date().toISOString();
+  const taskObject = {
+    id: taskId,
+    title,
+    phase: 'P0-intake',
+    verifyLevel: null,
+    gates: { g1: false, g2: false },
+    requirement: null,
+    repos: [],
+    history: [{ at: now, to: 'P0-intake', note: 'created' }],
+    createdAt: now,
+    updatedAt: now,
+  };
+  const reposFile = values.get('repos');
+  if (reposFile) {
+    taskObject.repos = readJsonFile(path.resolve(reposFile), []);
+  }
+  const requirementQuery = values.get('requirement');
+  let linkResult = { linked: false, reason: 'NOT_REQUESTED', message: '未指定平台需求' };
+  if (requirementQuery) {
+    linkResult = await attachRequirement(taskObject, requirementQuery);
+  }
+  saveTask(workspaceDir, taskObject);
+  markLastTask(workspaceDir, taskId);
+  printResult({
+    ok: true,
+    action: 'create',
+    taskDirectory,
+    task: taskObject,
+    nextStep: describeNextStep(taskObject),
+    requirementLink: linkResult,
+  });
+}
+
+function resolveTaskId(values, workspaceDir) {
+  if (values.get('_taskId')) return values.get('_taskId');
+  const workspaceObject = readJsonFile(path.join(workspaceDir, 'workspace.json'));
+  if (workspaceObject && workspaceObject.lastTaskId) return workspaceObject.lastTaskId;
+  fail('请指定任务ID，或先创建一个任务', { code: 'TASK_ID_REQUIRED' });
+}
+
+function handleStatus({ values }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const taskObject = loadTask(workspaceDir, taskId);
+  printResult({
+    ok: true,
+    action: 'status',
+    taskDirectory: taskDirectoryPath(workspaceDir, taskId),
+    files: buildTaskFilePathMap(taskDirectoryPath(workspaceDir, taskId)),
+    knowledgeDir: ensureKnowledgeDirectory(workspaceDir),
+    phaseLabel: PHASE_LABEL_MAP[taskObject.phase],
+    task: taskObject,
+    nextStep: describeNextStep(taskObject),
+  });
+}
+
+function handleList(_argumentObject, workspaceDir) {
+  const tasksDirectory = path.join(workspaceDir, 'tasks');
+  const taskIdList = fs.existsSync(tasksDirectory)
+    ? fs.readdirSync(tasksDirectory).filter((name) => fs.existsSync(path.join(tasksDirectory, name, 'task.json')))
+    : [];
+  const taskSummaryList = taskIdList.map((taskId) => {
+    const taskObject = readJsonFile(path.join(tasksDirectory, taskId, 'task.json'));
+    return {
+      id: taskId,
+      title: taskObject.title,
+      phase: taskObject.phase,
+      phaseLabel: PHASE_LABEL_MAP[taskObject.phase],
+      verifyLevel: taskObject.verifyLevel,
+      updatedAt: taskObject.updatedAt,
+    };
+  });
+  printResult({ ok: true, action: 'list', workspaceDir, taskList: taskSummaryList });
+}
+
+/** 返工回退到某阶段时，回到该阶段之前才会作废对应的 Gate（回到开发阶段返工时方案确认仍然有效） */
+function resetGatesForRework(taskObject, targetIndex) {
+  for (const [phaseName, gateName] of Object.entries(GATE_REQUIRED_TO_ENTER)) {
+    if (PHASE_LIST.indexOf(phaseName) >= targetIndex) {
+      taskObject.gates[gateName] = false;
+    }
+  }
+}
+
+function handleAdvance({ values }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const taskObject = loadTask(workspaceDir, taskId);
+  const currentIndex = PHASE_LIST.indexOf(taskObject.phase);
+  const targetPhase = values.get('to') || PHASE_LIST[currentIndex + 1];
+  if (!PHASE_LIST.includes(targetPhase)) {
+    fail(`未知阶段：${targetPhase}`, { code: 'UNKNOWN_PHASE', phaseList: PHASE_LIST });
+  }
+  const targetIndex = PHASE_LIST.indexOf(targetPhase);
+  if (targetIndex === currentIndex) {
+    printResult({ ok: true, action: 'advance', changed: false, task: taskObject, nextStep: describeNextStep(taskObject) });
+    return;
+  }
+  if (targetIndex > currentIndex) {
+    // 返工回到受门控的阶段后，未重新确认前不允许继续往前推进
+    const currentGateName = GATE_REQUIRED_TO_ENTER[taskObject.phase];
+    if (currentGateName && !taskObject.gates[currentGateName]) {
+      fail(`当前阶段「${PHASE_LABEL_MAP[taskObject.phase]}」需要先重新确认 ${currentGateName} 才能继续`, {
+        code: 'GATE_NOT_CONFIRMED',
+        requiredGate: currentGateName,
+        blockedPhase: taskObject.phase,
+      });
+    }
+    for (let index = currentIndex + 1; index <= targetIndex; index += 1) {
+      const gateName = GATE_REQUIRED_TO_ENTER[PHASE_LIST[index]];
+      if (gateName && !taskObject.gates[gateName]) {
+        fail(`进入「${PHASE_LABEL_MAP[PHASE_LIST[index]]}」前需要先确认 ${gateName}`, {
+          code: 'GATE_NOT_CONFIRMED',
+          requiredGate: gateName,
+          blockedPhase: PHASE_LIST[index],
+        });
+      }
+    }
+  } else {
+    resetGatesForRework(taskObject, targetIndex);
+  }
+  const previousPhase = taskObject.phase;
+  taskObject.phase = targetPhase;
+  taskObject.history.push({ at: new Date().toISOString(), from: previousPhase, to: targetPhase });
+  saveTask(workspaceDir, taskObject);
+  markLastTask(workspaceDir, taskId);
+  printResult({ ok: true, action: 'advance', changed: true, task: taskObject, nextStep: describeNextStep(taskObject) });
+}
+
+function handleGate({ values, flags }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const gateName = values.get('_gate');
+  if (!['g1', 'g2'].includes(gateName)) fail('Gate 只能是 g1 或 g2', { code: 'UNKNOWN_GATE' });
+  if (!flags.has('confirm')) {
+    fail('只有用户明确确认后才能加 --confirm 置位 Gate', { code: 'CONFIRM_REQUIRED', gate: gateName });
+  }
+  const taskObject = loadTask(workspaceDir, taskId);
+  taskObject.gates[gateName] = true;
+  taskObject.history.push({ at: new Date().toISOString(), gate: gateName, confirmed: true });
+  saveTask(workspaceDir, taskObject);
+  printResult({ ok: true, action: 'gate', task: taskObject, nextStep: describeNextStep(taskObject) });
+}
+
+function handleSet({ values }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const taskObject = loadTask(workspaceDir, taskId);
+  const fieldName = values.get('_field');
+  if (fieldName === 'verifyLevel') {
+    const levelValue = String(values.get('_value') || '').toUpperCase();
+    if (!VERIFY_LEVEL_LIST.includes(levelValue)) {
+      fail('验收等级只能是 L0、L1、L2', { code: 'UNKNOWN_VERIFY_LEVEL' });
+    }
+    taskObject.verifyLevel = levelValue;
+  } else if (fieldName === 'repos') {
+    taskObject.repos = readJsonFile(path.resolve(values.get('_value')), []);
+  } else {
+    fail('只能设置 verifyLevel 或 repos', { code: 'UNKNOWN_FIELD' });
+  }
+  saveTask(workspaceDir, taskObject);
+  printResult({ ok: true, action: 'set', field: fieldName, task: taskObject });
+}
+
+async function handleRefresh({ values }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const taskObject = loadTask(workspaceDir, taskId);
+  if (!taskObject.requirement || !taskObject.requirement.taskId) {
+    fail('该任务没有关联平台需求，无法刷新', { code: 'NO_REQUIREMENT_LINK' });
+  }
+  let platformTaskList;
+  try {
+    platformTaskList = await fetchPlatformTaskList();
+  } catch (error) {
+    fail(`平台未启动或无法连接：${error.message}`, { code: 'PLATFORM_UNREACHABLE' });
+  }
+  const matchedTask = platformTaskList.find(
+    (taskItem) => String(taskItem.id) === String(taskObject.requirement.taskId)
+  );
+  if (!matchedTask) {
+    fail('平台上已找不到该需求；任务里已有的快照仍然保留，可以继续使用', {
+      code: 'REQUIREMENT_DELETED',
+      keptSnapshot: taskObject.requirement,
+    });
+  }
+  taskObject.requirement = buildRequirementSnapshot(matchedTask);
+  taskObject.repos = buildRepoListFromSnapshot(taskObject.requirement);
+  saveTask(workspaceDir, taskObject);
+  printResult({ ok: true, action: 'refresh', task: taskObject });
+}
+
+/** 给已存在的任务关联或更换平台需求（用于建任务时匹配到多个、或当时平台未启动的情况） */
+async function handleLink({ values }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const requirementQuery = values.get('requirement');
+  if (!requirementQuery) fail('请用 --requirement 提供需求名或平台任务ID', { code: 'REQUIREMENT_REQUIRED' });
+  const taskObject = loadTask(workspaceDir, taskId);
+  const linkResult = await attachRequirement(taskObject, requirementQuery);
+  if (!linkResult.linked) {
+    fail(linkResult.message, { code: linkResult.reason, candidateList: linkResult.candidateList || [] });
+  }
+  saveTask(workspaceDir, taskObject);
+  markLastTask(workspaceDir, taskId);
+  printResult({ ok: true, action: 'link', task: taskObject });
+}
+
+async function main() {
+  const [commandName, ...restArgumentList] = process.argv.slice(2);
+  const argumentObject = parseArguments(restArgumentList);
+  if (commandName === 'init') {
+    await handleInit(argumentObject);
+    return;
+  }
+  const workspaceDir = requireWorkspace();
+  const positionalList = argumentObject.positionalList;
+  argumentObject.values.set('_taskId', positionalList[0]);
+  if (commandName === 'create') {
+    argumentObject.values.set('_title', argumentObject.values.get('title'));
+    if (!argumentObject.values.get('_title')) fail('请用 --title 提供任务标题', { code: 'TITLE_REQUIRED' });
+    await handleCreate(argumentObject, workspaceDir);
+  } else if (commandName === 'link') {
+    await handleLink(argumentObject, workspaceDir);
+  } else if (commandName === 'status') {
+    handleStatus(argumentObject, workspaceDir);
+  } else if (commandName === 'list') {
+    handleList(argumentObject, workspaceDir);
+  } else if (commandName === 'advance') {
+    handleAdvance(argumentObject, workspaceDir);
+  } else if (commandName === 'gate') {
+    argumentObject.values.set('_gate', positionalList[1]);
+    handleGate(argumentObject, workspaceDir);
+  } else if (commandName === 'set') {
+    argumentObject.values.set('_field', positionalList[1]);
+    argumentObject.values.set('_value', argumentObject.values.get('file') || positionalList[2]);
+    handleSet(argumentObject, workspaceDir);
+  } else if (commandName === 'refresh') {
+    await handleRefresh(argumentObject, workspaceDir);
+  } else {
+    fail(`未知命令：${commandName || '(空)'}`, {
+      code: 'UNKNOWN_COMMAND',
+      usage: [
+        'init [--dir <目录>] [--force]',
+        'create <任务ID> --title "<标题>" [--requirement <需求名或任务ID>] [--repos <json文件>]',
+        'link <任务ID> --requirement <需求名或任务ID>',
+        'status [<任务ID>]',
+        'list',
+        'advance <任务ID> [--to <阶段>]',
+        'gate <任务ID> <g1|g2> --confirm',
+        'set <任务ID> verifyLevel <L0|L1|L2>',
+        'set <任务ID> repos <json文件>',
+        'refresh <任务ID>',
+      ],
+    });
+  }
+}
+
+main().catch((error) => {
+  fail(error && error.message ? error.message : String(error));
+});

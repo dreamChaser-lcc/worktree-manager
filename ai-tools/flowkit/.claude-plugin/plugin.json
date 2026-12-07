@@ -1,0 +1,16 @@
+{
+  "name": "flowkit",
+  "version": "0.1.0",
+  "description": "前端需求开发工作流：登记输入 → 调研 → 方案 → 开发 → 自检 → 验收 → 文档沉淀，带阶段门控、断点续做和分级验收。",
+  "author": {
+    "name": "lcc"
+  },
+  "license": "MIT",
+  "keywords": [
+    "workflow",
+    "frontend",
+    "requirement",
+    "figma",
+    "verification"
+  ]
+}

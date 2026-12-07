@@ -1,0 +1,85 @@
+# 任务目录与命令
+
+## 存放位置
+
+- 任务目录在初始化时选择一次，之后不再更改；位置记录在 `~/.flowkit/config.json`。
+- 初始化时如果 worktree-manager 平台在运行，默认建议放在平台数据目录下的 `flowkit/`。
+- 任务目录不放进任何业务仓库。
+- 任务目录本身是一个 git 仓库（主仓库的子模块）。里面的 `tasks/` 和 `knowledge/` 会进版本库，**提交由用户手动做**：先在任务目录里提交并推送，再回主仓库提交子模块指针。flowkit 不执行任何 git 操作。
+
+## 目录结构
+
+```
+<任务目录>/
+├── README.md
+├── workspace.json          最近操作的任务
+├── knowledge/              统一知识库，所有任务共用（见 references/knowledge.md）
+│   ├── INDEX.md
+│   ├── profiles/<项目名>.md
+│   └── lessons/<类别>.md
+└── tasks/
+    └── <任务ID>/
+        ├── task.json       状态：阶段、验收等级、Gate、需求快照、项目路径、历史
+        ├── input.md        原始输入
+        ├── plan.md         方案
+        ├── 测试用例与自测结果.md   测试用例、每条用例的结果、发现的问题
+        ├── verification.md 自检记录：诊断、代码审查问题、未验证项
+        └── knowledge-draft.md     知识库候选，P6 逐条确认后入库
+```
+
+两份记录的分工：`测试用例与自测结果.md` 回答“需求做对了没有”，`verification.md` 回答“代码本身有没有问题”。`status` 命令会返回这些文件的完整路径（`files`）和知识库的完整路径（`knowledgeDir`）。知识库目录不存在时，`init`、`create`、`status` 会自动建好骨架。
+
+`task.json` 的字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `phase` | 当前阶段，取值见 `references/phases.md` |
+| `verifyLevel` | 验收等级：`L0` / `L1` / `L2`，方案阶段确定 |
+| `gates.g1` / `gates.g2` | 方案确认、验收确认是否已由用户确认 |
+| `requirement` | 平台需求的快照；删除平台需求后仍然保留 |
+| `repos` | 涉及的项目：名称、主仓库地址、本次 worktree 路径、git 远程地址 |
+| `history` | 阶段流转和 Gate 确认记录 |
+
+## 任务 ID
+
+- 用户指定就用用户的；没指定时用 `T-<yyyyMMdd>-<简短英文或拼音>`，并告知用户。
+- 只能包含字母、数字、点、下划线、连字符。
+
+## 命令速查
+
+脚本路径：`${CLAUDE_PLUGIN_ROOT}/scripts/flowkit.mjs`。所有命令成功时输出 JSON。
+
+| 命令 | 作用 |
+| --- | --- |
+| `init [--dir <目录>]` | 初始化；已初始化则保持不变 |
+| `create <任务ID> --title "<标题>" [--requirement <需求名或任务ID>]` | 建任务，可同时关联平台需求 |
+| `link <任务ID> --requirement <需求名或任务ID>` | 给已有任务关联或更换平台需求 |
+| `list` | 列出全部任务 |
+| `status [<任务ID>]` | 查看阶段、Gate、下一步和任务文件的完整路径；省略 ID 时取最近操作的任务 |
+| `advance <任务ID> [--to <阶段>]` | 推进到下一阶段，或回退到更早的阶段 |
+| `gate <任务ID> <g1\|g2> --confirm` | 用户确认后置位 Gate |
+| `set <任务ID> verifyLevel <L0\|L1\|L2>` | 设置验收等级 |
+| `set <任务ID> repos <json文件>` | 平台不可用时手工登记项目路径 |
+| `refresh <任务ID>` | 重新从平台抄一次快照 |
+
+## 手工登记项目路径
+
+平台不可用或需求不在平台时，准备一个 JSON 文件后用 `set ... repos` 写入：
+
+```json
+[
+  {
+    "name": "项目名",
+    "mainRepoPath": "D:/path/to/main-repo",
+    "worktreePath": "D:/path/to/worktree",
+    "remoteUrl": "git@example.com:group/repo.git"
+  }
+]
+```
+
+## 返回码
+
+- `GATE_NOT_CONFIRMED`：需要用户确认对应的 Gate。
+- `PLATFORM_UNREACHABLE`：平台未启动，改用手工登记。
+- `NOT_FOUND` / `MULTIPLE_MATCH`：需求没找到或匹配到多个，见 `references/platform-link.md`。
+- `REQUIREMENT_DELETED`：平台上已删除该需求；任务里的快照仍然可用。
