@@ -76,7 +76,7 @@ P0 登记输入 → P1 需求分析与调研 → P2 方案 → G1 → P3 开发 
 
 - 初始化时**选择一次**任务目录，之后不改；换位置必须用户明确同意并 `--force`。
 - 默认建议：worktree-manager 数据目录下 `flowkit/`（当前本机是 `D:\softwares\worktree-manager\flowkit`）。
-- **用户本机的实际位置**：`D:\project\lcc-github\worktree-manager\flowkit-records`（用户第一次使用时自选，2026-12-04 从 `flowkit` 改名为 `flowkit-records`，与记录仓库同名）。已改造成主仓库的子模块，远程是记录仓库 `https://github.com/dreamChaser-lcc/flowkit-records.git`（私有），见 3.17。
+- **用户本机的实际位置**：`D:\project\lcc-github\worktree-manager\flowkit-records`（用户第一次使用时自选，2026-12-04 从 `flowkit` 改名为 `flowkit-records`，与记录仓库同名）。已改造成主仓库的子模块，远程是记录仓库 `git@github.com:dreamChaser-lcc/flowkit-records.git`（私有），见 3.17。
 - 平台未启动时建议 `~/.flowkit/workspace`。
 - 位置指针：`~/.flowkit/config.json`。
 - 任务目录结构：`tasks/<任务ID>/{task.json,input.md,plan.md,测试用例与自测结果.md,verification.md,knowledge-draft.md}`，以及所有任务共用的 `knowledge/`（见 3.14）。
@@ -166,7 +166,7 @@ P0 登记输入 → P1 需求分析与调研 → P2 方案 → G1 → P3 开发 
 
 ### 3.16 记录仓库与文档页（2026-12-04 确认）
 
-- **记录放子模块（用户选的是 git 子模块，不是独立仓库）**：`flowkit/` 是主仓库的子模块，远程 `https://github.com/dreamChaser-lcc/flowkit-records.git`（用户确认为私有）。任务记录和知识库都进这个仓库，包括租户 ID、测试手机号、接口文档全文副本（用户明确要求保留复制全文的现有机制，不改）。
+- **记录放子模块（用户选的是 git 子模块，不是独立仓库）**：`flowkit/` 是主仓库的子模块，远程 `git@github.com:dreamChaser-lcc/flowkit-records.git`（用户确认为私有）。任务记录和知识库都进这个仓库，包括租户 ID、测试手机号、接口文档全文副本（用户明确要求保留复制全文的现有机制，不改）。
 - **提交全手动**：子模块的提交和推送由用户自己做，两步——先在记录仓库提交并推送，再回主仓库提交指针。`fk-publish` 这类命令以后再做（用户 Q10 选 A）。
 - 改造由助手执行：记录仓库初始化 + 首提交（`bfdc037`）、主仓库 `git rm --cached`、手写 `.gitmodules`、`git add` 记下 gitlink（`160000`）、主仓库本地提交 `d5222d8`、`git submodule init`。**没有推送任何远程**。
 - **目录名与仓库名统一为 `flowkit-records`**（2026-12-04 用户决定）：原目录 `flowkit/` 与记录仓库 `flowkit-records` 不同名，且与插件源码 `ai-tools/flowkit/` 撞名。改名时 `git mv flowkit` 被系统拒绝（目录被占用），改为逐个搬子项到新目录、删空旧目录；主仓库提交 `22bf452`（改名）和 `bac0358`（段名统一）。`~/.flowkit/config.json` 的 `workspaceDir` 已用 `init --dir … --force` 更新。`.gitmodules` 现在是 `[submodule "flowkit-records"] path = flowkit-records`。
@@ -333,7 +333,7 @@ ai-tools/flowkit/
 | 配置指针 | `%USERPROFILE%\.flowkit\config.json` |
 | 默认任务目录 | `D:\softwares\worktree-manager\flowkit`（平台数据目录下） |
 | 用户本机实际的任务目录 | `D:\project\lcc-github\worktree-manager\flowkit-records`（主仓库的子模块；`tasks/` 放任务，`knowledge/` 是知识库） |
-| 记录仓库 | `https://github.com/dreamChaser-lcc/flowkit-records.git`（私有，见 3.16；未推送） |
+| 记录仓库 | `git@github.com:dreamChaser-lcc/flowkit-records.git`（私有，见 3.16；未推送） |
 | 需求文档页 | 平台菜单“需求文档”，`web/src/components/FlowkitDocsPanel.jsx` |
 | 文档接口 | `server/src/routes/flowkit-docs-routes.js`，`/api/flowkit/*` |
 | 平台接口 | `http://127.0.0.1:5210`（只读需求任务接口） |
