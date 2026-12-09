@@ -62,9 +62,14 @@ beforeAll(async () => {
     {
       id: 'T-20261205-newer',
       title: '更新的任务',
+      taskType: 'requirement',
       phase: 'done',
       verifyLevel: 'L0',
       gates: { g1: true, g2: true },
+      roundList: [
+        { round: 1, type: 'requirement', startedAt: '2026-12-05T10:00:00.000Z', finishedAt: '2026-12-05T10:30:00.000Z' },
+        { round: 2, type: 'bug', severity: '一般', startedAt: '2026-12-05T10:30:00.000Z', finishedAt: null }
+      ],
       createdAt: '2026-12-05T10:00:00.000Z',
       updatedAt: '2026-12-05T11:00:00.000Z'
     },
@@ -106,6 +111,10 @@ describe('flowkit 文档接口', () => {
     expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261204-sample').bugSeverity).toBe('严重');
     expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261205-newer').taskType).toBe('requirement');
     expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261205-newer').bugSeverity).toBe(null);
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261205-newer').roundCount).toBe(2);
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261205-newer').bugRoundCount).toBe(1);
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261205-newer').currentRoundType).toBe('bug');
+    expect(body.taskList.find((taskItem) => taskItem.id === 'T-20261204-sample').roundCount).toBe(1);
     expect(body.knowledge.profileNameList).toEqual(['sample-project']);
     expect(body.knowledge.lessonCategoryList).toEqual(['布局与样式']);
   });

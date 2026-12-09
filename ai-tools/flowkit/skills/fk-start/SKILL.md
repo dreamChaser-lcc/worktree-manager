@@ -34,6 +34,22 @@ node <脚本> create <任务ID> --title "<标题>" [--requirement "<需求名或
 - `linked: true`：把关联到的需求名、分支、涉及项目列给用户确认。
 - `MULTIPLE_MATCH`：把候选列表给用户选，确认后运行 `link <任务ID> --requirement <平台任务ID>`。
 - `NOT_FOUND` / `PLATFORM_UNREACHABLE`：询问用户是换个名字再关联（`link`），还是手工提供项目路径；手工路径按 `references/task-layout.md` 写入。
+- `EXISTING_REQUIREMENT_TASK`：这个需求已经有任务（返回 `taskList`）。不要换任务 ID 重试；把已有任务列给用户，转到那个任务继续；同需求再次出缺陷时转 `/fk-fix` 开修复轮次。
+
+## 2.1 查同需求的旧缺陷任务
+
+`requirementLink.linked` 为 true 时，运行：
+
+```
+node <脚本> find --requirement <平台任务ID>
+```
+
+返回的 `taskList` 里如果有 `taskType: bug` 的独立缺陷任务（一般是先 `/fk-fix` 建的），**用统一提问格式问用户要不要并进这个需求任务**：
+
+- 用户同意并进：运行 `fix <需求任务ID> --from <缺陷任务ID> --severity <该任务等级>`；然后把缺陷任务 `input.md` 的“缺陷快照”追加到需求任务 `input.md` 的 `## 第 N 轮 缺陷修复`，方案、用例、自检按轮追加小节；核对内容都在后删除缺陷任务目录。
+- 用户不同意：保留独立缺陷任务，告诉用户它会单独出现在平台任务列表里。
+
+`taskList` 里如果有的是 `taskType: requirement` 的任务，不要动它，提示用户已经有任务、继续用那个。
 
 ## 3. 登记输入
 

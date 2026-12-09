@@ -34,10 +34,14 @@ const FLOWKIT_TASK_TYPE_LABEL_MAP = {
 
 function buildTaskTypeText(taskItem) {
   const typeLabel = FLOWKIT_TASK_TYPE_LABEL_MAP[taskItem.taskType] || FLOWKIT_TASK_TYPE_LABEL_MAP.requirement;
+  const roundText =
+    Number(taskItem.roundCount) > 1
+      ? ` · ${taskItem.roundCount} 轮${taskItem.bugRoundCount ? `（含 ${taskItem.bugRoundCount} 次缺陷修复）` : ''}`
+      : '';
   if (taskItem.taskType === 'bug' && taskItem.bugSeverity) {
-    return `${typeLabel} · ${taskItem.bugSeverity}`;
+    return `${typeLabel} · ${taskItem.bugSeverity}${roundText}`;
   }
-  return typeLabel;
+  return `${typeLabel}${roundText}`;
 }
 
 const FLOWKIT_PHASE_FILTER_OPTION_LIST = ['全部', ...Object.keys(FLOWKIT_PHASE_LABEL_MAP)];

@@ -25,7 +25,7 @@
         ├── 测试用例与自测结果.md   测试用例、每条用例的结果、发现的问题
         ├── verification.md 自检记录：诊断、代码审查问题、未验证项
         ├── knowledge-draft.md     知识库候选，P6 逐条确认后入库
-        └── 修复说明.md     仅 bug 任务，P6 生成，可粘贴到 TAPD
+        └── 修复说明-第N轮.md  仅有缺陷轮次时生成，P6 产出，可粘贴到 TAPD
 ```
 
 两份记录的分工：`测试用例与自测结果.md` 回答“需求做对了没有”，`verification.md` 回答“代码本身有没有问题”。`status` 命令会返回这些文件的完整路径（`files`）和知识库的完整路径（`knowledgeDir`）。知识库目录不存在时，`init`、`create`、`status` 会自动建好骨架。
@@ -36,7 +36,9 @@
 | --- | --- |
 | `phase` | 当前阶段，取值见 `references/phases.md` |
 | `taskType` | 任务类型：`requirement` 需求开发 / `bug` 缺陷修复 |
-| `bugSeverity` | 缺陷等级：`致命` / `严重` / `一般` / `轻微`；需求任务为 `null` |
+| `bugSeverity` | 缺陷等级：`致命` / `严重` / `一般` / `轻微`；需求任务为 `null`；多轮时取最高一档 |
+| `roundList` | 轮次列表：每轮 `{ round, type, severity, startedAt, finishedAt }`；需求任务第 1 轮是需求，之后每次缺陷修复追加一轮；阶段和 Gate 始终针对最新一轮 |
+| `mergedInto` | 该独立缺陷任务已被并入哪个任务（归并后保留这个标记，目录由用户确认后删除） |
 | `verifyLevel` | 验收等级：`L0` / `L1` / `L2`，方案阶段确定 |
 | `gates.g1` / `gates.g2` | 方案确认、验收确认是否已由用户确认 |
 | `requirement` | 平台需求的快照；删除平台需求后仍然保留 |
@@ -55,8 +57,10 @@
 | 命令 | 作用 |
 | --- | --- |
 | `init [--dir <目录>]` | 初始化；已初始化则保持不变 |
-| `create <任务ID> --title "<标题>" [--type requirement\|bug] [--severity <等级>] [--requirement <需求名或任务ID>]` | 建任务，可同时关联平台需求；bug 任务用缺陷模板生成 `input.md` |
+| `create <任务ID> --title "<标题>" [--type requirement\|bug] [--severity <等级>] [--requirement <需求名或任务ID>] [--standalone]` | 建任务，可同时关联平台需求；bug 任务用缺陷模板生成 `input.md`；同需求已有任务时拒绝创建（`EXISTING_REQUIREMENT_TASK`），`--standalone` 才会建独立缺陷任务 |
 | `link <任务ID> --requirement <需求名或任务ID>` | 给已有任务关联或更换平台需求 |
+| `find --requirement <需求名或任务ID>` | 查这个平台需求下已有哪些任务（建任务前先查，避免同需求两个任务） |
+| `fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--note "<说明>"] [--force]` | 在需求任务上开缺陷修复轮次：回到 P1、作废 G1/G2、`roundList` 追加一轮；`--from` 吸收之前建的独立缺陷任务 |
 | `list` | 列出全部任务 |
 | `status [<任务ID>]` | 查看阶段、Gate、下一步和任务文件的完整路径；省略 ID 时取最近操作的任务 |
 | `advance <任务ID> [--to <阶段>]` | 推进到下一阶段，或回退到更早的阶段 |

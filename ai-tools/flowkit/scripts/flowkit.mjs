@@ -7,6 +7,8 @@
  *   node flowkit.mjs init [--dir <目录>] [--force]
  *   node flowkit.mjs create <任务ID> --title "<标题>" [--type requirement|bug] [--severity <等级>] [--requirement <需求名或平台任务ID>] [--repos <json文件>]
  *   node flowkit.mjs link <任务ID> --requirement <需求名或平台任务ID>
+ *   node flowkit.mjs find --requirement <需求名或平台任务ID>
+ *   node flowkit.mjs fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--force]
  *   node flowkit.mjs status [<任务ID>]
  *   node flowkit.mjs list
  *   node flowkit.mjs advance <任务ID> [--to <阶段>]
@@ -57,6 +59,8 @@ const VERIFY_LEVEL_LIST = ['L0', 'L1', 'L2'];
 const TASK_TYPE_LIST = ['requirement', 'bug'];
 /** 缺陷严重程度，只用于 bug 任务 */
 const BUG_SEVERITY_LIST = ['致命', '严重', '一般', '轻微'];
+/** 合并多轮缺陷等级时的高低顺序（从低到高） */
+const BUG_SEVERITY_ORDER = ['轻微', '一般', '严重', '致命'];
 const DONE_PHASE = 'done';
 /** 建任务时从 templates/ 复制的任务文件；status 按这份清单返回文件路径 */
 const TASK_FILE_NAME_MAP = {
@@ -374,7 +378,7 @@ function copyTemplateFiles(taskDirectory, taskType) {
   }
 }
 
-/** 任务文件的完整路径，由 status 返回，方便调用方直接打开 */
+/** 任务文件路径映射：status 返回，方便调用方直接打开 */
 function buildTaskFilePathMap(taskDirectory) {
   return Object.fromEntries(
     Object.entries(TASK_FILE_NAME_MAP).map(([fileKey, fileName]) => [
@@ -384,7 +388,71 @@ function buildTaskFilePathMap(taskDirectory) {
   );
 }
 
-async function handleCreate({ values }, workspaceDir) {
+/**
+ * 任务轮次：老任务没有 roundList 时按第 1 轮补齐（只在内存里补，不写回文件）；
+ * 需求轮次和缺陷修复轮次同时存在时，阶段与 Gate 始终针对最新一轮。
+ */
+function buildRoundList(taskObject) {
+  if (Array.isArray(taskObject.roundList) && taskObject.roundList.length > 0) {
+    return taskObject.roundList;
+  }
+  return [
+    {
+      round: 1,
+      type: taskObject.taskType || 'requirement',
+      severity: taskObject.bugSeverity || null,
+      startedAt: taskObject.createdAt || null,
+      finishedAt: taskObject.phase === DONE_PHASE ? taskObject.updatedAt || null : null,
+    },
+  ];
+}
+
+function buildRoundSummary(taskObject) {
+  const roundList = buildRoundList(taskObject);
+  const currentRound = roundList[roundList.length - 1];
+  return {
+    roundCount: roundList.length,
+    bugRoundCount: roundList.filter((roundItem) => roundItem.type === 'bug').length,
+    currentRound: currentRound.round,
+    currentRoundType: currentRound.type,
+    roundList,
+  };
+}
+
+/** 取两个缺陷等级里更高的一个；空值不参与比较 */
+function maxBugSeverity(firstSeverity, secondSeverity) {
+  const firstIndex = BUG_SEVERITY_ORDER.indexOf(firstSeverity);
+  const secondIndex = BUG_SEVERITY_ORDER.indexOf(secondSeverity);
+  if (firstIndex < 0) return secondIndex >= 0 ? secondSeverity : null;
+  if (secondIndex < 0) return firstSeverity;
+  return firstIndex >= secondIndex ? firstSeverity : secondSeverity;
+}
+
+/** 读出任务目录下所有任务的状态文件；坏掉的文件跳过 */
+function collectTaskObjectList(workspaceDir) {
+  const tasksDirectory = path.join(workspaceDir, 'tasks');
+  if (!fs.existsSync(tasksDirectory)) return [];
+  return fs
+    .readdirSync(tasksDirectory, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => readJsonFile(path.join(tasksDirectory, entry.name, 'task.json')))
+    .filter(Boolean);
+}
+
+/** 同平台需求下的所有任务（含需求任务和独立 bug 任务） */
+function findTasksWithRequirement(workspaceDir, requirementTaskId) {
+  return collectTaskObjectList(workspaceDir)
+    .filter((taskObject) => taskObject.requirement && String(taskObject.requirement.taskId) === String(requirementTaskId))
+    .map((taskObject) => ({
+      id: taskObject.id,
+      title: taskObject.title,
+      taskType: taskObject.taskType || 'requirement',
+      phase: taskObject.phase,
+      ...buildRoundSummary(taskObject),
+    }));
+}
+
+async function handleCreate({ values, flags }, workspaceDir) {
   const taskId = values.get('_taskId');
   const title = values.get('_title');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
@@ -404,13 +472,6 @@ async function handleCreate({ values }, workspaceDir) {
   if (severityValue && taskType !== 'bug') {
     fail('只有 bug 任务可以设置缺陷等级', { code: 'SEVERITY_REQUIRES_BUG_TASK' });
   }
-  const taskDirectory = taskDirectoryPath(workspaceDir, taskId);
-  if (fs.existsSync(taskDirectory)) {
-    fail(`任务已存在：${taskId}`, { code: 'TASK_EXISTS', taskId, taskDirectory });
-  }
-  fs.mkdirSync(taskDirectory, { recursive: true });
-  copyTemplateFiles(taskDirectory, taskType);
-  ensureKnowledgeDirectory(workspaceDir);
   const now = new Date().toISOString();
   const taskObject = {
     id: taskId,
@@ -422,6 +483,7 @@ async function handleCreate({ values }, workspaceDir) {
     gates: { g1: false, g2: false },
     requirement: null,
     repos: [],
+    roundList: [{ round: 1, type: taskType, severity: severityValue || null, startedAt: now, finishedAt: null }],
     history: [{ at: now, to: 'P0-intake', note: 'created' }],
     createdAt: now,
     updatedAt: now,
@@ -435,6 +497,37 @@ async function handleCreate({ values }, workspaceDir) {
   if (requirementQuery) {
     linkResult = await attachRequirement(taskObject, requirementQuery);
   }
+  const allowSeparateTask = flags.has('standalone');
+  if (linkResult.linked && !allowSeparateTask) {
+    const existingTaskList = findTasksWithRequirement(workspaceDir, taskObject.requirement.taskId);
+    const existingRequirementTask = existingTaskList.find(
+      (taskItem) => (taskItem.taskType || 'requirement') === 'requirement'
+    );
+    if (taskType === 'requirement' && existingRequirementTask) {
+      fail(`这个需求已经有需求任务：${existingRequirementTask.id}，不要再建第二个；继续用它`, {
+        code: 'EXISTING_REQUIREMENT_TASK',
+        requirementTaskId: taskObject.requirement.taskId,
+        taskList: existingTaskList,
+      });
+    }
+    if (taskType === 'bug' && existingTaskList.length > 0) {
+      fail(
+        `这个需求已经有任务：${existingTaskList.map((taskItem) => taskItem.id).join('、')}；不要新建缺陷任务，用 fix 在已有任务上开缺陷修复轮次`,
+        {
+          code: 'EXISTING_REQUIREMENT_TASK',
+          requirementTaskId: taskObject.requirement.taskId,
+          taskList: existingTaskList,
+        }
+      );
+    }
+  }
+  const taskDirectory = taskDirectoryPath(workspaceDir, taskId);
+  if (fs.existsSync(taskDirectory)) {
+    fail(`任务已存在：${taskId}`, { code: 'TASK_EXISTS', taskId, taskDirectory });
+  }
+  fs.mkdirSync(taskDirectory, { recursive: true });
+  copyTemplateFiles(taskDirectory, taskType);
+  ensureKnowledgeDirectory(workspaceDir);
   saveTask(workspaceDir, taskObject);
   markLastTask(workspaceDir, taskId);
   printResult({
@@ -466,6 +559,7 @@ function handleStatus({ values }, workspaceDir) {
     phaseLabel: PHASE_LABEL_MAP[taskObject.phase],
     taskType: taskObject.taskType || 'requirement',
     bugSeverity: taskObject.bugSeverity || null,
+    roundSummary: buildRoundSummary(taskObject),
     task: taskObject,
     nextStep: describeNextStep(taskObject),
   });
@@ -486,6 +580,10 @@ function handleList(_argumentObject, workspaceDir) {
       phase: taskObject.phase,
       phaseLabel: PHASE_LABEL_MAP[taskObject.phase],
       verifyLevel: taskObject.verifyLevel,
+      roundCount: buildRoundSummary(taskObject).roundCount,
+      bugRoundCount: buildRoundSummary(taskObject).bugRoundCount,
+      currentRound: buildRoundSummary(taskObject).currentRound,
+      currentRoundType: buildRoundSummary(taskObject).currentRoundType,
       updatedAt: taskObject.updatedAt,
     };
   });
@@ -590,6 +688,147 @@ function handleSet({ values }, workspaceDir) {
   printResult({ ok: true, action: 'set', field: fieldName, task: taskObject });
 }
 
+/**
+ * 在已有任务上开一个缺陷修复轮次：阶段回到 P1，G1/G2 作废，历史里记明第几轮。
+ * 同一需求再次出缺陷时用它，不要新建任务；--from 用于吸收之前建的独立 bug 任务。
+ */
+function handleFix({ values, flags }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const taskObject = loadTask(workspaceDir, taskId);
+  if ((taskObject.taskType || 'requirement') === 'bug') {
+    fail('缺陷任务本身不能再开修复轮次；同一需求的缺陷应开在需求任务上', {
+      code: 'FIX_REQUIRES_REQUIREMENT_TASK',
+      taskId,
+    });
+  }
+  const severityValue = String(values.get('severity') || '').trim();
+  if (severityValue && !BUG_SEVERITY_LIST.includes(severityValue)) {
+    fail(`缺陷等级只能是：${BUG_SEVERITY_LIST.join('、')}`, {
+      code: 'UNKNOWN_BUG_SEVERITY',
+      bugSeverityList: BUG_SEVERITY_LIST,
+    });
+  }
+  const sourceTaskId = values.get('from') ? String(values.get('from')).trim() : '';
+  if (sourceTaskId && !fs.existsSync(taskDirectoryPath(workspaceDir, sourceTaskId))) {
+    fail(`要归并的任务不存在：${sourceTaskId}`, { code: 'SOURCE_TASK_NOT_FOUND', sourceTaskId });
+  }
+  const now = new Date().toISOString();
+  const roundList = buildRoundList(taskObject);
+  const openBugRound = roundList.find((roundItem) => roundItem.type === 'bug' && !roundItem.finishedAt);
+  // 已经有一个未关闭的缺陷轮次时，再次反馈缺陷就并入该轮，不再要求任务已完成
+  if (!openBugRound && taskObject.phase !== DONE_PHASE && !flags.has('force')) {
+    fail('任务还没完成，开缺陷修复轮次会回到 P1 并作废已确认的 Gate；确认要继续请加 --force', {
+      code: 'TASK_NOT_FINISHED',
+      currentPhase: taskObject.phase,
+    });
+  }
+  if (openBugRound) {
+    openBugRound.severity = maxBugSeverity(openBugRound.severity, severityValue);
+    taskObject.roundList = roundList;
+    taskObject.bugSeverity = maxBugSeverity(taskObject.bugSeverity, severityValue);
+    saveTask(workspaceDir, taskObject);
+    markLastTask(workspaceDir, taskId);
+    printResult({
+      ok: true,
+      action: 'fix',
+      reusedOpenRound: true,
+      taskDirectory: taskDirectoryPath(workspaceDir, taskId),
+      files: buildTaskFilePathMap(taskDirectoryPath(workspaceDir, taskId)),
+      round: openBugRound,
+      roundSummary: buildRoundSummary(taskObject),
+      mergedFrom: sourceTaskId || null,
+      task: taskObject,
+      nextStep: describeNextStep(taskObject),
+    });
+    return;
+  }
+  const activeRound = {
+    round: roundList.length + 1,
+    type: 'bug',
+    severity: severityValue || null,
+    note: values.get('note') || null,
+    startedAt: now,
+    finishedAt: null,
+  };
+  roundList.push(activeRound);
+  for (const roundItem of roundList) {
+    if (roundItem.round < activeRound.round && !roundItem.finishedAt) roundItem.finishedAt = now;
+  }
+  taskObject.roundList = roundList;
+  taskObject.bugSeverity = maxBugSeverity(taskObject.bugSeverity, severityValue);
+  const previousPhase = taskObject.phase;
+  taskObject.phase = 'P1-research';
+  taskObject.gates = { g1: false, g2: false };
+  taskObject.history.push({
+    at: now,
+    from: previousPhase,
+    to: 'P1-research',
+    note: `round ${activeRound.round}: 缺陷修复${sourceTaskId ? `（合并 ${sourceTaskId}）` : ''}`,
+  });
+  if (sourceTaskId) {
+    const sourceTaskObject = loadTask(workspaceDir, sourceTaskId);
+    sourceTaskObject.mergedInto = taskId;
+    sourceTaskObject.history.push({ at: now, note: `merged into ${taskId}` });
+    saveTask(workspaceDir, sourceTaskObject);
+  }
+  saveTask(workspaceDir, taskObject);
+  markLastTask(workspaceDir, taskId);
+  printResult({
+    ok: true,
+    action: 'fix',
+    taskDirectory: taskDirectoryPath(workspaceDir, taskId),
+    files: buildTaskFilePathMap(taskDirectoryPath(workspaceDir, taskId)),
+    round: activeRound,
+    roundSummary: buildRoundSummary(taskObject),
+    mergedFrom: sourceTaskId || null,
+    task: taskObject,
+    nextStep: describeNextStep(taskObject),
+  });
+}
+
+/** 查同一平台需求下已有的任务：建任务前先查，避免同需求出现两个任务 */
+async function handleFind({ values }, workspaceDir) {
+  const requirementQuery = values.get('requirement');
+  if (!requirementQuery) {
+    fail('请用 --requirement 提供需求名或平台任务ID', { code: 'REQUIREMENT_REQUIRED' });
+  }
+  let platformTaskList;
+  try {
+    platformTaskList = await fetchPlatformTaskList();
+  } catch (error) {
+    fail(`平台未启动或无法连接：${error.message}`, { code: 'PLATFORM_UNREACHABLE' });
+  }
+  const candidateList = matchPlatformTask(platformTaskList, requirementQuery);
+  if (candidateList.length === 0) {
+    printResult({ ok: true, action: 'find', found: false, reason: 'NOT_FOUND', taskList: [] });
+    return;
+  }
+  if (candidateList.length > 1) {
+    printResult({
+      ok: true,
+      action: 'find',
+      found: false,
+      reason: 'MULTIPLE_MATCH',
+      candidateList: candidateList.map((taskItem) => ({
+        taskId: taskItem.id,
+        requirementName: taskItem.requirementName,
+        branchName: taskItem.branchName,
+      })),
+      taskList: [],
+    });
+    return;
+  }
+  const requirementTaskId = candidateList[0].id;
+  printResult({
+    ok: true,
+    action: 'find',
+    found: true,
+    requirementTaskId,
+    requirementName: candidateList[0].requirementName,
+    taskList: findTasksWithRequirement(workspaceDir, requirementTaskId),
+  });
+}
+
 async function handleRefresh({ values }, workspaceDir) {
   const taskId = resolveTaskId(values, workspaceDir);
   const taskObject = loadTask(workspaceDir, taskId);
@@ -661,6 +900,10 @@ async function main() {
     argumentObject.values.set('_field', positionalList[1]);
     argumentObject.values.set('_value', argumentObject.values.get('file') || positionalList[2]);
     handleSet(argumentObject, workspaceDir);
+  } else if (commandName === 'fix') {
+    handleFix(argumentObject, workspaceDir);
+  } else if (commandName === 'find') {
+    await handleFind(argumentObject, workspaceDir);
   } else if (commandName === 'refresh') {
     await handleRefresh(argumentObject, workspaceDir);
   } else {
@@ -668,8 +911,10 @@ async function main() {
       code: 'UNKNOWN_COMMAND',
       usage: [
         'init [--dir <目录>] [--force]',
-        'create <任务ID> --title "<标题>" [--type requirement|bug] [--severity <等级>] [--requirement <需求名或任务ID>] [--repos <json文件>]',
+        'create <任务ID> --title "<标题>" [--type requirement|bug] [--severity <等级>] [--requirement <需求名或任务ID>] [--repos <json文件>] [--standalone]',
         'link <任务ID> --requirement <需求名或任务ID>',
+        'find --requirement <需求名或任务ID>',
+        'fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--note "<说明>"] [--force]',
         'status [<任务ID>]',
         'list',
         'advance <任务ID> [--to <阶段>]',

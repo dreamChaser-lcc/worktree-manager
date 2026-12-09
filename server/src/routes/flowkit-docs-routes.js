@@ -96,14 +96,24 @@ function readTaskSummary(workspaceDirectory, taskId) {
   const taskJsonPath = path.join(workspaceDirectory, 'tasks', taskId, 'task.json');
   try {
     const taskObject = JSON.parse(fs.readFileSync(taskJsonPath, 'utf8'));
+    const taskType = taskObject.taskType || 'requirement';
+    const roundList =
+      Array.isArray(taskObject.roundList) && taskObject.roundList.length > 0
+        ? taskObject.roundList
+        : [{ round: 1, type: taskType }];
+    const currentRoundItem = roundList[roundList.length - 1];
     return {
       id: typeof taskObject.id === 'string' ? taskObject.id : taskId,
       title: taskObject.title || '',
-      taskType: taskObject.taskType || 'requirement',
+      taskType,
       bugSeverity: taskObject.bugSeverity || null,
       phase: taskObject.phase || '',
       verifyLevel: taskObject.verifyLevel || null,
       gates: taskObject.gates || { g1: false, g2: false },
+      roundCount: roundList.length,
+      bugRoundCount: roundList.filter((roundItem) => roundItem.type === 'bug').length,
+      currentRound: currentRoundItem.round,
+      currentRoundType: currentRoundItem.type || taskType,
       updatedAt: taskObject.updatedAt || taskObject.createdAt || ''
     };
   } catch {
