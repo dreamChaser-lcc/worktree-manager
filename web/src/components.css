@@ -1185,3 +1185,377 @@ body {
 .app-sidebar-collapsed .app-nav-group-children {
   display: none;
 }
+
+/* ── flowkit 自测信息交互卡片 ───────────────────────────── */
+.flowkit-selftest {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-2) 0 var(--space-5);
+}
+
+.flowkit-selftest-updated {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
+.flowkit-selftest-empty {
+  padding: var(--space-5);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius);
+  background-color: var(--color-surface-subtle);
+}
+
+.flowkit-selftest-empty-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.flowkit-selftest-raw {
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-code-bg);
+  color: var(--color-code-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  overflow-x: auto;
+}
+
+.flowkit-selftest-banner {
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius);
+  border: 1px solid var(--color-border);
+}
+
+.flowkit-selftest-banner-danger {
+  background-color: var(--color-danger-subtle);
+  border-color: var(--color-danger-border);
+  color: var(--color-danger);
+}
+
+.flowkit-selftest-banner-warning {
+  background-color: var(--color-warning-subtle);
+  border-color: var(--color-warning-border);
+  color: var(--color-warning);
+}
+
+.flowkit-selftest-banner-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.flowkit-selftest-banner-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
+
+.flowkit-selftest-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.flowkit-selftest-section-title {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.flowkit-selftest-card-grid {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.flowkit-selftest-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-surface);
+}
+
+.flowkit-selftest-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.flowkit-selftest-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.flowkit-selftest-card-title {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.flowkit-selftest-card-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.flowkit-selftest-btn {
+  padding: 4px 10px;
+  font-size: var(--font-size-xs);
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.flowkit-selftest-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--font-size-xs);
+  background-color: var(--color-accent-subtle);
+  border: 1px solid var(--color-accent-border);
+  color: var(--color-accent);
+}
+
+.flowkit-selftest-tag-muted {
+  background-color: var(--color-neutral-subtle);
+  border-color: var(--color-neutral-border);
+  color: var(--color-neutral);
+}
+
+.flowkit-selftest-url {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-subtle);
+  border: 1px solid var(--color-border-muted);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  word-break: break-all;
+}
+
+.flowkit-selftest-meta-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-xs);
+  flex-wrap: wrap;
+}
+
+.flowkit-selftest-meta-label {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  flex-shrink: 0;
+}
+
+.flowkit-selftest-meta-value {
+  color: var(--color-text);
+  word-break: break-word;
+}
+
+.flowkit-selftest-note {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}
+
+.flowkit-selftest-copy-mini {
+  padding: 2px 6px;
+  font-size: var(--font-size-xs);
+  line-height: 1.3;
+}
+
+.flowkit-selftest-kv-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--space-2) var(--space-4);
+}
+
+.flowkit-selftest-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flowkit-selftest-kv-value {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.flowkit-selftest-kv-text {
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
+.flowkit-selftest-secrets {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px dashed var(--color-border);
+}
+
+.flowkit-selftest-secret-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.flowkit-selftest-secret-value {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-sunken);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  color: var(--color-text);
+  word-break: break-all;
+}
+
+.flowkit-selftest-secret-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-left: auto;
+}
+
+.flowkit-selftest-round-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.flowkit-selftest-round {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-surface);
+  overflow: hidden;
+}
+
+.flowkit-selftest-round-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--color-surface-subtle);
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.flowkit-selftest-round-toggle {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.flowkit-selftest-round-arrow {
+  color: var(--color-text-muted);
+  width: 14px;
+  display: inline-block;
+}
+
+.flowkit-selftest-round-progress {
+  margin-left: auto;
+  font-size: var(--font-size-xs);
+  font-weight: 400;
+  color: var(--color-text-secondary);
+}
+
+.flowkit-selftest-checklist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.flowkit-selftest-check-item {
+  border-bottom: 1px solid var(--color-border-muted);
+}
+
+.flowkit-selftest-check-item:last-child {
+  border-bottom: none;
+}
+
+.flowkit-selftest-check-item-done .flowkit-selftest-check-title {
+  text-decoration: line-through;
+  color: var(--color-text-muted);
+}
+
+.flowkit-selftest-check-label {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  cursor: pointer;
+}
+
+.flowkit-selftest-check-label input[type="checkbox"] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.flowkit-selftest-check-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flowkit-selftest-check-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.flowkit-selftest-check-id {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--color-accent);
+}
+
+.flowkit-selftest-check-title {
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
+}
+
+.flowkit-selftest-check-expected {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}

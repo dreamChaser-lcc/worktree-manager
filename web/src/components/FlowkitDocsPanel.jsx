@@ -8,6 +8,7 @@ import {
 } from '../api/client.js';
 import { usePendingActions } from '../utils/usePendingActions.js';
 import { formatDateTimeText } from '../utils/format-date-time.js';
+import { FlowkitSelfTestCard } from './FlowkitSelfTestCard.jsx';
 
 /** 阶段显示名：与服务端的状态脚本保持一致 */
 const FLOWKIT_PHASE_LABEL_MAP = {
@@ -97,6 +98,7 @@ export function FlowkitDocsPanel() {
   const articleElementRef = useRef(null);
   const [outlineItemList, setOutlineItemList] = useState([]);
   const [outlineVisible, setOutlineVisible] = useState(true);
+  const [showRawSelfTest, setShowRawSelfTest] = useState(false);
   const pending = usePendingActions();
 
   async function refreshOverview() {
@@ -130,10 +132,16 @@ export function FlowkitDocsPanel() {
     [overview]
   );
 
-  const renderedDocumentHtml = useMemo(
-    () => (documentContent ? marked.parse(documentContent) : ''),
-    [documentContent]
-  );
+  const isTasksView = viewTab === 'tasks';
+  const isSelfTestView = isTasksView && selectedDocumentKey === 'selfTest' && !showRawSelfTest;
+
+  const renderedDocumentHtml = useMemo(() => {
+    if (!documentContent || isSelfTestView) return '';
+    if (selectedDocumentKey === 'selfTest' && showRawSelfTest) {
+      return marked.parse(`\`\`\`json\n${documentContent}\n\`\`\``);
+    }
+    return marked.parse(documentContent);
+  }, [documentContent, isSelfTestView, selectedDocumentKey, showRawSelfTest]);
 
   // 正文渲染后给标题补锚点并生成右侧目录；文档没有标题时不显示目录
   useEffect(() => {
@@ -181,6 +189,7 @@ export function FlowkitDocsPanel() {
       setTaskDetail(null);
       setSelectedDocumentKey('');
       setDocumentContent('');
+      setShowRawSelfTest(false);
       setContentError(null);
       try {
         const detailData = await fetchFlowkitTaskDetail(taskItem.id);
@@ -197,6 +206,7 @@ export function FlowkitDocsPanel() {
 
   async function handleSelectDocument(documentItem) {
     if (!documentItem.exists) return;
+    setShowRawSelfTest(false);
     await pending.run(`flowkit-doc:${documentItem.key}`, async () => {
       await loadDocument(documentItem.relativePath, documentItem.key);
     });
@@ -222,7 +232,6 @@ export function FlowkitDocsPanel() {
   }
 
   const hasContent = Boolean(documentContent);
-  const isTasksView = viewTab === 'tasks';
 
   return (
     <div className="flowkit-docs">
@@ -420,7 +429,16 @@ export function FlowkitDocsPanel() {
                 <div className="flowkit-docs-document-bar">
                   <span className="flowkit-docs-document-path">{currentRelativePath}</span>
                   <div className="flowkit-docs-document-actions">
-                    {outlineItemList.length > 0 ? (
+                    {isTasksView && selectedDocumentKey === 'selfTest' ? (
+                      <button
+                        type="button"
+                        className="button-ghost"
+                        onClick={() => setShowRawSelfTest(!showRawSelfTest)}
+                      >
+                        {showRawSelfTest ? '查看自测卡片' : '查看原始 JSON'}
+                      </button>
+                    ) : null}
+                    {!isSelfTestView && outlineItemList.length > 0 ? (
                       <button
                         type="button"
                         className="button-ghost"
@@ -441,29 +459,35 @@ export function FlowkitDocsPanel() {
                   </div>
                 </div>
                 <div className="flowkit-docs-document-body">
-                  <article
-                    ref={articleElementRef}
-                    className="flowkit-markdown"
-                    dangerouslySetInnerHTML={{ __html: renderedDocumentHtml }}
-                  />
-                  {outlineVisible && outlineItemList.length > 0 ? (
-                    <aside className="flowkit-docs-outline" aria-label="文档目录">
-                      <ul className="flowkit-docs-outline-list">
-                        {outlineItemList.map((outlineItem) => (
-                          <li key={outlineItem.id}>
-                            <button
-                              type="button"
-                              className={`flowkit-docs-outline-item flowkit-docs-outline-item-level-${outlineItem.level}`}
-                              onClick={() => handleOutlineItemClick(outlineItem.id)}
-                              title={outlineItem.text}
-                            >
-                              {outlineItem.text}
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    </aside>
-                  ) : null}
+                  {isSelfTestView ? (
+                    <FlowkitSelfTestCard taskId={selectedTaskId} rawContent={documentContent} />
+                  ) : (
+                    <>
+                      <article
+                        ref={articleElementRef}
+                        className="flowkit-markdown"
+                        dangerouslySetInnerHTML={{ __html: renderedDocumentHtml }}
+                      />
+                      {outlineVisible && outlineItemList.length > 0 ? (
+                        <aside className="flowkit-docs-outline" aria-label="文档目录">
+                          <ul className="flowkit-docs-outline-list">
+                            {outlineItemList.map((outlineItem) => (
+                              <li key={outlineItem.id}>
+                                <button
+                                  type="button"
+                                  className={`flowkit-docs-outline-item flowkit-docs-outline-item-level-${outlineItem.level}`}
+                                  onClick={() => handleOutlineItemClick(outlineItem.id)}
+                                  title={outlineItem.text}
+                                >
+                                  {outlineItem.text}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </aside>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               </div>
             ) : null}
