@@ -62,6 +62,8 @@ node <脚本> find --requirement <平台任务ID>
 - 用户说过的测试限制，原样记入“测试安全约定”；没说就写“无”，不要自己编。
 - 涉及的项目。
 
+如果用户一开始就给了访问地址、测试账号、安全限制或前置条件，可先记入 `input.md`，并在 P2 预填进 `self-test.json`（见 `references/self-test.md`）。
+
 信息缺得无法开展时先问用户；能开始调研的不要反复追问。向用户提问一律用 `references/cross-cutting.md` 的统一提问格式。
 
 ## 4. 推进到调研

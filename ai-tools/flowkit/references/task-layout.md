@@ -19,14 +19,17 @@
 │   └── lessons/<类别>.md
 └── tasks/
     └── <任务ID>/
-        ├── task.json       状态：类型、阶段、验收等级、缺陷等级、Gate、需求快照、项目路径、历史
-        ├── input.md        原始输入（bug 任务由缺陷模板生成，含缺陷快照与归属判定）
-        ├── plan.md         方案
-        ├── 测试用例与自测结果.md   测试用例、每条用例的结果、发现的问题
-        ├── verification.md 自检记录：诊断、代码审查问题、未验证项
-        ├── knowledge-draft.md     知识库候选，P6 逐条确认后入库
-        └── 修复说明-第N轮.md  仅有缺陷轮次时生成，P6 产出，可粘贴到 TAPD
+        ├── task.json       状态：类型、阶段、验收等级、缺陷等级、轮次、Gate、需求快照、项目路径、历史
+        ├── self-test.json  自测信息（访问入口、环境与测试账号、安全约定、核心自测要点），平台渲染为「自测信息」交互卡片
+        ├── input.md        原始输入（bug 任务由缺陷模板生成；缺陷轮次只留一行索引）
+        ├── plan.md         方案（需求轮）
+        ├── 测试用例与自测结果.md   测试用例、每条用例的结果、发现的问题（需求轮）
+        ├── verification.md 自检记录：诊断、代码审查问题、未验证项（需求轮）
+        ├── knowledge-draft.md     知识库候选，P6 逐条确认后入库（按需创建）
+        └── 修复-第N轮.md    缺陷轮次的唯一记录：快照、归属、根因、方案、改动、验证、TAPD 回写
 ```
+
+独立缺陷任务（`taskType: bug`，`--standalone` 创建）只有 `task.json`、`input.md`、`self-test.json`、`修复-第1轮.md`，不预置方案、用例、自检、知识库候选的空模板；需要时再加。
 
 两份记录的分工：`测试用例与自测结果.md` 回答“需求做对了没有”，`verification.md` 回答“代码本身有没有问题”。`status` 命令会返回这些文件的完整路径（`files`）和知识库的完整路径（`knowledgeDir`）。知识库目录不存在时，`init`、`create`、`status` 会自动建好骨架。
 
@@ -37,7 +40,7 @@
 | `phase` | 当前阶段，取值见 `references/phases.md` |
 | `taskType` | 任务类型：`requirement` 需求开发 / `bug` 缺陷修复 |
 | `bugSeverity` | 缺陷等级：`致命` / `严重` / `一般` / `轻微`；需求任务为 `null`；多轮时取最高一档 |
-| `roundList` | 轮次列表：每轮 `{ round, type, severity, startedAt, finishedAt }`；需求任务第 1 轮是需求，之后每次缺陷修复追加一轮；阶段和 Gate 始终针对最新一轮 |
+| `roundList` | 轮次列表：每轮 `{ round, type, status, severity, startedAt, finishedAt, note }`；需求任务第 1 轮是需求，之后每次缺陷修复追加一轮；需求任务的阶段和 Gate 不因缺陷轮次改变 |
 | `mergedInto` | 该独立缺陷任务已被并入哪个任务（归并后保留这个标记，目录由用户确认后删除） |
 | `verifyLevel` | 验收等级：`L0` / `L1` / `L2`，方案阶段确定 |
 | `gates.g1` / `gates.g2` | 方案确认、验收确认是否已由用户确认 |
@@ -60,7 +63,9 @@
 | `create <任务ID> --title "<标题>" [--type requirement\|bug] [--severity <等级>] [--requirement <需求名或任务ID>] [--standalone]` | 建任务，可同时关联平台需求；bug 任务用缺陷模板生成 `input.md`；同需求已有任务时拒绝创建（`EXISTING_REQUIREMENT_TASK`），`--standalone` 才会建独立缺陷任务 |
 | `link <任务ID> --requirement <需求名或任务ID>` | 给已有任务关联或更换平台需求 |
 | `find --requirement <需求名或任务ID>` | 查这个平台需求下已有哪些任务（建任务前先查，避免同需求两个任务） |
-| `fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--note "<说明>"] [--force]` | 在需求任务上开缺陷修复轮次：回到 P1、作废 G1/G2、`roundList` 追加一轮；`--from` 吸收之前建的独立缺陷任务 |
+| `fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--note "<说明>"]` | 在需求任务上开缺陷修复轮次（状态 `locating`），不改阶段和 Gate；`--from` 吸收之前建的独立缺陷任务 |
+| `fix-status <任务ID> <locating\|fixing\|verifying\|awaiting-confirm>` | 推进当前缺陷轮次的状态 |
+| `fix-close <任务ID> --confirm` | 用户确认后关闭当前缺陷轮次；需求任务阶段不变，独立缺陷任务置为完成 |
 | `list` | 列出全部任务 |
 | `status [<任务ID>]` | 查看阶段、Gate、下一步和任务文件的完整路径；省略 ID 时取最近操作的任务 |
 | `advance <任务ID> [--to <阶段>]` | 推进到下一阶段，或回退到更早的阶段 |

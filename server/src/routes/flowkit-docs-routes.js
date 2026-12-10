@@ -100,8 +100,26 @@ function readTaskSummary(workspaceDirectory, taskId) {
     const roundList =
       Array.isArray(taskObject.roundList) && taskObject.roundList.length > 0
         ? taskObject.roundList
-        : [{ round: 1, type: taskType }];
+        : [
+            {
+              round: 1,
+              type: taskType,
+              status: taskObject.phase === 'done' ? 'done' : undefined,
+              finishedAt: taskObject.phase === 'done' ? taskObject.updatedAt || null : null
+            }
+          ];
     const currentRoundItem = roundList[roundList.length - 1];
+    const bugRoundStatusLabelMap = {
+      locating: '定位中',
+      fixing: '修复中',
+      verifying: '验证中',
+      'awaiting-confirm': '待确认',
+      done: '已完成'
+    };
+    const currentRoundStatus =
+      currentRoundItem.type === 'bug'
+        ? currentRoundItem.status || (currentRoundItem.finishedAt ? 'done' : 'locating')
+        : null;
     return {
       id: typeof taskObject.id === 'string' ? taskObject.id : taskId,
       title: taskObject.title || '',
@@ -114,6 +132,8 @@ function readTaskSummary(workspaceDirectory, taskId) {
       bugRoundCount: roundList.filter((roundItem) => roundItem.type === 'bug').length,
       currentRound: currentRoundItem.round,
       currentRoundType: currentRoundItem.type || taskType,
+      currentRoundStatus,
+      currentRoundStatusLabel: currentRoundStatus ? bugRoundStatusLabelMap[currentRoundStatus] || null : null,
       updatedAt: taskObject.updatedAt || taskObject.createdAt || ''
     };
   } catch {

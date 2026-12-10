@@ -245,11 +245,35 @@ function deployFlowkitPlugin() {
   }
 }
 
+function printFlowkitVersionCheck() {
+  try {
+    const pluginObject = JSON.parse(readFileSync(path.join(flowkitPluginSourceDirectory, 'plugin.json'), 'utf8'));
+    const versionText = readFileSync(path.join(flowkitPluginSourceDirectory, 'VERSION.md'), 'utf8');
+    const changelogText = readFileSync(path.join(flowkitPluginSourceDirectory, 'CHANGELOG.md'), 'utf8');
+    const versionHeadingMatch = versionText.match(/^## (\S+)/m);
+    const changelogHeadingMatch = changelogText.match(/^## (\S+)/m);
+    const versionList = [
+      pluginObject.version,
+      versionHeadingMatch ? versionHeadingMatch[1] : '(缺失)',
+      changelogHeadingMatch ? changelogHeadingMatch[1] : '(缺失)',
+    ];
+    if (new Set(versionList).size === 1) {
+      console.log(`flowkit 版本：${versionList[0]}（plugin.json / VERSION.md / CHANGELOG.md 一致）`);
+    } else {
+      console.log(
+        `[警告] flowkit 版本不一致：plugin.json=${versionList[0]}，VERSION.md=${versionList[1]}，CHANGELOG.md=${versionList[2]}；改规则或命令后要三处同步`
+      );
+    }
+  } catch (versionError) {
+    console.log(`[警告] 无法校验 flowkit 版本：${versionError.message}`);
+  }
+}
+
 function printFlowkitNextStep() {
   printHeader('flowkit 下一步');
-  console.log('1. 重启 CodeBuddy，技能列表里应出现 flowkit、fk-start、fk-status、fk-next、fk-done');
+  console.log('1. 重启 CodeBuddy，技能列表里应出现 flowkit、fk-start、fk-fix、fk-status、fk-next、fk-done');
   console.log('2. 角色列表里应出现 flowkit-analyst、flowkit-implementer、flowkit-reviewer');
-  console.log('3. 新会话里说「按工作流做这个需求」或输入 /fk-start');
+  console.log('3. 新会话里说「按工作流做这个需求」或输入 /fk-start；缺陷用 /fk-fix');
   console.log(`4. 状态脚本在 ${path.join(flowkitRuntimeDirectory, 'scripts', 'flowkit.mjs')}`);
 }
 
@@ -258,6 +282,7 @@ function main() {
   if (deployFlowkitOnly) {
     console.log('安装模式：仅 flowkit（跳过 worktree-manager 的 skill 与 MCP）');
     deployFlowkitPlugin();
+    printFlowkitVersionCheck();
     if (process.exitCode) {
       console.log('\n存在失败项，请按上面的提示处理后重跑。');
       return;
@@ -271,6 +296,7 @@ function main() {
   deploySkill();
   deployMcpServer();
   deployFlowkitPlugin();
+  if (deployFlowkit) printFlowkitVersionCheck();
   printMcpConfig();
   installMcpDependencies();
 

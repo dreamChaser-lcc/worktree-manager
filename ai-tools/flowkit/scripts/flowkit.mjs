@@ -8,7 +8,9 @@
  *   node flowkit.mjs create <任务ID> --title "<标题>" [--type requirement|bug] [--severity <等级>] [--requirement <需求名或平台任务ID>] [--repos <json文件>]
  *   node flowkit.mjs link <任务ID> --requirement <需求名或平台任务ID>
  *   node flowkit.mjs find --requirement <需求名或平台任务ID>
- *   node flowkit.mjs fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--force]
+ *   node flowkit.mjs fix <任务ID> [--severity <等级>] [--from <源任务ID>]
+ *   node flowkit.mjs fix-status <任务ID> <locating|fixing|verifying|awaiting-confirm>
+ *   node flowkit.mjs fix-close <任务ID> --confirm
  *   node flowkit.mjs status [<任务ID>]
  *   node flowkit.mjs list
  *   node flowkit.mjs advance <任务ID> [--to <阶段>]
@@ -64,16 +66,32 @@ const BUG_SEVERITY_ORDER = ['轻微', '一般', '严重', '致命'];
 const DONE_PHASE = 'done';
 /** 建任务时从 templates/ 复制的任务文件；status 按这份清单返回文件路径 */
 const TASK_FILE_NAME_MAP = {
+  selfTest: 'self-test.json',
   input: 'input.md',
   plan: 'plan.md',
   cases: '测试用例与自测结果.md',
   verification: 'verification.md',
   knowledgeDraft: 'knowledge-draft.md',
 };
+/** 缺陷轮次的状态：定位 → 修复 → 验证 → 等你确认 → 完成；需求任务的 phase 不受修复轮次影响 */
+const BUG_ROUND_STATUS_LIST = ['locating', 'fixing', 'verifying', 'awaiting-confirm', 'done'];
+const BUG_ROUND_STATUS_LABEL_MAP = {
+  locating: '定位中',
+  fixing: '修复中',
+  verifying: '验证中',
+  'awaiting-confirm': '待你确认',
+  done: '已完成',
+};
 /** 按任务类型替换模板来源：bug 任务的 input.md 用缺陷专用模板生成，文件名保持不变 */
 const TASK_TEMPLATE_OVERRIDE_MAP = {
   bug: { input: 'input-bug.md' },
 };
+/** 独立缺陷任务只建输入文件与自测入口；方案、用例、自检、知识库候选都不预置空模板 */
+const TASK_TEMPLATE_FILE_KEY_MAP = {
+  bug: ['input', 'selfTest'],
+};
+/** 缺陷轮次记录文件模板，生成时文件名替换成 修复-第N轮.md */
+const BUG_ROUND_FILE_TEMPLATE_NAME = '修复轮次.md';
 /** 知识库的通用经验类别，建骨架时登记到 INDEX.md；新增类别由 AI 在任务中登记 */
 const KNOWLEDGE_LESSON_CATEGORY_LIST = ['布局与样式', '组件与定位', '接口与灰度', '验证'];
 
@@ -317,13 +335,37 @@ function markLastTask(workspaceDir, taskId) {
 }
 
 function describeNextStep(taskObject) {
-  if (taskObject.phase === DONE_PHASE) return { nextPhase: null, requiredGate: null };
+  if ((taskObject.taskType || 'requirement') === 'bug') {
+    const roundList = buildRoundList(taskObject);
+    const openRound = findOpenBugRound(roundList);
+    return {
+      roundStatus: openRound ? openRound.status : 'done',
+      roundStatusLabel: openRound ? BUG_ROUND_STATUS_LABEL_MAP[openRound.status] : BUG_ROUND_STATUS_LABEL_MAP.done,
+      awaitingConfirm: openRound ? openRound.status === 'awaiting-confirm' : false,
+      nextPhase: null,
+      requiredGate: null,
+    };
+  }
+  if (taskObject.phase === DONE_PHASE) {
+    const roundList = buildRoundList(taskObject);
+    const openRound = findOpenBugRound(roundList);
+    return {
+      roundStatus: openRound ? openRound.status : null,
+      roundStatusLabel: openRound ? BUG_ROUND_STATUS_LABEL_MAP[openRound.status] : null,
+      awaitingConfirm: openRound ? openRound.status === 'awaiting-confirm' : false,
+      nextPhase: null,
+      requiredGate: null,
+    };
+  }
   const currentIndex = PHASE_LIST.indexOf(taskObject.phase);
   const nextPhase = PHASE_LIST[currentIndex + 1];
   const currentGate = GATE_REQUIRED_TO_ENTER[taskObject.phase];
   const blockedGate =
     currentGate && !taskObject.gates[currentGate] ? currentGate : null;
   return {
+    roundStatus: null,
+    roundStatusLabel: null,
+    awaitingConfirm: false,
     nextPhase,
     nextPhaseLabel: PHASE_LABEL_MAP[nextPhase],
     requiredGate: GATE_REQUIRED_TO_ENTER[nextPhase] || blockedGate || null,
@@ -370,7 +412,9 @@ async function attachRequirement(taskObject, requirementQuery) {
 
 function copyTemplateFiles(taskDirectory, taskType) {
   const templateOverrideMap = TASK_TEMPLATE_OVERRIDE_MAP[taskType] || {};
-  for (const [fileKey, fileName] of Object.entries(TASK_FILE_NAME_MAP)) {
+  const fileKeyList = TASK_TEMPLATE_FILE_KEY_MAP[taskType] || Object.keys(TASK_FILE_NAME_MAP);
+  for (const fileKey of fileKeyList) {
+    const fileName = TASK_FILE_NAME_MAP[fileKey];
     const templateName = templateOverrideMap[fileKey] || fileName;
     const templatePath = path.join(templateDirectory, templateName);
     if (!fs.existsSync(templatePath)) continue;
@@ -400,6 +444,7 @@ function buildRoundList(taskObject) {
     {
       round: 1,
       type: taskObject.taskType || 'requirement',
+      status: taskObject.phase === DONE_PHASE ? 'done' : 'locating',
       severity: taskObject.bugSeverity || null,
       startedAt: taskObject.createdAt || null,
       finishedAt: taskObject.phase === DONE_PHASE ? taskObject.updatedAt || null : null,
@@ -415,8 +460,52 @@ function buildRoundSummary(taskObject) {
     bugRoundCount: roundList.filter((roundItem) => roundItem.type === 'bug').length,
     currentRound: currentRound.round,
     currentRoundType: currentRound.type,
+    currentRoundStatus: currentRound.type === 'bug' ? currentRound.status || null : null,
+    currentRoundStatusLabel:
+      currentRound.type === 'bug' ? BUG_ROUND_STATUS_LABEL_MAP[currentRound.status] || null : null,
     roundList,
   };
+}
+
+function buildBugRoundFileName(roundNumber) {
+  return `修复-第${roundNumber}轮.md`;
+}
+
+/** 每轮一个修复文件：缺陷快照、归属、根因、改动、验证都在里面 */
+function ensureBugRoundFile(workspaceDir, taskObject, roundItem) {
+  const roundFilePath = path.join(taskDirectoryPath(workspaceDir, taskObject.id), buildBugRoundFileName(roundItem.round));
+  if (fs.existsSync(roundFilePath)) return roundFilePath;
+  const templatePath = path.join(templateDirectory, BUG_ROUND_FILE_TEMPLATE_NAME);
+  if (fs.existsSync(templatePath)) fs.copyFileSync(templatePath, roundFilePath);
+  return roundFilePath;
+}
+
+/** 确保任务目录下有自测入口文件 self-test.json（老任务开修复轮次时自动补上骨架） */
+function ensureSelfTestFile(taskDirectory) {
+  const selfTestFilePath = path.join(taskDirectory, TASK_FILE_NAME_MAP.selfTest);
+  if (fs.existsSync(selfTestFilePath)) return selfTestFilePath;
+  const templatePath = path.join(templateDirectory, TASK_FILE_NAME_MAP.selfTest);
+  if (fs.existsSync(templatePath)) fs.copyFileSync(templatePath, selfTestFilePath);
+  return selfTestFilePath;
+}
+
+function findOpenBugRound(roundList) {
+  return roundList.find((roundItem) => roundItem.type === 'bug' && !roundItem.finishedAt);
+}
+
+/** 收口当前缺陷轮次：记完成时间和状态，需求任务的阶段不动 */
+function closeOpenBugRound(taskObject, note) {
+  const roundList = buildRoundList(taskObject);
+  const openRound = findOpenBugRound(roundList);
+  if (!openRound) return null;
+  openRound.status = 'done';
+  openRound.finishedAt = new Date().toISOString();
+  if (note) openRound.note = note;
+  taskObject.roundList = roundList;
+  if ((taskObject.taskType || 'requirement') === 'bug') {
+    taskObject.phase = DONE_PHASE;
+  }
+  return openRound;
 }
 
 /** 取两个缺陷等级里更高的一个；空值不参与比较 */
@@ -483,7 +572,7 @@ async function handleCreate({ values, flags }, workspaceDir) {
     gates: { g1: false, g2: false },
     requirement: null,
     repos: [],
-    roundList: [{ round: 1, type: taskType, severity: severityValue || null, startedAt: now, finishedAt: null }],
+    roundList: [{ round: 1, type: taskType, status: taskType === 'bug' ? 'locating' : null, severity: severityValue || null, startedAt: now, finishedAt: null }],
     history: [{ at: now, to: 'P0-intake', note: 'created' }],
     createdAt: now,
     updatedAt: now,
@@ -527,6 +616,9 @@ async function handleCreate({ values, flags }, workspaceDir) {
   }
   fs.mkdirSync(taskDirectory, { recursive: true });
   copyTemplateFiles(taskDirectory, taskType);
+  if (taskType === 'bug') {
+    ensureBugRoundFile(workspaceDir, taskObject, taskObject.roundList[0]);
+  }
   ensureKnowledgeDirectory(workspaceDir);
   saveTask(workspaceDir, taskObject);
   markLastTask(workspaceDir, taskId);
@@ -584,6 +676,8 @@ function handleList(_argumentObject, workspaceDir) {
       bugRoundCount: buildRoundSummary(taskObject).bugRoundCount,
       currentRound: buildRoundSummary(taskObject).currentRound,
       currentRoundType: buildRoundSummary(taskObject).currentRoundType,
+      currentRoundStatus: buildRoundSummary(taskObject).currentRoundStatus,
+      currentRoundStatusLabel: buildRoundSummary(taskObject).currentRoundStatusLabel,
       updatedAt: taskObject.updatedAt,
     };
   });
@@ -637,6 +731,8 @@ function handleAdvance({ values }, workspaceDir) {
   }
   const previousPhase = taskObject.phase;
   taskObject.phase = targetPhase;
+  // 走到完成时，未结束的缺陷轮次一起收口
+  if (targetPhase === DONE_PHASE) closeOpenBugRound(taskObject);
   taskObject.history.push({ at: new Date().toISOString(), from: previousPhase, to: targetPhase });
   saveTask(workspaceDir, taskObject);
   markLastTask(workspaceDir, taskId);
@@ -689,14 +785,14 @@ function handleSet({ values }, workspaceDir) {
 }
 
 /**
- * 在已有任务上开一个缺陷修复轮次：阶段回到 P1，G1/G2 作废，历史里记明第几轮。
+ * 在需求任务上开一个缺陷修复轮次：需求任务的阶段和 G1/G2 都不动，轮次单独记状态。
  * 同一需求再次出缺陷时用它，不要新建任务；--from 用于吸收之前建的独立 bug 任务。
  */
-function handleFix({ values, flags }, workspaceDir) {
+function handleFix({ values }, workspaceDir) {
   const taskId = resolveTaskId(values, workspaceDir);
   const taskObject = loadTask(workspaceDir, taskId);
   if ((taskObject.taskType || 'requirement') === 'bug') {
-    fail('缺陷任务本身不能再开修复轮次；同一需求的缺陷应开在需求任务上', {
+    fail('缺陷任务本身不用开轮次，用 fix-status / fix-close 更新它自己的状态', {
       code: 'FIX_REQUIRES_REQUIREMENT_TASK',
       taskId,
     });
@@ -714,18 +810,13 @@ function handleFix({ values, flags }, workspaceDir) {
   }
   const now = new Date().toISOString();
   const roundList = buildRoundList(taskObject);
-  const openBugRound = roundList.find((roundItem) => roundItem.type === 'bug' && !roundItem.finishedAt);
-  // 已经有一个未关闭的缺陷轮次时，再次反馈缺陷就并入该轮，不再要求任务已完成
-  if (!openBugRound && taskObject.phase !== DONE_PHASE && !flags.has('force')) {
-    fail('任务还没完成，开缺陷修复轮次会回到 P1 并作废已确认的 Gate；确认要继续请加 --force', {
-      code: 'TASK_NOT_FINISHED',
-      currentPhase: taskObject.phase,
-    });
-  }
+  const openBugRound = findOpenBugRound(roundList);
   if (openBugRound) {
     openBugRound.severity = maxBugSeverity(openBugRound.severity, severityValue);
     taskObject.roundList = roundList;
     taskObject.bugSeverity = maxBugSeverity(taskObject.bugSeverity, severityValue);
+    const roundFilePath = ensureBugRoundFile(workspaceDir, taskObject, openBugRound);
+    const selfTestFilePath = ensureSelfTestFile(taskDirectoryPath(workspaceDir, taskId));
     saveTask(workspaceDir, taskObject);
     markLastTask(workspaceDir, taskId);
     printResult({
@@ -733,7 +824,8 @@ function handleFix({ values, flags }, workspaceDir) {
       action: 'fix',
       reusedOpenRound: true,
       taskDirectory: taskDirectoryPath(workspaceDir, taskId),
-      files: buildTaskFilePathMap(taskDirectoryPath(workspaceDir, taskId)),
+      roundFilePath,
+      selfTestFilePath,
       round: openBugRound,
       roundSummary: buildRoundSummary(taskObject),
       mergedFrom: sourceTaskId || null,
@@ -745,25 +837,18 @@ function handleFix({ values, flags }, workspaceDir) {
   const activeRound = {
     round: roundList.length + 1,
     type: 'bug',
+    status: 'locating',
     severity: severityValue || null,
     note: values.get('note') || null,
     startedAt: now,
     finishedAt: null,
   };
   roundList.push(activeRound);
-  for (const roundItem of roundList) {
-    if (roundItem.round < activeRound.round && !roundItem.finishedAt) roundItem.finishedAt = now;
-  }
   taskObject.roundList = roundList;
   taskObject.bugSeverity = maxBugSeverity(taskObject.bugSeverity, severityValue);
-  const previousPhase = taskObject.phase;
-  taskObject.phase = 'P1-research';
-  taskObject.gates = { g1: false, g2: false };
   taskObject.history.push({
     at: now,
-    from: previousPhase,
-    to: 'P1-research',
-    note: `round ${activeRound.round}: 缺陷修复${sourceTaskId ? `（合并 ${sourceTaskId}）` : ''}`,
+    note: `round ${activeRound.round}: 缺陷修复开始${sourceTaskId ? `（合并 ${sourceTaskId}）` : ''}`,
   });
   if (sourceTaskId) {
     const sourceTaskObject = loadTask(workspaceDir, sourceTaskId);
@@ -771,16 +856,70 @@ function handleFix({ values, flags }, workspaceDir) {
     sourceTaskObject.history.push({ at: now, note: `merged into ${taskId}` });
     saveTask(workspaceDir, sourceTaskObject);
   }
+  const roundFilePath = ensureBugRoundFile(workspaceDir, taskObject, activeRound);
+  const selfTestFilePath = ensureSelfTestFile(taskDirectoryPath(workspaceDir, taskId));
   saveTask(workspaceDir, taskObject);
   markLastTask(workspaceDir, taskId);
   printResult({
     ok: true,
     action: 'fix',
     taskDirectory: taskDirectoryPath(workspaceDir, taskId),
-    files: buildTaskFilePathMap(taskDirectoryPath(workspaceDir, taskId)),
+    roundFilePath,
+    selfTestFilePath,
     round: activeRound,
     roundSummary: buildRoundSummary(taskObject),
     mergedFrom: sourceTaskId || null,
+    task: taskObject,
+    nextStep: describeNextStep(taskObject),
+  });
+}
+
+/** 更新当前缺陷轮次的状态：定位中 / 修复中 / 验证中 / 待用户确认 */
+function handleFixStatus({ values }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const taskObject = loadTask(workspaceDir, taskId);
+  const statusValue = String(values.get('_status') || '').trim();
+  if (!BUG_ROUND_STATUS_LIST.includes(statusValue) || statusValue === 'done') {
+    fail('轮次状态只能是 locating、fixing、verifying、awaiting-confirm；完成用 fix-close', {
+      code: 'UNKNOWN_BUG_ROUND_STATUS',
+      bugRoundStatusList: BUG_ROUND_STATUS_LIST.filter((statusItem) => statusItem !== 'done'),
+    });
+  }
+  const roundList = buildRoundList(taskObject);
+  const openRound = findOpenBugRound(roundList);
+  if (!openRound) {
+    fail('当前没有进行中的缺陷轮次', { code: 'NO_OPEN_BUG_ROUND', taskId });
+  }
+  openRound.status = statusValue;
+  taskObject.roundList = roundList;
+  saveTask(workspaceDir, taskObject);
+  printResult({
+    ok: true,
+    action: 'fix-status',
+    round: openRound,
+    roundSummary: buildRoundSummary(taskObject),
+    nextStep: describeNextStep(taskObject),
+  });
+}
+
+/** 用户确认后关闭当前缺陷轮次；需求任务的阶段不变，独立缺陷任务置为完成 */
+function handleFixClose({ values, flags }, workspaceDir) {
+  const taskId = resolveTaskId(values, workspaceDir);
+  const taskObject = loadTask(workspaceDir, taskId);
+  if (!flags.has('confirm')) {
+    fail('关闭轮次需要用户确认，加 --confirm', { code: 'CONFIRM_REQUIRED' });
+  }
+  const closedRound = closeOpenBugRound(taskObject, values.get('note') || null);
+  if (!closedRound) {
+    fail('当前没有进行中的缺陷轮次', { code: 'NO_OPEN_BUG_ROUND', taskId });
+  }
+  taskObject.history.push({ at: new Date().toISOString(), note: `round ${closedRound.round} closed: 用户确认` });
+  saveTask(workspaceDir, taskObject);
+  printResult({
+    ok: true,
+    action: 'fix-close',
+    round: closedRound,
+    roundSummary: buildRoundSummary(taskObject),
     task: taskObject,
     nextStep: describeNextStep(taskObject),
   });
@@ -902,6 +1041,11 @@ async function main() {
     handleSet(argumentObject, workspaceDir);
   } else if (commandName === 'fix') {
     handleFix(argumentObject, workspaceDir);
+  } else if (commandName === 'fix-status') {
+    argumentObject.values.set('_status', positionalList[1]);
+    handleFixStatus(argumentObject, workspaceDir);
+  } else if (commandName === 'fix-close') {
+    handleFixClose(argumentObject, workspaceDir);
   } else if (commandName === 'find') {
     await handleFind(argumentObject, workspaceDir);
   } else if (commandName === 'refresh') {
@@ -914,7 +1058,9 @@ async function main() {
         'create <任务ID> --title "<标题>" [--type requirement|bug] [--severity <等级>] [--requirement <需求名或任务ID>] [--repos <json文件>] [--standalone]',
         'link <任务ID> --requirement <需求名或任务ID>',
         'find --requirement <需求名或任务ID>',
-        'fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--note "<说明>"] [--force]',
+        'fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--note "<说明>"]',
+        'fix-status <任务ID> <locating|fixing|verifying|awaiting-confirm>',
+        'fix-close <任务ID> --confirm [--note "<说明>"]',
         'status [<任务ID>]',
         'list',
         'advance <任务ID> [--to <阶段>]',

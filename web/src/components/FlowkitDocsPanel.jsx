@@ -38,10 +38,17 @@ function buildTaskTypeText(taskItem) {
     Number(taskItem.roundCount) > 1
       ? ` · ${taskItem.roundCount} 轮${taskItem.bugRoundCount ? `（含 ${taskItem.bugRoundCount} 次缺陷修复）` : ''}`
       : '';
+  const roundStatusText =
+    taskItem.currentRoundType === 'bug' &&
+    taskItem.currentRoundStatus &&
+    taskItem.currentRoundStatus !== 'done' &&
+    taskItem.currentRoundStatusLabel
+      ? ` · ${taskItem.currentRoundStatusLabel}`
+      : '';
   if (taskItem.taskType === 'bug' && taskItem.bugSeverity) {
-    return `${typeLabel} · ${taskItem.bugSeverity}${roundText}`;
+    return `${typeLabel} · ${taskItem.bugSeverity}${roundText}${roundStatusText}`;
   }
-  return `${typeLabel}${roundText}`;
+  return `${typeLabel}${roundText}${roundStatusText}`;
 }
 
 const FLOWKIT_PHASE_FILTER_OPTION_LIST = ['全部', ...Object.keys(FLOWKIT_PHASE_LABEL_MAP)];
