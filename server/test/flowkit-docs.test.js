@@ -129,23 +129,41 @@ describe('flowkit 文档接口', () => {
     expect(documentMap.verification.exists).toBe(false);
     expect(documentMap.knowledgeDraft.exists).toBe(false);
     // 标准文档排在前，其余文件按文件名追加在后：接口文档副本、状态文件都能读
-    expect(body.documentList.slice(0, 5).map((item) => item.key)).toEqual([
+    expect(body.documentList.slice(0, 6).map((item) => item.key)).toEqual([
       'input',
       'plan',
       'cases',
+      'selfTest',
       'verification',
       'knowledgeDraft'
     ]);
-    expect(body.documentList.slice(5).map((item) => item.fileName)).toEqual(['apidoc-frontend.md', 'task.json']);
+    expect(documentMap.selfTest.exists).toBe(false);
+    expect(body.documentList.slice(6).map((item) => item.fileName)).toEqual(['apidoc-frontend.md', 'task.json']);
   });
 
-  it('已完成的任务把测试用例页签放到第一位', async () => {
+  it('已完成的任务若没有 self-test.json，把测试用例页签放到第一位', async () => {
     const { status, body } = await requestJson('GET', '/api/flowkit/tasks/T-20261205-newer');
     expect(status).toBe(200);
     expect(body.task.phase).toBe('done');
     expect(body.documentList[0].key).toBe('cases');
     expect(body.documentList[0].exists).toBe(true);
     expect(body.documentList[1].key).toBe('input');
+  });
+
+  it('进入验收或已完成且存在 self-test.json 时，把自测信息页签放到第一位', async () => {
+    writeWorkspaceFile(
+      'tasks/T-20261205-newer/self-test.json',
+      JSON.stringify({ schemaVersion: 1, entries: [{ label: '管理台', url: 'http://dev.vzan.com:4547' }] }, null, 2)
+    );
+    try {
+      const { status, body } = await requestJson('GET', '/api/flowkit/tasks/T-20261205-newer');
+      expect(status).toBe(200);
+      expect(body.documentList[0].key).toBe('selfTest');
+      expect(body.documentList[0].exists).toBe(true);
+      expect(body.documentList[0].label).toBe('自测信息');
+    } finally {
+      fs.rmSync(path.join(workspaceDirectory, 'tasks/T-20261205-newer/self-test.json'), { force: true });
+    }
   });
 
   it('读文件返回内容', async () => {

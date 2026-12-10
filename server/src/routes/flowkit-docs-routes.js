@@ -13,9 +13,13 @@ const FLOWKIT_TASK_DOCUMENT_LIST = [
   { key: 'input', fileName: 'input.md', label: '输入' },
   { key: 'plan', fileName: 'plan.md', label: '方案' },
   { key: 'cases', fileName: '测试用例与自测结果.md', label: '测试用例与自测结果' },
+  { key: 'selfTest', fileName: 'self-test.json', label: '自测信息' },
   { key: 'verification', fileName: 'verification.md', label: '自检记录' },
   { key: 'knowledgeDraft', fileName: 'knowledge-draft.md', label: '知识库候选' }
 ];
+/** 进入这些阶段（或缺陷轮次进入验证/待确认/已完成）时，若存在 self-test.json，把「自测信息」置顶 */
+const FLOWKIT_SELF_TEST_PRIORITY_PHASE_SET = new Set(['P5-verify', 'P6-wrapup', 'done']);
+const FLOWKIT_SELF_TEST_PRIORITY_ROUND_STATUS_SET = new Set(['verifying', 'awaiting-confirm', 'done']);
 const FLOWKIT_TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** flowkit 的位置指针，与 flowkit 的 flowkit.mjs 用同一个环境变量，便于测试覆盖 */
@@ -182,12 +186,26 @@ function readFlowkitKnowledgeSummary(workspaceDirectory) {
   };
 }
 
+function shouldPromoteSelfTestDocument(taskSummary) {
+  if (!taskSummary) return false;
+  if (FLOWKIT_SELF_TEST_PRIORITY_PHASE_SET.has(taskSummary.phase)) return true;
+  if (
+    taskSummary.currentRoundType === 'bug' &&
+    FLOWKIT_SELF_TEST_PRIORITY_ROUND_STATUS_SET.has(taskSummary.currentRoundStatus)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 任务详情页的文档清单：标准文档按固定顺序在前（缺失的也保留，页签置灰提示缺什么），
  * 任务目录里其余的文件（接口文档副本、task.json 等）按文件名排在后面，全部可读。
- * 任务已完成时把“测试用例与自测结果”挪到第一位：已完成的任务看结果比看输入更有用。
+ * 优先级置顶规则：
+ * - 任务进入验收/沉淀/已完成（或缺陷轮次进入验证/待确认/已完成）且存在 self-test.json 时，把“自测信息”排第一位；
+ * - 否则任务已完成时把“测试用例与自测结果”排第一位。
  */
-function buildFlowkitTaskDocumentList(taskDirectory, taskId, taskPhase) {
+function buildFlowkitTaskDocumentList(taskDirectory, taskId, taskSummary) {
   const standardDocumentList = FLOWKIT_TASK_DOCUMENT_LIST.map((documentItem) => {
     const documentPath = path.join(taskDirectory, documentItem.fileName);
     const documentExists = fs.existsSync(documentPath);
@@ -213,11 +231,19 @@ function buildFlowkitTaskDocumentList(taskDirectory, taskId, taskPhase) {
     sizeByteCount: fs.statSync(path.join(taskDirectory, fileName)).size
   }));
   const documentList = [...standardDocumentList, ...extraDocumentList];
-  if (taskPhase === 'done') {
+  const selfTestDocumentIndex = documentList.findIndex((documentItem) => documentItem.key === 'selfTest');
+  const hasSelfTestDocument = selfTestDocumentIndex >= 0 && documentList[selfTestDocumentIndex].exists;
+  if (shouldPromoteSelfTestDocument(taskSummary) && hasSelfTestDocument) {
+    if (selfTestDocumentIndex > 0) {
+      const [selfTestDocumentItem] = documentList.splice(selfTestDocumentIndex, 1);
+      documentList.unshift(selfTestDocumentItem);
+    }
+    return documentList;
+  }
+  if (taskSummary && taskSummary.phase === 'done') {
     const casesDocumentIndex = documentList.findIndex((documentItem) => documentItem.key === 'cases');
     if (casesDocumentIndex > 0) {
-      const casesDocumentItem = documentList[casesDocumentIndex];
-      documentList.splice(casesDocumentIndex, 1);
+      const [casesDocumentItem] = documentList.splice(casesDocumentIndex, 1);
       documentList.unshift(casesDocumentItem);
     }
   }
@@ -264,7 +290,7 @@ export function registerFlowkitDocsRoutes(router) {
         details: { code: 'FLOWKIT_TASK_STATE_BROKEN', taskId }
       });
     }
-    const documentList = buildFlowkitTaskDocumentList(taskDirectory, taskId, taskSummary.phase);
+    const documentList = buildFlowkitTaskDocumentList(taskDirectory, taskId, taskSummary);
     context.body = { task: taskSummary, documentList };
   });
 
