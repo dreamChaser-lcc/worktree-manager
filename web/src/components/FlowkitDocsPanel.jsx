@@ -55,6 +55,72 @@ function buildTaskTypeText(taskItem) {
 const FLOWKIT_PHASE_FILTER_OPTION_LIST = ['全部', ...Object.keys(FLOWKIT_PHASE_LABEL_MAP)];
 const FLOWKIT_LEVEL_FILTER_OPTION_LIST = ['全部', 'L0', 'L1', 'L2'];
 
+/** 归一化相对路径，解析 ./ 与 ../，超出根基准则返回 null */
+function resolveRelativeAssetPath(baseDir, rawSrc) {
+  const cleanedSrc = rawSrc.trim().replace(/\\/g, '/');
+  const baseSegments = baseDir ? baseDir.split('/').filter(Boolean) : [];
+  const srcSegments = cleanedSrc.split('/').filter(Boolean);
+  const stack = [...baseSegments];
+  for (const segment of srcSegments) {
+    if (segment === '.') continue;
+    if (segment === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(segment);
+  }
+  return stack.join('/');
+}
+
+/**
+ * 处理 Markdown 渲染后的图片标签：
+ * - 任务目录内的相对路径（如 assets/xxx.png）改写为 /api/flowkit/asset?path=...
+ * - TAPD 站内相对路径（/tfl/...）转为可点击的 TAPD 外链提示，避免本地 404 裂图
+ * - 本机磁盘绝对路径（C:\...）转为可读文本提示
+ */
+function transformFlowkitMarkdownHtml(rawHtml, currentRelativePath) {
+  if (!rawHtml || typeof DOMParser === 'undefined') return rawHtml;
+  const parser = new DOMParser();
+  const parsedDoc = parser.parseFromString(rawHtml, 'text/html');
+  const normalizedDocPath = String(currentRelativePath || '').replace(/\\/g, '/');
+  const lastSlashIndex = normalizedDocPath.lastIndexOf('/');
+  const baseDir = lastSlashIndex >= 0 ? normalizedDocPath.slice(0, lastSlashIndex) : '';
+
+  for (const imgElement of Array.from(parsedDoc.querySelectorAll('img'))) {
+    const rawSrc = (imgElement.getAttribute('src') || '').trim();
+    if (!rawSrc) continue;
+
+    if (rawSrc.startsWith('/tfl/')) {
+      const linkElement = parsedDoc.createElement('a');
+      linkElement.className = 'flowkit-markdown-broken-img';
+      linkElement.href = `https://www.tapd.cn${rawSrc}`;
+      linkElement.target = '_blank';
+      linkElement.rel = 'noopener noreferrer';
+      linkElement.textContent = '🖼 TAPD 站内图片（需在 TAPD 登录态下查看）↗';
+      imgElement.replaceWith(linkElement);
+      continue;
+    }
+
+    if (/^[A-Za-z]:[\\/]/.test(rawSrc) || rawSrc.startsWith('file://')) {
+      const spanElement = parsedDoc.createElement('span');
+      spanElement.className = 'flowkit-markdown-broken-img';
+      spanElement.textContent = `🖼 本机路径图片（浏览器无法直接加载）：${rawSrc}`;
+      imgElement.replaceWith(spanElement);
+      continue;
+    }
+
+    if (!/^(https?:|data:|blob:|\/)/i.test(rawSrc)) {
+      const assetRelativePath = resolveRelativeAssetPath(baseDir, rawSrc);
+      if (assetRelativePath) {
+        imgElement.setAttribute('src', `/api/flowkit/asset?path=${encodeURIComponent(assetRelativePath)}`);
+        imgElement.setAttribute('loading', 'lazy');
+      }
+    }
+  }
+  return parsedDoc.body.innerHTML;
+}
+
 /** 知识库条目：目录、项目画像、各类别经验，点击后按相对路径读取 */
 function buildKnowledgeEntryList(knowledgeSummary) {
   if (!knowledgeSummary) {
@@ -140,10 +206,10 @@ export function FlowkitDocsPanel() {
     if (selectedDocumentKey === 'selfTest' && showRawSelfTest) {
       return marked.parse(`\`\`\`json\n${documentContent}\n\`\`\``);
     }
-    return marked.parse(documentContent);
-  }, [documentContent, isSelfTestView, selectedDocumentKey, showRawSelfTest]);
+    return transformFlowkitMarkdownHtml(marked.parse(documentContent), currentRelativePath);
+  }, [documentContent, isSelfTestView, selectedDocumentKey, showRawSelfTest, currentRelativePath]);
 
-  // 正文渲染后给标题补锚点并生成右侧目录；文档没有标题时不显示目录
+  // 正文渲染后给标题补锚点并生成右侧目录，同时为失效图片挂载兜底提示
   useEffect(() => {
     const articleElement = articleElementRef.current;
     if (!articleElement) {
@@ -161,6 +227,22 @@ export function FlowkitDocsPanel() {
       };
     });
     setOutlineItemList(nextOutlineItemList);
+
+    const imageElementList = Array.from(articleElement.querySelectorAll('img'));
+    const cleanupList = imageElementList.map((imgElement) => {
+      const handleImageError = () => {
+        const failedSrc = imgElement.getAttribute('src') || '';
+        const spanElement = document.createElement('span');
+        spanElement.className = 'flowkit-markdown-broken-img';
+        spanElement.textContent = `🖼 图片加载失败：${imgElement.getAttribute('alt') || failedSrc}`;
+        imgElement.replaceWith(spanElement);
+      };
+      imgElement.addEventListener('error', handleImageError, { once: true });
+      return () => imgElement.removeEventListener('error', handleImageError);
+    });
+    return () => {
+      for (const cleanup of cleanupList) cleanup();
+    };
   }, [renderedDocumentHtml]);
 
   /** 点目录项：在正文滚动容器里定位到对应标题 */

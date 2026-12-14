@@ -8,6 +8,18 @@ import { persistenceManager } from '../storage/persistence-manager.js';
 
 /** 单个文档超过这个字节数就不返回内容，避免把大文件整个塞给浏览器 */
 const FLOWKIT_DOCUMENT_MAX_BYTE_COUNT = 2 * 1024 * 1024;
+/** 单个图片附件超过这个字节数就不返回内容 */
+const FLOWKIT_ASSET_MAX_BYTE_COUNT = 10 * 1024 * 1024;
+/** 允许通过 /api/flowkit/asset 读取的图片扩展名与 MIME 类型 */
+const FLOWKIT_ASSET_MIME_MAP = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon'
+};
 /** 标准任务文档：决定页签的先后顺序和显示名；任务目录里的其他文件会排在它们后面 */
 const FLOWKIT_TASK_DOCUMENT_LIST = [
   { key: 'input', fileName: 'input.md', label: '输入' },
@@ -219,7 +231,11 @@ function buildFlowkitTaskDocumentList(taskDirectory, taskId, taskSummary) {
   const standardFileNameSet = new Set(FLOWKIT_TASK_DOCUMENT_LIST.map((documentItem) => documentItem.fileName));
   const extraFileNameList = fs
     .readdirSync(taskDirectory, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && !standardFileNameSet.has(entry.name))
+    .filter((entry) => {
+      if (!entry.isFile() || standardFileNameSet.has(entry.name)) return false;
+      const ext = path.extname(entry.name).toLowerCase();
+      return !FLOWKIT_ASSET_MIME_MAP[ext];
+    })
     .map((entry) => entry.name)
     .sort((firstName, secondName) => firstName.localeCompare(secondName, 'zh-Hans'));
   const extraDocumentList = extraFileNameList.map((fileName) => ({
@@ -320,6 +336,40 @@ export function registerFlowkitDocsRoutes(router) {
       path: context.query.path,
       content: fs.readFileSync(realTargetPath, 'utf8')
     };
+  });
+
+  router.get('/api/flowkit/asset', async (context) => {
+    const workspaceDirectory = ensureFlowkitWorkspaceDirectory();
+    const targetPath = resolveWorkspacePath(workspaceDirectory, context.query.path);
+    try {
+      fs.lstatSync(targetPath);
+    } catch {
+      throw new NotFoundError('图片文件不存在', {
+        details: { code: 'FLOWKIT_ASSET_NOT_FOUND', path: context.query.path }
+      });
+    }
+    const realTargetPath = resolveRealWorkspacePath(workspaceDirectory, targetPath);
+    const realFileStat = fs.statSync(realTargetPath);
+    if (!realFileStat.isFile()) {
+      throw new ValidationError('只能读取文件，不能读取目录', {
+        details: { code: 'FLOWKIT_PATH_IS_DIRECTORY', path: context.query.path }
+      });
+    }
+    const ext = path.extname(realTargetPath).toLowerCase();
+    const mimeType = FLOWKIT_ASSET_MIME_MAP[ext];
+    if (!mimeType) {
+      throw new ValidationError('不支持的图片格式', {
+        details: { code: 'FLOWKIT_ASSET_UNSUPPORTED_TYPE', path: context.query.path, ext }
+      });
+    }
+    if (realFileStat.size > FLOWKIT_ASSET_MAX_BYTE_COUNT) {
+      throw new ValidationError('图片超过 10 MB，不在页面里展示', {
+        details: { code: 'FLOWKIT_ASSET_TOO_LARGE', path: context.query.path, sizeByteCount: realFileStat.size }
+      });
+    }
+    context.type = mimeType;
+    context.set('Cache-Control', 'private, max-age=60');
+    context.body = fs.createReadStream(realTargetPath);
   });
 
   router.post('/api/flowkit/open-in-editor', async (context) => {

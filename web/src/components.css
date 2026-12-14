@@ -1100,6 +1100,28 @@ body {
   color: var(--color-action);
 }
 
+.flowkit-markdown img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: var(--space-2) 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+}
+
+.flowkit-markdown-broken-img {
+  display: inline-block;
+  margin: var(--space-1) 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--color-border-strong);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  text-decoration: none;
+  word-break: break-all;
+}
+
 .flowkit-markdown code {
   padding: 1px 4px;
   border-radius: var(--radius-sm);

@@ -207,4 +207,30 @@ describe('flowkit 文档接口', () => {
     expect(outsideResult.status).toBe(400);
     expect(outsideResult.body.details.code).toBe('FLOWKIT_PATH_OUT_OF_WORKSPACE');
   });
+
+  it('asset 接口正常返回任务目录内的图片，拒绝越界与非图片文件', async () => {
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const assetPath = path.join(workspaceDirectory, 'tasks/T-20261205-newer/assets/shot.png');
+    fs.mkdirSync(path.dirname(assetPath), { recursive: true });
+    fs.writeFileSync(assetPath, pngBytes);
+
+    const okResponse = await fetch(
+      `${serverInstance.baseUrl}/api/flowkit/asset?path=${encodeURIComponent('tasks/T-20261205-newer/assets/shot.png')}`
+    );
+    expect(okResponse.status).toBe(200);
+    expect(okResponse.headers.get('content-type')).toContain('image/png');
+    const bodyBuffer = Buffer.from(await okResponse.arrayBuffer());
+    expect(bodyBuffer.equals(pngBytes)).toBe(true);
+
+    const nonImageResult = await requestJson('GET', '/api/flowkit/asset?path=knowledge%2FINDEX.md');
+    expect(nonImageResult.status).toBe(400);
+    expect(nonImageResult.body.details.code).toBe('FLOWKIT_ASSET_UNSUPPORTED_TYPE');
+
+    const outsideAssetResult = await requestJson('GET', '/api/flowkit/asset?path=..%2Fsecret.png');
+    expect(outsideAssetResult.status).toBe(400);
+    expect(outsideAssetResult.body.details.code).toBe('FLOWKIT_PATH_OUT_OF_WORKSPACE');
+  });
 });
