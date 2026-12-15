@@ -331,9 +331,42 @@ async function loadCommitFileDiff(repoRoot, hash, path, on, fullContext = false)
   return first < 0 ? ["Binary file or no text diff available"] : all.slice(first);
 }
 
+const DISCARD_SIGNAL_KEY = Symbol.for("herdr.multiRepo.discardSignal.v1");
+
+async function discardFileChange({ repoRoot, path, fresh, hasHead, on }) {
+  const runGit = async (args) => {
+    const r = await exec("git", ["-c", "core.quotepath=false", ...args], { cwd: repoRoot, on });
+    if (r.code !== 0) throw new Error((r.stderr || r.stdout || `git ${args[0]} failed`).trim());
+    return r;
+  };
+  if (fresh) {
+    await runGit(["clean", "-fd", "--", path]);
+    return;
+  }
+  if (!hasHead) {
+    await runGit(["rm", "-f", "--", path]);
+    return;
+  }
+  const inHead = await exec("git", [...READ, "cat-file", "-e", `HEAD:${path}`], { cwd: repoRoot, on }).catch(() => ({ code: 1 }));
+  await exec("git", ["-c", "core.quotepath=false", "reset", "-q", "HEAD", "--", path], { cwd: repoRoot, on });
+  if (inHead.code === 0) {
+    await runGit(["checkout", "--", path]);
+  } else {
+    await runGit(["clean", "-fd", "--", path]);
+  }
+}
+
 export default class MultiRepo extends View {
   init(_props, cx) {
     const p = props();
+    if (p?.confirmDiscard) {
+      this.confirmDiscard = p.confirmDiscard;
+      this.confirmBusy = false;
+      this.confirmError = null;
+      this.confirmFocus = cx.focus_handle();
+      this.confirmFocus.focus();
+      return;
+    }
     if (p?.modal && p?.preview) {
       this.modal = true;
       this.modalFocus = cx.focus_handle();
@@ -342,12 +375,14 @@ export default class MultiRepo extends View {
       this.diffScroll = VirtualListScrollHandle.new();
       this.rulerHeight = 400;
       this.activeHunk = 0;
+      this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
       this.preview = p.preview;
       this.previewLoading = false;
       this.previewError = null;
       this.diffData = null;
       this.code = null;
       this.hydratePreview(p.preview, cx);
+      cx.timer.every(300, (cx) => this.checkDiscardSignal(cx));
       return;
     }
 
@@ -356,6 +391,7 @@ export default class MultiRepo extends View {
     this.diffScroll = VirtualListScrollHandle.new();
     this.rulerHeight = 400;
     this.activeHunk = 0;
+    this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
     this.containerRoot = null;
     this.containerName = "";
     this.multi = false;
@@ -389,7 +425,102 @@ export default class MultiRepo extends View {
     this.error = null;
     this.context = null;
     this.refresh(cx, true);
+    cx.timer.every(350, (cx) => this.checkDiscardSignal(cx));
     cx.timer.every(1000, (cx) => this.refreshIfDue(cx));
+  }
+
+  checkDiscardSignal(cx) {
+    const sig = globalThis[DISCARD_SIGNAL_KEY];
+    if (!sig || sig.seq === this.lastDiscardSeq) return;
+    this.lastDiscardSeq = sig.seq;
+    const sameFile = this.preview && !this.preview.hash && this.preview.repoRoot === sig.repoRoot && this.preview.path === sig.path;
+    if (this.modal) {
+      if (sameFile) closeOverlay(props().overlay);
+      return;
+    }
+    if (sameFile) this.closePreview(cx);
+    this.refresh(cx, true);
+  }
+
+  openDiscardConfirm(target) {
+    openOverlay({
+      mod: "multi-repo",
+      kind: "dialog",
+      width: 460,
+      height: 220,
+      props: { confirmDiscard: target },
+    });
+  }
+
+  executeConfirmDiscard(cx) {
+    if (this.confirmBusy || !this.confirmDiscard) return;
+    const target = this.confirmDiscard;
+    this.confirmBusy = true;
+    this.confirmError = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await discardFileChange(target);
+        globalThis[DISCARD_SIGNAL_KEY] = { seq: Date.now(), repoRoot: target.repoRoot, path: target.path };
+        closeOverlay(props().overlay);
+      } catch (e) {
+        this.confirmBusy = false;
+        this.confirmError = String(e);
+        cx.notify();
+      }
+    });
+  }
+
+  renderConfirmDialog(t) {
+    const target = this.confirmDiscard;
+    const isDelete = Boolean(target.fresh || (!target.hasHead && target.status === "A"));
+    const close = () => closeOverlay(props().overlay);
+    return v_flex().id("mr-confirm-discard").size_full().min_h(0).overflow_hidden().rounded(10).bg(t.background).border_1().border_color(t.border)
+      .text_color(t.foreground).text_size(13).track_focus(this.confirmFocus)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && !this.confirmBusy) { close(); cx.stop_propagation(); }
+      })
+      .child(
+        h_flex().h(40).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
+          .child(div().font_semibold().text_size(13).child(isDelete ? "确认删除未跟踪文件" : "确认撤回文件改动"))
+          .child(div().flex_1())
+          .child(
+            div().id("mr-confirm-x").size(24).flex().items_center().justify_center().rounded(6).cursor_pointer()
+              .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => { if (!this.confirmBusy) close(); }).child("×"),
+          ),
+      )
+      .child(
+        v_flex().flex_1().min_h(0).p(14).gap(10)
+          .child(
+            h_flex().gap(6).items_center()
+              .child(div().px(6).py(2).flex_none().rounded(4).bg(t.selected).text_size(11).font_medium().child(target.repoName))
+              .child(div().flex_1().min_w(0).truncate().font_family(settings().font_family ?? "JetBrains Mono").text_size(12).child(target.path)),
+          )
+          .child(
+            div().text_size(12).text_color(t.muted).child(
+              isDelete
+                ? "该文件尚未被 Git 跟踪，确认后将直接从磁盘永久删除，操作不可恢复。"
+                : "将丢弃该文件的所有未提交改动（包含已暂存部分）并还原至 HEAD，操作不可恢复。",
+            ),
+          )
+          .when(Boolean(this.confirmError), (el) => el.child(div().text_size(11.5).text_color(t.ansi1).truncate().child(this.confirmError))),
+      )
+      .child(
+        h_flex().h(48).flex_none().px(14).gap(8).items_center().justify_end().border_t(1).border_color(t.border).bg(t.chrome)
+          .child(
+            div().id("mr-confirm-cancel").h(30).px(14).flex().items_center().rounded(6).cursor_pointer()
+              .bg(t.raised).text_size(12).text_color(t.foreground).hover((s) => s.bg(t.hover))
+              .on_click(() => { if (!this.confirmBusy) close(); }).child("取消"),
+          )
+          .child(
+            div().id("mr-confirm-ok").h(30).px(14).flex().items_center().rounded(6)
+              .bg(t.ansi1).text_size(12).font_medium().text_color("#ffffff")
+              .when(!this.confirmBusy, (e) => e.cursor_pointer().hover((s) => s.opacity(0.9)))
+              .on_click((_e, cx) => this.executeConfirmDiscard(cx))
+              .child(this.confirmBusy ? "处理中…" : (isDelete ? "确认删除" : "确认撤回")),
+          ),
+      );
   }
 
   hydratePreview(pv, cx) {
@@ -868,6 +999,14 @@ export default class MultiRepo extends View {
                 div().id("mr-modal-source").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
                   .bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("跳转到源文件")
                   .on_click((_e, cx) => this.jumpToSource(null, cx)).child("源文件"),
+              )
+              .when(!pv.hash, (e) =>
+                e.child(
+                  div().id("mr-modal-discard").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                    .bg(t.ansi1 + "28").text_size(11).text_color(t.ansi1).hover((s) => s.bg(t.ansi1 + "44")).tooltip(pv.fresh ? "删除未跟踪文件" : "撤回未提交改动")
+                    .on_click(() => this.openDiscardConfirm({ repoName: pv.repoName, repoRoot: pv.repoRoot, path: pv.path, status: pv.status, fresh: pv.fresh, hasHead: pv.hasHead, on: pv.on }))
+                    .child("撤回"),
+                ),
               );
           })
           .when(pv.kind === "file" && Boolean(pv.fromDiff), (el) =>
@@ -958,7 +1097,36 @@ export default class MultiRepo extends View {
                 .child(div().max_w(200).min_w(0).truncate().child(name)),
             )
             .when(f.add > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-            .when(f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`))),
+            .when(f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)))
+            .child(
+              div()
+                .id(`mr-discard-${repo.root}-${f.path}`)
+                .size(20)
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .cursor_pointer()
+                .text_size(12)
+                .text_color(t.dim)
+                .hover((s) => s.bg(t.ansi1 + "28").text_color(t.ansi1))
+                .tooltip(f.fresh ? "删除未跟踪文件" : "撤回文件改动")
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  this.openDiscardConfirm({
+                    repoName: repo.name,
+                    repoRoot: repo.root,
+                    path: f.path,
+                    status: f.status,
+                    fresh: f.fresh,
+                    hasHead: repo.hasHead,
+                    on: this.context?.on,
+                  });
+                })
+                .child("↺"),
+            ),
         );
       }
 
@@ -1149,6 +1317,7 @@ export default class MultiRepo extends View {
 
   render(cx) {
     const t = theme();
+    if (this.confirmDiscard) return this.renderConfirmDialog(t);
     if (this.modal) return this.renderModal(t);
 
     if (locationKey() !== this.context?.key) this.refresh(cx, true);
@@ -1221,6 +1390,24 @@ export default class MultiRepo extends View {
                   div().id("mr-source").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
                     .bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("跳转到源文件")
                     .on_click((_e, cx) => this.jumpToSource(null, cx)).child("源文件"),
+                )
+                .when(!this.preview.hash, (e) =>
+                  e.child(
+                    div().id("mr-discard").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                      .bg(t.ansi1 + "28").text_size(11).text_color(t.ansi1).hover((s) => s.bg(t.ansi1 + "44")).tooltip(this.preview.fresh ? "删除未跟踪文件" : "撤回未提交改动")
+                      .on_click(() =>
+                        this.openDiscardConfirm({
+                          repoName: this.preview.repoName,
+                          repoRoot: this.preview.repoRoot,
+                          path: this.preview.path,
+                          status: this.preview.status,
+                          fresh: this.preview.fresh,
+                          hasHead: this.preview.hasHead,
+                          on: this.preview.on,
+                        }),
+                      )
+                      .child("撤回"),
+                  ),
                 );
             })
             .when(this.preview.kind === "file" && Boolean(this.preview.fromDiff), (el) =>
