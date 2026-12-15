@@ -1,0 +1,1252 @@
+// Multi-Repo Review Mod for Herdr App
+// Auto-discovers sibling Git repositories under a shared workspace folder,
+// aggregates uncommitted changes, branch commits, and multi-repo file browsing.
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle, Editor, EditorState } from "gpui-base";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, closeOverlay } from "herdr";
+
+const READ = [
+  "--no-optional-locks",
+  "-c", "core.fsmonitor=false",
+  "-c", "diff.autoRefreshIndex=false",
+  "-c", "core.quotepath=false",
+];
+const MAX_REPOS = 12;
+const PER_FOLDER = 500;
+const TOTAL_TREE = 4000;
+const SKIP_DIRS = new Set([".git", "node_modules"]);
+const LANG = {
+  ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js",
+  toml: "yaml", jsonc: "json", svelte: "html", vue: "html",
+};
+
+const wideGlyph = /[\p{Ideographic}\p{Emoji_Presentation}\p{Extended_Pictographic}\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe10-\ufe19\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]/gu;
+function displayColumns(text) {
+  let columns = text.length;
+  for (const glyph of text.match(wideGlyph) ?? []) {
+    if (glyph.length === 1) columns++;
+  }
+  return columns;
+}
+
+const rowHeight = (size) => Math.ceil(size * 1.8);
+const charWidth = (size) => size * 0.64;
+const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+const normPath = (p) => (p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+const baseName = (p) => normPath(p).split("/").pop() || p || "";
+const parentDir = (p) => {
+  const n = normPath(p);
+  const idx = n.lastIndexOf("/");
+  if (idx <= 0) return null;
+  // Avoid returning bare drive root like "D:" without slash
+  const parent = n.slice(0, idx);
+  if (/^[A-Za-z]:$/.test(parent)) return null;
+  return parent;
+};
+const under = (root, rel) => `${normPath(root)}/${rel}`;
+const escapePs = (s) => s.replace(/['‘’‚‛]/g, "$&$&");
+const isWindowsLocal = (on) => !on && window()?.platform === "windows" && !settings()?.wsl;
+
+function location() {
+  const space = spaces().find((s) => s.active);
+  const f = focused();
+  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+}
+const locationKey = () => JSON.stringify(location());
+
+function diffRows(lines) {
+  let old = 0, next = 0;
+  return lines.map((line) => {
+    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    if (match) { old = +match[1]; next = +match[2]; return { kind: "@", targetLine: next, text: line }; }
+    const kind = line[0];
+    if (kind === "-") return { kind, number: old++, targetLine: Math.max(1, next), text: untab(line.slice(1)) || " " };
+    if (kind === "+") { const ln = next++; return { kind, number: ln, targetLine: ln, text: untab(line.slice(1)) || " " }; }
+    if (kind === " ") { old++; const ln = next++; return { kind, number: ln, targetLine: ln, text: untab(line.slice(1)) || " " }; }
+    return { kind: "", targetLine: Math.max(1, next), text: line };
+  });
+}
+
+function extractDiffHunks(rows) {
+  const hunks = [];
+  let cur = null;
+  for (let i = 0; i < rows.length; i++) {
+    const k = rows[i].kind;
+    if (k === "+" || k === "-") {
+      if (!cur) {
+        cur = { startIdx: i, endIdx: i, hasAdd: k === "+", hasDel: k === "-", line: rows[i].targetLine || 1 };
+      } else {
+        cur.endIdx = i;
+        if (k === "+") cur.hasAdd = true;
+        if (k === "-") cur.hasDel = true;
+      }
+    } else if (cur) {
+      cur.kind = cur.hasAdd && cur.hasDel ? "mix" : cur.hasAdd ? "add" : "del";
+      hunks.push(cur);
+      cur = null;
+    }
+  }
+  if (cur) {
+    cur.kind = cur.hasAdd && cur.hasDel ? "mix" : cur.hasAdd ? "add" : "del";
+    hunks.push(cur);
+  }
+  return hunks;
+}
+
+function lineRangeInText(text, targetLine) {
+  if (!text || !targetLine || targetLine < 1) return null;
+  let line = 1, start = 0;
+  while (line < targetLine && start < text.length) {
+    const nl = text.indexOf("\n", start);
+    if (nl < 0) return { start: text.length, end: text.length };
+    start = nl + 1;
+    line++;
+  }
+  const endNl = text.indexOf("\n", start);
+  const end = endNl < 0 ? text.length : endNl;
+  return { start, end };
+}
+
+async function listChildGitRepos(dir, on) {
+  if (!dir) return [];
+  if (isWindowsLocal(on)) {
+    const ps = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Directory -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.StartsWith('.') -and (Test-Path -LiteralPath (Join-Path $_.FullName '.git')) } | Select-Object -First ${MAX_REPOS + 1} | ForEach-Object { @{ name=$_.Name; path=$_.FullName } }) | ConvertTo-Json -Compress } '${escapePs(dir)}'`;
+    const r = await exec("powershell", ["-NoProfile", "-Command", ps], { on });
+    if (r.code !== 0 || !r.stdout.trim()) return [];
+    const parsed = JSON.parse(r.stdout.trim());
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr.map((item) => ({ name: item.name, root: normPath(item.path) }));
+  }
+  const script = `n=0; for d in "$1"/*/; do [ -d "$d" ] || continue; d=\${d%/}; name=\${d##*/}; case "$name" in .*) continue;; esac; if [ -e "$d/.git" ]; then printf "%s\\0%s\\0" "$name" "$d"; n=$((n+1)); [ "$n" -gt ${MAX_REPOS} ] && break; fi; done`;
+  const r = await exec("sh", ["-c", script, "repos", dir], { on });
+  if (r.code !== 0) return [];
+  const fields = r.stdout.split("\0");
+  const out = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    out.push({ name: fields[i], root: normPath(fields[i + 1]) });
+  }
+  return out;
+}
+
+async function discoverRepos(cwd, on) {
+  if (!cwd) return { containerRoot: null, containerName: "", repos: [], multi: false };
+  const normCwd = normPath(cwd);
+  const topRes = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+  const currentRoot = topRes?.code === 0 ? normPath(topRes.stdout.trim()) : null;
+
+  if (currentRoot) {
+    const parent = parentDir(currentRoot);
+    if (parent) {
+      const siblings = await listChildGitRepos(parent, on).catch(() => []);
+      if (siblings.length >= 2 && siblings.length <= MAX_REPOS) {
+        const sorted = siblings
+          .map((r) => ({ ...r, current: r.root.toLowerCase() === currentRoot.toLowerCase() }))
+          .sort((a, b) => Number(b.current) - Number(a.current) || a.name.localeCompare(b.name));
+        return { containerRoot: parent, containerName: baseName(parent), repos: sorted, multi: true };
+      }
+    }
+    return {
+      containerRoot: currentRoot,
+      containerName: baseName(currentRoot),
+      repos: [{ name: baseName(currentRoot), root: currentRoot, current: true }],
+      multi: false,
+    };
+  }
+
+  // cwd itself is not a git repo; check if it's a multi-repo parent folder
+  const children = await listChildGitRepos(normCwd, on).catch(() => []);
+  if (children.length >= 1 && children.length <= MAX_REPOS) {
+    return {
+      containerRoot: normCwd,
+      containerName: baseName(normCwd),
+      repos: children.map((r) => ({ ...r, current: false })).sort((a, b) => a.name.localeCompare(b.name)),
+      multi: children.length > 1,
+    };
+  }
+  return { containerRoot: normCwd, containerName: baseName(normCwd), repos: [], multi: false };
+}
+
+async function listDirectory(path, on) {
+  if (isWindowsLocal(on)) {
+    const ps = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object { $_.Name -ne '.git' -and $_.Name -ne 'node_modules' } | Select-Object -First ${PER_FOLDER + 1} | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '${escapePs(path)}'`;
+    const r = await exec("powershell", ["-NoProfile", "-Command", ps], { on });
+    if (r.code !== 0) throw new Error(r.stderr || "Cannot list folder");
+    const parsed = JSON.parse(r.stdout || "[]");
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+  }
+  const script = `n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=\${p##*/}; [ "$name" = .git ] && continue; [ "$name" = node_modules ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt ${PER_FOLDER} ] && break; done; test -d "$1"`;
+  const r = await exec("sh", ["-c", script, "files", path], { on });
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list folder");
+  const fields = r.stdout.split("\0"), out = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
+  return out.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+}
+
+async function scanSingleRepo(repo, on) {
+  const git = (args) => exec("git", [...READ, ...args], { cwd: repo.root, on });
+  const [branchRes, statusRes, headRes] = await Promise.all([
+    git(["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ({ code: 1, stdout: "" })),
+    git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
+    git(["rev-parse", "--verify", "HEAD"]).catch(() => ({ code: 1 })),
+  ]);
+
+  const branch = branchRes.code === 0 ? branchRes.stdout.trim() : "detached";
+  const hasHead = headRes.code === 0;
+  const rawEntries = statusRes.code === 0 ? statusRes.stdout.split("\0").filter(Boolean).slice(0, 500) : [];
+  const tracked = rawEntries.some((e) => !e.startsWith("??"));
+
+  const stats = {};
+  if (tracked) {
+    const diffResList = hasHead
+      ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])]
+      : await Promise.all([
+          git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+          git(["diff", "--numstat", "-z", "--no-renames"]),
+        ]);
+    for (const dr of diffResList) {
+      if (dr.code !== 0) continue;
+      for (const entry of dr.stdout.split("\0")) {
+        const [a, d, ...parts] = entry.split("\t");
+        if (!parts.length) continue;
+        const p = parts.join("\t");
+        const old = stats[p] ?? { add: 0, del: 0 };
+        stats[p] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+      }
+    }
+  }
+
+  const files = [];
+  const marks = {};
+  for (const entry of rawEntries) {
+    const xy = entry.slice(0, 2);
+    const p = entry.slice(3);
+    const fresh = xy === "??";
+    const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
+    const status = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
+    const st = stats[p] ?? { add: 0, del: 0 };
+    files.push({ path: p, status, fresh, ...st });
+    marks[p] = status;
+  }
+
+  // Detect base branch for commits
+  let baseRef = null;
+  if (hasHead) {
+    for (const candidate of ["origin/master", "origin/main", "master", "main"]) {
+      const check = await git(["rev-parse", "--verify", "--quiet", candidate]).catch(() => ({ code: 1 }));
+      if (check.code === 0) { baseRef = candidate; break; }
+    }
+  }
+
+  let commits = [];
+  let commitsScope = "recent";
+  const fmt = "%H%x1f%h%x1f%s%x1f%an%x1f%ar";
+  if (hasHead && baseRef) {
+    const aheadRes = await git(["log", `${baseRef}..HEAD`, "-n", "30", `--format=${fmt}`]).catch(() => ({ code: 1, stdout: "" }));
+    if (aheadRes.code === 0 && aheadRes.stdout.trim()) {
+      commits = parseCommits(aheadRes.stdout);
+      commitsScope = `ahead ${baseRef}`;
+    }
+  }
+  if (hasHead && !commits.length) {
+    const recentRes = await git(["log", "-n", "10", `--format=${fmt}`]).catch(() => ({ code: 1, stdout: "" }));
+    if (recentRes.code === 0 && recentRes.stdout.trim()) {
+      commits = parseCommits(recentRes.stdout);
+      commitsScope = "recent";
+    }
+  }
+
+  return {
+    ...repo,
+    branch,
+    hasHead,
+    files,
+    marks,
+    commits,
+    commitsScope,
+    totalAdd: files.reduce((n, f) => n + f.add, 0),
+    totalDel: files.reduce((n, f) => n + f.del, 0),
+  };
+}
+
+function parseCommits(stdout) {
+  return stdout
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const [hash, short, subject, author, relTime] = line.split("\x1f");
+      return { hash, short, subject: subject || "(no message)", author: author || "", relTime: relTime || "" };
+    });
+}
+
+async function loadCommitFiles(repoRoot, hash, on) {
+  const r = await exec("git", [...READ, "show", "--name-status", "--format=", "--no-renames", hash], { cwd: repoRoot, on });
+  if (r.code !== 0) return [];
+  const out = [];
+  for (const line of r.stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split("\t");
+    if (parts.length < 2) continue;
+    const status = parts[0][0] || "M";
+    const path = parts.slice(1).join("\t");
+    out.push({ status, path });
+  }
+  return out;
+}
+
+async function loadWorktreeDiff(repo, file, on, fullContext = false) {
+  if (file.fresh || (!repo.hasHead && file.status === "A")) {
+    const text = await readTextFile(under(repo.root, file.path), { on }).catch(() => null);
+    if (text === null) return ["Cannot preview this file (binary, too large, or unreadable)"];
+    if (text.includes("\0")) return ["Binary file · no text diff"];
+    const maxLines = fullContext ? 10000 : 1500;
+    const contentLines = text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, maxLines);
+    return [`@@ -0,0 +1,${contentLines.length} @@`, ...contentLines.map((l) => `+${l}`)];
+  }
+  const ctxArg = fullContext ? "-U99999" : "-U3";
+  const r = await exec(
+    "git",
+    [...READ, "diff", ctxArg, ...(repo.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", file.path],
+    { cwd: repo.root, on },
+  );
+  if (r.code !== 0) throw new Error(r.stderr || "git diff failed");
+  const all = r.stdout.replace(/\n$/, "").split("\n");
+  const first = all.findIndex((l) => l.startsWith("@@"));
+  return first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
+}
+
+async function loadCommitFileDiff(repoRoot, hash, path, on, fullContext = false) {
+  const ctxArg = fullContext ? "-U99999" : "-U3";
+  const r = await exec(
+    "git",
+    [...READ, "show", ctxArg, "--no-ext-diff", "--no-textconv", "--no-color", "--format=", hash, "--", path],
+    { cwd: repoRoot, on },
+  );
+  if (r.code !== 0) throw new Error(r.stderr || "git show failed");
+  const all = r.stdout.replace(/\n$/, "").split("\n");
+  const first = all.findIndex((l) => l.startsWith("@@"));
+  return first < 0 ? ["Binary file or no text diff available"] : all.slice(first);
+}
+
+export default class MultiRepo extends View {
+  init(_props, cx) {
+    const p = props();
+    if (p?.modal && p?.preview) {
+      this.modal = true;
+      this.modalFocus = cx.focus_handle();
+      this.modalFocus.focus();
+      this.fullContext = Boolean(p.fullContext);
+      this.diffScroll = VirtualListScrollHandle.new();
+      this.rulerHeight = 400;
+      this.activeHunk = 0;
+      this.preview = p.preview;
+      this.previewLoading = false;
+      this.previewError = null;
+      this.diffData = null;
+      this.code = null;
+      this.hydratePreview(p.preview, cx);
+      return;
+    }
+
+    this.mode = "changes"; // "changes" | "files"
+    this.fullContext = false;
+    this.diffScroll = VirtualListScrollHandle.new();
+    this.rulerHeight = 400;
+    this.activeHunk = 0;
+    this.containerRoot = null;
+    this.containerName = "";
+    this.multi = false;
+    this.repos = [];
+    this.expandedRepos = new Set();
+    this.expandedCommits = new Set(); // `${repoRoot}:${hash}`
+    this.commitFiles = new Map(); // `${repoRoot}:${hash}` -> [{status, path}]
+    this.loadingCommits = new Set();
+
+    // Files tree state
+    this.treeFolders = new Set(); // `${repoRoot}::${relPath}` ("" for repo root)
+    this.treeEntries = new Map(); // `${repoRoot}::${relPath}` -> [{name, dir}]
+    this.treePending = new Set();
+    this.repoFileIndex = new Map(); // repoRoot -> [relPath]
+    this.filterText = "";
+    this.filterInput = InputState.new({ placeholder: "Filter files across all repos..." });
+    this.filterInput.on("change", (_e, cx) => {
+      this.filterText = this.filterInput.value().trim().toLowerCase();
+      if (this.filterText) this.ensureFileIndexes(cx);
+      cx.notify();
+    });
+
+    // Inline preview state
+    this.preview = null; // { kind: "diff"|"file", repoName, repoRoot, path, subtitle, hash?, fresh?, hasHead?, status?, binary?, on }
+    this.previewLoading = false;
+    this.previewError = null;
+    this.diffData = null; // { rows, longest, gutterChars }
+    this.code = null;
+
+    this.loading = false;
+    this.error = null;
+    this.context = null;
+    this.refresh(cx, true);
+    cx.timer.every(1000, (cx) => this.refreshIfDue(cx));
+  }
+
+  hydratePreview(pv, cx) {
+    this.code?.release();
+    this.code = null;
+    this.diffData = null;
+    this.previewError = null;
+    this.previewLoading = true;
+    const target = pv;
+    cx.spawn(async (cx) => {
+      try {
+        if (target.kind === "diff") {
+          const full = this.fullContext;
+          const lines = target.hash
+            ? await loadCommitFileDiff(target.repoRoot, target.hash, target.path, target.on, full)
+            : await loadWorktreeDiff(
+                { root: target.repoRoot, hasHead: target.hasHead },
+                { path: target.path, fresh: target.fresh, status: target.status, binary: target.binary },
+                target.on,
+                full,
+              );
+          if (this.preview !== target) return;
+          const limit = full ? 10000 : 1500;
+          const clipped = lines.slice(0, limit).map((l) => (l.length > 4000 ? l.slice(0, 4000) + "… (truncated)" : l));
+          const rows = diffRows(clipped);
+          const hunks = extractDiffHunks(rows);
+          this.activeHunk = 0;
+          this.diffData = {
+            rows,
+            hunks,
+            longest: Math.max(0, ...rows.map((r) => displayColumns(r.text))),
+            gutterChars: Math.max(4, String(Math.max(0, ...rows.map((r) => r.number ?? 0))).length),
+          };
+          if (full && hunks.length > 0) {
+            this.diffScroll?.scroll_to_item(hunks[0].startIdx, "center");
+          } else {
+            this.diffScroll?.scroll_to_item(0, "top");
+          }
+        } else {
+          const text = await readTextFile(under(target.repoRoot, target.path), { on: target.on });
+          if (this.preview !== target) return;
+          if (text === null) {
+            this.previewError = "This file is no longer available";
+          } else if (text.includes("\0")) {
+            this.previewError = "Binary file · no text preview";
+          } else {
+            const t = theme();
+            const ext = target.path.includes(".") ? target.path.split(".").pop().toLowerCase() : "txt";
+            const value = text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text;
+            this.code = EditorState.new({
+              language: LANG[ext] ?? ext,
+              readonly: true,
+              value,
+              syntax: {
+                keyword: t.ansi5, string: t.ansi2, comment: t.dim,
+                function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
+              },
+            });
+            if (target.line && target.line > 0) {
+              const range = lineRangeInText(value, target.line);
+              if (range) {
+                this.code.set_selected_range(range);
+                this.code.focus();
+              }
+            }
+          }
+        }
+      } catch (e) {
+        if (this.preview === target) this.previewError = `Preview failed: ${e}`;
+      } finally {
+        if (this.preview === target) this.previewLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  openPreview(pv, cx) {
+    this.preview = pv;
+    this.hydratePreview(pv, cx);
+    cx.notify();
+  }
+
+  jumpToSource(line, cx) {
+    if (!this.preview) return;
+    const fromDiff = this.preview.kind === "diff" ? { ...this.preview } : this.preview.fromDiff ?? null;
+    const defaultLine = line || this.diffData?.rows?.find((r) => r.targetLine > 0)?.targetLine || 1;
+    this.openPreview(
+      {
+        kind: "file",
+        repoName: this.preview.repoName,
+        repoRoot: this.preview.repoRoot,
+        path: this.preview.path,
+        subtitle: defaultLine > 1 ? `L${defaultLine}` : (this.preview.subtitle ?? ""),
+        line: defaultLine,
+        on: this.preview.on,
+        fromDiff,
+      },
+      cx,
+    );
+  }
+
+  backToDiff(cx) {
+    if (!this.preview?.fromDiff) return;
+    this.openPreview({ ...this.preview.fromDiff }, cx);
+  }
+
+  toggleFullContext(cx) {
+    this.fullContext = !this.fullContext;
+    if (this.preview?.kind === "diff") {
+      this.hydratePreview(this.preview, cx);
+    }
+    cx.notify();
+  }
+
+  jumpToHunk(index, cx) {
+    const hunks = this.diffData?.hunks ?? [];
+    if (!hunks.length) return;
+    const targetIdx = ((index % hunks.length) + hunks.length) % hunks.length;
+    this.activeHunk = targetIdx;
+    this.diffScroll?.scroll_to_item(hunks[targetIdx].startIdx, "center");
+    cx.notify();
+  }
+
+  closePreview(cx) {
+    this.code?.release();
+    this.code = null;
+    this.diffData = null;
+    this.preview = null;
+    this.previewError = null;
+    this.previewLoading = false;
+    cx.notify();
+  }
+
+  openWideModal() {
+    if (!this.preview) return;
+    openOverlay({
+      mod: "multi-repo",
+      kind: "dialog",
+      width: 960,
+      height: 700,
+      props: { modal: true, fullContext: this.fullContext, preview: { ...this.preview } },
+    });
+  }
+
+  current(context) {
+    return this.context === context && locationKey() === context.key;
+  }
+
+  watchContainer(root, context, cx) {
+    if (!root || context.on || context.watch?.root === root) return;
+    context.watch?.pending?.cancel();
+    const watch = { root };
+    context.watch = watch;
+    cx.spawn(async (cx) => {
+      try {
+        while (this.context === context && context.watch === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          if (paths.length && context.watch === watch && this.current(context)) {
+            context.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
+          }
+        }
+      } catch {
+        if (context.watch === watch) context.watch = null;
+      }
+    });
+  }
+
+  refreshIfDue(cx) {
+    if (this.modal) return;
+    const active = window()?.active !== false;
+    const context = this.context;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (!context) return;
+    if (refocused) context.dirtyAt = Date.now() + 1;
+    if (!active || this.loading) return;
+    const now = Date.now();
+    if ((context.dirtyAt && now >= context.nextAt) || now >= context.pollAt) {
+      this.refresh(cx, false);
+    }
+  }
+
+  refresh(cx, force = false) {
+    if (this.modal) return;
+    const { cwd, on } = location();
+    const nextKey = locationKey();
+    const visiting = nextKey !== this.context?.key;
+
+    if (visiting) {
+      this.context?.watch?.pending?.cancel();
+      this.context = { key: nextKey, cwd, on, dirtyAt: 0, nextAt: 0, pollAt: 0 };
+      this.containerRoot = null;
+      this.containerName = "";
+      this.multi = false;
+      this.repos = [];
+      this.expandedRepos = new Set();
+      this.expandedCommits = new Set();
+      this.commitFiles = new Map();
+      this.loadingCommits = new Set();
+      this.treeFolders = new Set();
+      this.treeEntries = new Map();
+      this.treePending = new Set();
+      this.repoFileIndex = new Map();
+      this.closePreview(cx);
+      this.error = null;
+      this.loading = false;
+    }
+
+    const context = this.context;
+    if (!cwd) {
+      context.pollAt = Date.now() + 10000;
+      return;
+    }
+    if (this.loading && !force) return;
+    this.loading = true;
+    const started = Date.now();
+    context.dirtyAt = 0;
+    context.nextAt = started + 1500;
+    context.pollAt = started + 12000;
+
+    cx.spawn(async (cx) => {
+      try {
+        const discovered = await discoverRepos(cwd, on);
+        if (!this.current(context)) return;
+        this.containerRoot = discovered.containerRoot;
+        this.containerName = discovered.containerName;
+        this.multi = discovered.multi;
+        this.watchContainer(discovered.containerRoot, context, cx);
+
+        const scanned = await Promise.all(discovered.repos.map((r) => scanSingleRepo(r, on)));
+        if (!this.current(context)) return;
+        this.repos = scanned;
+        this.error = null;
+
+        // On first visit to this workspace, expand repos with changes or the current repo (or all if <= 3)
+        if (visiting || this.expandedRepos.size === 0) {
+          for (const r of scanned) {
+            if (scanned.length <= 3 || r.current || r.files.length > 0) {
+              this.expandedRepos.add(r.root);
+            }
+          }
+        }
+        // Clear cached commit files if commits changed
+        const duration = Date.now() - started;
+        context.nextAt = Date.now() + Math.max(1200, Math.min(8000, duration * 3));
+        context.pollAt = Date.now() + Math.max(12000, duration * 6);
+      } catch (e) {
+        if (this.current(context)) this.error = String(e);
+      } finally {
+        if (this.context === context) this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toggleRepo(repoRoot, cx) {
+    if (this.expandedRepos.has(repoRoot)) this.expandedRepos.delete(repoRoot);
+    else this.expandedRepos.add(repoRoot);
+    cx.notify();
+  }
+
+  toggleCommit(repo, commit, cx) {
+    const k = `${repo.root}:${commit.hash}`;
+    if (this.expandedCommits.has(k)) {
+      this.expandedCommits.delete(k);
+      cx.notify();
+      return;
+    }
+    this.expandedCommits.add(k);
+    if (!this.commitFiles.has(k) && !this.loadingCommits.has(k)) {
+      const context = this.context;
+      this.loadingCommits.add(k);
+      cx.spawn(async (cx) => {
+        try {
+          const files = await loadCommitFiles(repo.root, commit.hash, context.on);
+          if (this.current(context)) this.commitFiles.set(k, files);
+        } finally {
+          if (this.current(context)) this.loadingCommits.delete(k);
+          cx.notify();
+        }
+      });
+    }
+    cx.notify();
+  }
+
+  toggleTreeFolder(repoRoot, relPath, cx) {
+    const k = `${repoRoot}::${relPath}`;
+    if (this.treeFolders.has(k)) {
+      const prefix = relPath ? `${repoRoot}::${relPath}/` : `${repoRoot}::`;
+      for (const f of [...this.treeFolders]) {
+        if (f === k || f.startsWith(prefix)) this.treeFolders.delete(f);
+      }
+      cx.notify();
+      return;
+    }
+    this.treeFolders.add(k);
+    if (!this.treeEntries.has(k) && !this.treePending.has(k)) {
+      const context = this.context;
+      this.treePending.add(k);
+      const absPath = relPath ? under(repoRoot, relPath) : repoRoot;
+      cx.spawn(async (cx) => {
+        try {
+          const entries = await listDirectory(absPath, context.on);
+          if (this.current(context)) this.treeEntries.set(k, entries);
+        } catch (e) {
+          if (this.current(context)) this.treeEntries.set(k, []);
+        } finally {
+          if (this.current(context)) this.treePending.delete(k);
+          cx.notify();
+        }
+      });
+    }
+    cx.notify();
+  }
+
+  ensureFileIndexes(cx) {
+    const context = this.context;
+    if (!context) return;
+    for (const repo of this.repos) {
+      if (this.repoFileIndex.has(repo.root)) continue;
+      this.repoFileIndex.set(repo.root, []); // mark as loading
+      cx.spawn(async (cx) => {
+        try {
+          const r = await exec("git", [...READ, "ls-files", "--cached", "--others", "--exclude-standard", "-z"], { cwd: repo.root, on: context.on });
+          if (this.current(context) && r.code === 0) {
+            this.repoFileIndex.set(repo.root, r.stdout.split("\0").filter(Boolean).slice(0, 8000));
+          }
+        } catch {}
+        cx.notify();
+      });
+    }
+  }
+
+  renderDiffBody(t, size) {
+    if (this.previewLoading) {
+      return div().p(14).text_color(t.dim).child("Loading preview…");
+    }
+    if (this.previewError) {
+      return div().p(14).text_color(t.ansi1).child(this.previewError);
+    }
+    if (this.preview?.kind === "file") {
+      if (!this.code) return div().p(14).text_color(t.dim).child("Loading file…");
+      const font = settings();
+      return Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0);
+    }
+    if (!this.diffData) {
+      return div().p(14).text_color(t.dim).child("No diff loaded");
+    }
+    const { rows, hunks = [], longest, gutterChars } = this.diffData;
+    const gutterW = Math.ceil(gutterChars * charWidth(size)) + 4;
+    const height = rowHeight(size);
+    const listId = this.modal ? "mr-modal-diff" : "mr-inline-diff";
+    const xId = this.modal ? "mr-modal-diff-x" : "mr-inline-diff-x";
+
+    const renderRow = ({ kind, number, text }) => {
+      if (kind === "@") {
+        return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.accent).child(text);
+      }
+      const isAdd = kind === "+";
+      const isDel = kind === "-";
+      return h_flex().w_full().h(height).flex_none().gap(8).items_center()
+        .when(isAdd, (e) => e.bg(t.ansi2 + "33").border_l(3).border_color(t.ansi2))
+        .when(isDel, (e) => e.bg(t.ansi1 + "33").border_l(3).border_color(t.ansi1))
+        .when(!isAdd && !isDel, (e) => e.pl(3))
+        .child(
+          div().w(gutterW).flex_none().text_right()
+            .text_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim)
+            .child(number === undefined ? "" : String(number)),
+        )
+        .child(
+          div().w(12).flex_none().text_center().font_semibold()
+            .text_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim)
+            .child(isAdd ? "+" : isDel ? "−" : " "),
+        )
+        .child(div().flex_1().min_w(0).truncate().child(text));
+    };
+
+    const total = Math.max(1, rows.length);
+    const rulerH = Math.max(80, this.rulerHeight || 400);
+    const rulerMarks = hunks.map((h, i) => {
+      const topPx = Math.floor((h.startIdx / total) * rulerH);
+      const rawH = Math.ceil(((h.endIdx - h.startIdx + 1) / total) * rulerH);
+      const markH = Math.max(4, Math.min(rulerH - topPx, rawH));
+      const color = h.kind === "add" ? t.ansi2 : h.kind === "del" ? t.ansi1 : t.blocked;
+      const isCur = i === this.activeHunk;
+      return div()
+        .id(`${listId}-mark-${i}`)
+        .absolute()
+        .left(isCur ? 1 : 2)
+        .right(isCur ? 1 : 2)
+        .top(topPx)
+        .h(markH)
+        .rounded(2)
+        .bg(color)
+        .cursor_pointer()
+        .tooltip(`改动 #${i + 1} (第 ${h.line} 行)`)
+        .on_click((_e, cx) => this.jumpToHunk(i, cx));
+    });
+
+    return h_flex().flex_1().min_h(0).w_full()
+      .child(
+        div().flex_1().min_w(0).h_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+          .child(
+            div().id(xId).size_full().overflow_x_scrollbar()
+              .child(
+                div().w_full().min_w(Math.max(300, longest * charWidth(size) + gutterW + 44)).h_full()
+                  .child(
+                    v_virtual_list(
+                      listId,
+                      rows.length,
+                      height,
+                      (i) => String(i),
+                      (range) => rows.slice(range.start, range.end).map(renderRow),
+                    ).track_scroll(this.diffScroll).size_full(),
+                  ),
+              ),
+          )
+          .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0()),
+      )
+      .when(hunks.length > 0, (el) =>
+        el.child(
+          div()
+            .id(`${listId}-ruler`)
+            .w(14)
+            .flex_none()
+            .h_full()
+            .relative()
+            .bg(t.chrome)
+            .border_l(1)
+            .border_color(t.border)
+            .on_size_change((sz, cx) => {
+              if (sz.height > 0 && Math.abs(sz.height - this.rulerHeight) > 2) {
+                this.rulerHeight = sz.height;
+                cx.notify();
+              }
+            })
+            .children(rulerMarks),
+        ),
+      );
+  }
+
+  renderModal(t) {
+    const pv = this.preview;
+    const size = settings().font_size;
+    const close = () => closeOverlay(props().overlay);
+    return v_flex().id("mr-modal").size_full().min_h(0).overflow_hidden().rounded(10).bg(t.background).border_1().border_color(t.border)
+      .text_color(t.foreground).text_size(13).track_focus(this.modalFocus)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { close(); cx.stop_propagation(); }
+      })
+      .child(
+        h_flex().h(40).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
+          .child(div().px(6).py(2).rounded(4).bg(t.selected).text_size(11).font_medium().text_color(t.foreground).child(pv.repoName))
+          .child(div().flex_1().min_w(0).truncate().font_medium().child(pv.path))
+          .when(Boolean(pv.subtitle), (el) => el.child(div().text_size(11).text_color(t.dim).child(pv.subtitle)))
+          .when(pv.kind === "diff", (el) => {
+            const hunkCount = this.diffData?.hunks?.length ?? 0;
+            return el
+              .when(hunkCount > 0, (e) =>
+                e.child(
+                  h_flex().gap(2).items_center().flex_none()
+                    .child(div().id("mr-modal-prev").size(22).flex().items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).hover((s) => s.bg(t.hover)).tooltip("上一处改动").on_click((_e, cx) => this.jumpToHunk(this.activeHunk - 1, cx)).child("↑"))
+                    .child(div().px(4).text_size(10.5).text_color(t.dim).child(`${this.activeHunk + 1}/${hunkCount}`))
+                    .child(div().id("mr-modal-next").size(22).flex().items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).hover((s) => s.bg(t.hover)).tooltip("下一处改动").on_click((_e, cx) => this.jumpToHunk(this.activeHunk + 1, cx)).child("↓")),
+                ),
+              )
+              .child(
+                div().id("mr-modal-full").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                  .bg(this.fullContext ? t.selected : t.raised).text_size(11).text_color(this.fullContext ? t.accent : t.foreground)
+                  .hover((s) => s.bg(t.hover)).tooltip("切换全文对比 / 精简对比")
+                  .on_click((_e, cx) => this.toggleFullContext(cx)).child(this.fullContext ? "全文 ✓" : "全文"),
+              )
+              .child(
+                div().id("mr-modal-source").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                  .bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("跳转到源文件")
+                  .on_click((_e, cx) => this.jumpToSource(null, cx)).child("源文件"),
+              );
+          })
+          .when(pv.kind === "file" && Boolean(pv.fromDiff), (el) =>
+            el.child(
+              div().id("mr-modal-diff-back").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                .bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("返回 Diff")
+                .on_click((_e, cx) => this.backToDiff(cx)).child("← Diff"),
+            ),
+          )
+          .child(
+            div().id("mr-modal-close").size(24).flex().items_center().justify_center().rounded(6).cursor_pointer()
+              .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => close()).child("×"),
+          ),
+      )
+      .child(this.renderDiffBody(t, size));
+  }
+
+  statusColor(s, t) {
+    if (s === "A" || s === "?") return t.ansi2;
+    if (s === "D" || s === "U") return t.ansi1;
+    return t.blocked;
+  }
+
+  renderChangesView(t, cx) {
+    if (!this.repos.length) {
+      return div().p(12).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Scanning repositories…" : "No Git repositories found"));
+    }
+    const items = [];
+    for (const repo of this.repos) {
+      const open = this.expandedRepos.has(repo.root);
+      const aheadCount = repo.commitsScope.startsWith("ahead") ? repo.commits.length : 0;
+      items.push(
+        h_flex().id(`mr-repo-${repo.root}`).h(30).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+          .bg(t.raised).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.toggleRepo(repo.root, cx))
+          .child(svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+          .child(div().font_semibold().text_size(12.5).truncate().child(repo.name))
+          .when(repo.current, (el) => el.child(div().px(4).py(1).rounded(4).bg(t.selected).text_size(9.5).text_color(t.accent).child("cwd")))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(repo.branch))
+          .when(repo.files.length > 0, (el) =>
+            el.child(div().px(5).py(1).rounded(4).bg(t.blocked + "28").text_size(10).text_color(t.blocked).child(`${repo.files.length}Δ`)),
+          )
+          .when(aheadCount > 0, (el) =>
+            el.child(div().px(5).py(1).rounded(4).bg(t.ansi4 + "28").text_size(10).text_color(t.ansi4).child(`${aheadCount}c`)),
+          ),
+      );
+
+      if (!open) continue;
+
+      // Section 1: Uncommitted Changes
+      items.push(
+        h_flex().h(22).flex_none().pl(18).pr(8).gap(6).items_center().text_size(10.5).text_color(t.dim)
+          .child(div().font_medium().child("UNCOMMITTED"))
+          .child(div().child(repo.files.length ? `(${repo.files.length})` : "(clean)"))
+          .when(repo.totalAdd > 0, (el) => el.child(div().text_color(t.ansi2).child(`+${repo.totalAdd}`)))
+          .when(repo.totalDel > 0, (el) => el.child(div().text_color(t.ansi1).child(`−${repo.totalDel}`))),
+      );
+
+      for (const f of repo.files) {
+        const parts = f.path.split("/");
+        const name = parts.pop();
+        const dirPrefix = parts.length ? parts.join("/") + "/" : "";
+        items.push(
+          h_flex().id(`mr-chg-${repo.root}-${f.path}`).h(26).flex_none().pl(20).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) =>
+              this.openPreview(
+                {
+                  kind: "diff",
+                  repoName: repo.name,
+                  repoRoot: repo.root,
+                  path: f.path,
+                  subtitle: "uncommitted",
+                  fresh: f.fresh,
+                  hasHead: repo.hasHead,
+                  status: f.status,
+                  binary: f.binary,
+                  on: this.context?.on,
+                },
+                cx,
+              ),
+            )
+            .child(div().w(12).flex_none().text_size(11).font_medium().text_color(this.statusColor(f.status, t)).child(f.fresh ? "?" : f.status))
+            .child(
+              h_flex().flex_1().min_w(0).text_size(12)
+                .when(Boolean(dirPrefix), (el) => el.child(div().text_color(t.dim).truncate().child(dirPrefix)))
+                .child(div().max_w(200).min_w(0).truncate().child(name)),
+            )
+            .when(f.add > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+            .when(f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`))),
+        );
+      }
+
+      // Section 2: Commits
+      items.push(
+        h_flex().h(22).flex_none().pl(18).pr(8).mt(4).gap(6).items_center().text_size(10.5).text_color(t.dim)
+          .child(div().font_medium().child("COMMITS"))
+          .child(div().child(`(${repo.commitsScope} · ${repo.commits.length})`)),
+      );
+
+      for (const c of repo.commits) {
+        const ck = `${repo.root}:${c.hash}`;
+        const cOpen = this.expandedCommits.has(ck);
+        const cFiles = this.commitFiles.get(ck);
+        const cLoading = this.loadingCommits.has(ck);
+
+        items.push(
+          h_flex().id(`mr-cmt-${ck}`).h(26).flex_none().pl(18).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+            .when(cOpen, (el) => el.bg(t.selected))
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.toggleCommit(repo, c, cx))
+            .child(svg(`mods/files/chevron-${cOpen ? "down" : "right"}.svg`).size(10).flex_none().text_color(t.dim))
+            .child(div().flex_none().font_family(settings().font_family ?? "JetBrains Mono").text_size(10.5).text_color(t.ansi4).child(c.short))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).child(c.subject))
+            .child(div().flex_none().text_size(10).text_color(t.dim).child(c.relTime)),
+        );
+
+        if (cOpen) {
+          if (cLoading && !cFiles) {
+            items.push(div().h(22).pl(36).text_size(11).text_color(t.dim).child("Loading files…"));
+          } else if (cFiles && cFiles.length === 0) {
+            items.push(div().h(22).pl(36).text_size(11).text_color(t.dim).child("No files in commit"));
+          } else if (cFiles) {
+            for (const cf of cFiles) {
+              const parts = cf.path.split("/");
+              const name = parts.pop();
+              const dirPrefix = parts.length ? parts.join("/") + "/" : "";
+              items.push(
+                h_flex().id(`mr-cf-${ck}-${cf.path}`).h(24).flex_none().pl(34).pr(8).gap(6).items_center().rounded(5).cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) =>
+                    this.openPreview(
+                      {
+                        kind: "diff",
+                        repoName: repo.name,
+                        repoRoot: repo.root,
+                        path: cf.path,
+                        subtitle: `${c.short} · ${c.subject}`,
+                        hash: c.hash,
+                        on: this.context?.on,
+                      },
+                      cx,
+                    ),
+                  )
+                  .child(div().w(12).flex_none().text_size(10.5).font_medium().text_color(this.statusColor(cf.status, t)).child(cf.status))
+                  .child(
+                    h_flex().flex_1().min_w(0).text_size(11.5)
+                      .when(Boolean(dirPrefix), (el) => el.child(div().text_color(t.dim).truncate().child(dirPrefix)))
+                      .child(div().max_w(190).min_w(0).truncate().child(name)),
+                  ),
+              );
+            }
+          }
+        }
+      }
+
+      items.push(div().h(6).flex_none());
+    }
+
+    return div().flex_1().min_h(0).relative()
+      .child(v_flex().id("mr-changes-scroll").absolute().inset_0().overflow_y_scroll().p(6).gap(2).children(items))
+      .child(Scrollbar.vertical("mr-changes-scroll").absolute().inset_0());
+  }
+
+  buildTreeRows(repo, relPrefix, depth, out, t) {
+    if (out.length >= TOTAL_TREE || depth > 30) return;
+    const k = `${repo.root}::${relPrefix}`;
+    const entries = this.treeEntries.get(k);
+    if (!entries) {
+      if (this.treePending.has(k)) {
+        out.push(div().h(24).pl(16 + depth * 14).text_size(11).text_color(t.dim).child("Loading…"));
+      }
+      return;
+    }
+    for (const entry of entries) {
+      if (out.length >= TOTAL_TREE) break;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const fk = `${repo.root}::${rel}`;
+      const open = this.treeFolders.has(fk);
+      const mark = repo.marks[rel];
+      out.push(
+        h_flex().id(`mr-tree-${fk}`).h(26).flex_none().pl(10 + depth * 14).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) =>
+            entry.dir
+              ? this.toggleTreeFolder(repo.root, rel, cx)
+              : this.openPreview(
+                  { kind: "file", repoName: repo.name, repoRoot: repo.root, path: rel, subtitle: repo.branch, on: this.context?.on },
+                  cx,
+                ),
+          )
+          .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
+          .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(13).flex_none().text_color(t.muted))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).child(entry.name))
+          .when(Boolean(mark), (el) => el.child(div().text_size(10.5).text_color(this.statusColor(mark, t)).child(mark))),
+      );
+      if (entry.dir && open) this.buildTreeRows(repo, rel, depth + 1, out, t);
+    }
+  }
+
+  renderFilesView(t, cx) {
+    const q = this.filterText;
+    const rows = [];
+
+    if (q) {
+      // Search across all indexed repos
+      for (const repo of this.repos) {
+        const allFiles = this.repoFileIndex.get(repo.root) ?? [];
+        const matched = allFiles.filter((p) => p.toLowerCase().includes(q)).slice(0, 60);
+        if (!matched.length) continue;
+        rows.push(
+          h_flex().h(24).flex_none().px(8).gap(6).items_center().bg(t.raised).rounded(5).text_size(11.5).font_semibold()
+            .child(div().child(repo.name))
+            .child(div().text_color(t.dim).text_size(10.5).child(`(${matched.length})`)),
+        );
+        for (const p of matched) {
+          const parts = p.split("/");
+          const name = parts.pop();
+          const dirPrefix = parts.length ? parts.join("/") + "/" : "";
+          const mark = repo.marks[p];
+          rows.push(
+            h_flex().id(`mr-find-${repo.root}-${p}`).h(25).flex_none().pl(16).pr(8).gap(6).items_center().rounded(5).cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) =>
+                this.openPreview(
+                  { kind: "file", repoName: repo.name, repoRoot: repo.root, path: p, subtitle: repo.branch, on: this.context?.on },
+                  cx,
+                ),
+              )
+              .child(svg("mods/files/file.svg").size(12).flex_none().text_color(t.muted))
+              .child(
+                h_flex().flex_1().min_w(0).text_size(11.5)
+                  .when(Boolean(dirPrefix), (el) => el.child(div().text_color(t.dim).truncate().child(dirPrefix)))
+                  .child(div().max_w(200).min_w(0).truncate().child(name)),
+              )
+              .when(Boolean(mark), (el) => el.child(div().text_size(10.5).text_color(this.statusColor(mark, t)).child(mark))),
+          );
+        }
+      }
+      if (!rows.length) {
+        rows.push(div().p(10).text_size(12).text_color(t.dim).child("No matching files"));
+      }
+    } else {
+      for (const repo of this.repos) {
+        const rootKey = `${repo.root}::`;
+        const open = this.treeFolders.has(rootKey);
+        rows.push(
+          h_flex().id(`mr-root-${repo.root}`).h(28).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+            .bg(t.raised).hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.toggleTreeFolder(repo.root, "", cx))
+            .child(svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim))
+            .child(svg("mods/files/folder.svg").size(14).flex_none().text_color(t.accent))
+            .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12.5).child(repo.name))
+            .when(repo.files.length > 0, (el) =>
+              el.child(div().px(5).py(1).rounded(4).bg(t.blocked + "28").text_size(10).text_color(t.blocked).child(`${repo.files.length}`)),
+            ),
+        );
+        if (open) this.buildTreeRows(repo, "", 1, rows, t);
+        rows.push(div().h(4).flex_none());
+      }
+    }
+
+    return v_flex().flex_1().min_h(0)
+      .child(
+        div().flex_none().px(8).pt(6).pb(4)
+          .child(
+            div().id("mr-filter-box").h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.border).bg(t.chrome).cursor_text()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(Input.new(this.filterInput).h_full().text_size(12).text_color(t.foreground)),
+          ),
+      )
+      .child(
+        div().flex_1().min_h(0).relative()
+          .child(v_flex().id("mr-files-scroll").absolute().inset_0().overflow_y_scroll().p(6).gap(1).children(rows))
+          .child(Scrollbar.vertical("mr-files-scroll").absolute().inset_0()),
+      );
+  }
+
+  render(cx) {
+    const t = theme();
+    if (this.modal) return this.renderModal(t);
+
+    if (locationKey() !== this.context?.key) this.refresh(cx, true);
+    else this.refreshIfDue(cx);
+
+    const size = settings().font_size;
+    const bare = props()?.bare === true;
+    const totalChanged = this.repos.reduce((n, r) => n + r.files.length, 0);
+
+    const tabBtn = (id, label) => {
+      const active = this.mode === id;
+      return div().id(`mr-tab-${id}`).h(24).px(8).flex().items_center().rounded(5).cursor_pointer().text_size(11.5)
+        .bg(active ? t.selected : t.chrome).text_color(active ? t.foreground : t.muted).when(active, (e) => e.font_medium())
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          this.mode = id;
+          if (this.preview) this.closePreview(cx);
+          cx.notify();
+        })
+        .child(label);
+    };
+
+    return v_flex().id("multi-repo").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      // Header bar
+      .child(
+        h_flex().h(36).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
+          .child(svg("mods/multi-repo/multi-repo.svg").size(14).flex_none().text_color(t.accent))
+          .child(div().font_semibold().text_size(12.5).child("Multi-Repo"))
+          .when(this.repos.length > 0, (el) =>
+            el.child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(`${this.repos.length} repos`)),
+          )
+          .child(div().flex_1().min_w(0).truncate().text_right().text_size(11).text_color(t.dim).child(this.containerName))
+          .child(
+            div().id("mr-refresh").size(24).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+              .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Refresh")
+              .on_click((_e, cx) => this.refresh(cx, true))
+              .child(this.loading ? "…" : "↻"),
+          ),
+      )
+      // Sub-bar: either Preview header OR mode switcher
+      .when(Boolean(this.preview), (el) =>
+        el.child(
+          h_flex().h(32).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border).bg(t.chrome)
+            .child(
+              div().id("mr-back").h(22).px(6).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                .text_size(11.5).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.closePreview(cx)).child("← 返回"),
+            )
+            .child(div().px(5).py(1).flex_none().rounded(4).bg(t.selected).text_size(10.5).text_color(t.foreground).child(this.preview.repoName))
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(this.preview.path))
+            .when(this.preview.kind === "diff", (el) => {
+              const hunkCount = this.diffData?.hunks?.length ?? 0;
+              return el
+                .when(hunkCount > 0, (e) =>
+                  e.child(
+                    h_flex().gap(2).items_center().flex_none()
+                      .child(div().id("mr-prev").size(20).flex().items_center().justify_center().rounded(4).cursor_pointer().bg(t.raised).text_size(10.5).hover((s) => s.bg(t.hover)).tooltip("上一处改动").on_click((_e, cx) => this.jumpToHunk(this.activeHunk - 1, cx)).child("↑"))
+                      .child(div().px(2).text_size(10).text_color(t.dim).child(`${this.activeHunk + 1}/${hunkCount}`))
+                      .child(div().id("mr-next").size(20).flex().items_center().justify_center().rounded(4).cursor_pointer().bg(t.raised).text_size(10.5).hover((s) => s.bg(t.hover)).tooltip("下一处改动").on_click((_e, cx) => this.jumpToHunk(this.activeHunk + 1, cx)).child("↓")),
+                  ),
+                )
+                .child(
+                  div().id("mr-full").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                    .bg(this.fullContext ? t.selected : t.raised).text_size(11).text_color(this.fullContext ? t.accent : t.foreground)
+                    .hover((s) => s.bg(t.hover)).tooltip("切换全文对比 / 精简对比")
+                    .on_click((_e, cx) => this.toggleFullContext(cx)).child(this.fullContext ? "全文 ✓" : "全文"),
+                )
+                .child(
+                  div().id("mr-source").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                    .bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("跳转到源文件")
+                    .on_click((_e, cx) => this.jumpToSource(null, cx)).child("源文件"),
+                );
+            })
+            .when(this.preview.kind === "file" && Boolean(this.preview.fromDiff), (el) =>
+              el.child(
+                div().id("mr-diff-back").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                  .bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("返回 Diff")
+                  .on_click((_e, cx) => this.backToDiff(cx)).child("← Diff"),
+              ),
+            )
+            .child(
+              div().id("mr-wide").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                .bg(t.raised).text_size(11).text_color(t.foreground).hover((s) => s.bg(t.hover)).tooltip("Open wide preview")
+                .on_click(() => this.openWideModal()).child("↗ 大屏"),
+            ),
+        ),
+      )
+      .when(!this.preview, (el) =>
+        el.child(
+          h_flex().h(32).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border).bg(t.chrome)
+            .child(tabBtn("changes", totalChanged ? `Changes & Commits (${totalChanged})` : "Changes & Commits"))
+            .child(tabBtn("files", "Files")),
+        ),
+      )
+      // Main body
+      .when(Boolean(this.preview), (el) => el.child(this.renderDiffBody(t, size)))
+      .when(!this.preview && this.mode === "changes", (el) => el.child(this.renderChangesView(t, cx)))
+      .when(!this.preview && this.mode === "files", (el) => el.child(this.renderFilesView(t, cx)));
+  }
+}
