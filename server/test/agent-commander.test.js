@@ -88,4 +88,15 @@ describe('Agent 指挥台接口', () => {
     const { status } = await requestJson('POST', '/api/agent-commander/dispatch', { action: 'fix' });
     expect(status).toBe(400);
   });
+
+  it('prepare-requirement 返回基于 git user.name 的推荐分支格式与默认配置', async () => {
+    const { status, body } = await requestJson('GET', '/api/agent-commander/prepare-requirement');
+    expect(status).toBe(200);
+    expect(typeof body.branchPrefix).toBe('string');
+    expect(body.branchPrefix.length).toBeGreaterThan(0);
+    expect(body.suggestedBranchPattern).toContain(body.branchPrefix);
+    expect(body.defaultDependencyStrategy).toBe('install');
+    expect(body.defaultStageTag).toBe('待开发');
+    expect(Array.isArray(body.knownProjects)).toBe(true);
+  });
 });

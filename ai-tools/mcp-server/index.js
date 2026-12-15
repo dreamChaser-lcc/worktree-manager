@@ -113,104 +113,138 @@ const mcpServer = new McpServer({
 });
 
 mcpServer.tool(
-  'create_requirement_task',
+  'prepare_requirement_context',
   [
-    '创建一条需求任务：写需求记录 → 为每个项目建 git worktree → 按依赖策略安装/共享依赖 → 生成 .code-workspace 工作区文件。',
-    '调用前必须确认：用户已给出需求名称、开发分支名、至少一个主仓库绝对路径。',
-    '重要：branchName 必须由用户明确提供，禁止自行编造或猜测；用户没给就先问。',
-    '依赖策略默认 install（每个 worktree 独立安装，耗时几分钟但隔离最稳）；用户明确要求省时间才用 share。'
+    '创建需求任务前的第一步：一次获取本机 git user.name 推荐分支前缀、常用项目仓库列表、各仓库默认基线分支（如 origin/master）与最近需求列表。',
+    '优先直接从用户粘贴的文本中提取需求标题与链接，不要擅自调用 TAPD MCP（缺标题时先询问用户补充或经同意后再拉取）。',
+    '拿到本机信息后，把「标题/链接、涉及项目、推荐分支名、是否建 worktree、各项目基线分支、依赖策略（默认 install）、初始阶段」汇总为一张清单，一次性向用户确认。'
   ].join('\n'),
   {
-    requirementName: z.string().min(1).describe('需求标题，例如「【微赞+星享】【惠康】客服支持语音转文字」'),
-    branchName: z
-      .string()
-      .min(1)
-      .describe('开发分支名，例如 lifachao/1103_add_feature。必须来自用户输入，不要自行编造'),
-    projectList: z
-      .array(
-        z.object({
-          repoPath: z.string().min(1).describe('主仓库绝对路径，例如 D:\\project\\userlive'),
-          projectName: z.string().optional().describe('项目名，不填则取目录名')
-        })
-      )
-      .min(1)
-      .describe('涉及的项目主仓库列表，至少一个'),
-    requirementUrl: z.string().optional().describe('需求链接（TAPD 等），可选'),
-    dependencyStrategy: z
-      .enum(['install', 'share', 'skip'])
+    projects: z
+      .array(z.string())
       .optional()
-      .describe('依赖策略：install=独立安装（默认）、share=共享主目录目录链接、skip=不处理'),
-    generateWorkspace: z.boolean().optional().describe('是否生成 .code-workspace 工作区文件，默认 true'),
-    stageTag: z.enum(['待开发', '开发中', '测试中']).optional().describe('阶段标签，可选'),
-    allowDuplicate: z
-      .boolean()
-      .optional()
-      .describe('默认 false：先按「需求名 + 分支名」查重，已存在则直接返回已有任务，不重复创建')
+      .describe('可选：已确定的项目名列表（如 ["userlive","vzanlivemobile"]），不传则返回本机全部常用项目与默认基线')
   },
   async (toolArguments) => {
     try {
-      if (!toolArguments.allowDuplicate) {
-        const existingTaskList = await fetchAllRequirementTasks();
-        const duplicatedTask = existingTaskList.find(
-          (taskEntry) =>
-            taskEntry.requirementName === toolArguments.requirementName &&
-            taskEntry.branchName === toolArguments.branchName
+      const query = new URLSearchParams();
+      if (Array.isArray(toolArguments.projects) && toolArguments.projects.length > 0) {
+        query.set('projects', toolArguments.projects.join(','));
+      }
+      const data = await callApi('GET', `/api/agent-commander/prepare-requirement?${query.toString()}`);
+      const projectLines = (data.knownProjects || []).map(
+        (proj) => `  - ${proj.projectName}｜路径：${proj.repoPath}｜默认基线：${proj.defaultBaseRef || '(未探测到)'}`
+      );
+      const recentLines = (data.recentRequirements || []).map(
+        (req) => `  - ${req.requirementName}｜分支：${req.branchName}｜状态：${req.lifecycle}`
+      );
+      return textResult(
+        [
+          `本机推荐分支格式：${data.suggestedBranchPattern}（来源 git user.name: ${data.branchPrefix}，今日 ${data.todayMmdd}）`,
+          `默认依赖策略：${data.defaultDependencyStrategy}（Windows 推荐独立安装，不支持共享目录）`,
+          `默认初始阶段：${data.defaultStageTag}`,
+          '本机常用项目及默认基线：',
+          ...(projectLines.length > 0 ? projectLines : ['  （暂无，请询问用户主仓库绝对路径）']),
+          '最近需求（防重参考）：',
+          ...(recentLines.length > 0 ? recentLines : ['  （无）'])
+        ].join('\n')
+      );
+    } catch (prepError) {
+      return errorResult(prepError);
+    }
+  }
+);
+
+mcpServer.tool(
+  'create_requirement_task',
+  [
+    '一站式创建需求任务：防重 → 写需求记录 → 按需为每个项目建 git worktree（支持逐项目指定基线分支）→ 按依赖策略后台独立安装依赖 → 生成 .code-workspace 工作区文件。',
+    '调用前请先用 prepare_requirement_context 查齐信息，并一次性向用户确认全部参数（标题/链接、涉及项目、分支名、是否建 worktree 与基线分支、依赖策略默认 install、初始阶段）。',
+    '重要：创建完成后只汇报结果并结束，不要主动询问或开启 /fk-start，也不要在当前会话里直接跑需求开发。'
+  ].join('\n'),
+  {
+    requirementName: z.string().min(1).describe('需求标题，例如「【微赞+星享】客服支持语音转文字」'),
+    branchName: z
+      .string()
+      .min(1)
+      .describe('经用户确认的开发分支名（未提供时可按 prepare_requirement_context 返回的格式推荐并确认）'),
+    projectList: z
+      .array(
+        z.object({
+          projectName: z.string().optional().describe('项目名（如 userlive），匹配本机常用仓库时可省略 repoPath'),
+          repoPath: z.string().optional().describe('主仓库绝对路径；若已传 projectName 且在常用列表中可省略'),
+          createWorktree: z.boolean().optional().describe('可选：覆盖全局 createWorktree 开关'),
+          branchMode: z.enum(['new', 'existing']).optional().describe('可选：覆盖全局分支模式（new=新建分支 / existing=签出已有分支）'),
+          baseRef: z.string().optional().describe('可选：单独覆盖该项目的基线分支（如 origin/master、origin/test）'),
+          dependencyStrategy: z.enum(['install', 'skip']).optional().describe('可选：单独覆盖该项目的依赖策略')
+        })
+      )
+      .min(1)
+      .describe('涉及的项目列表，至少一个'),
+    requirementUrl: z.string().optional().describe('需求链接（TAPD 等），可选'),
+    createWorktree: z.boolean().optional().describe('是否自动为涉及项目建 worktree，默认 true'),
+    branchMode: z.enum(['new', 'existing']).optional().describe('分支模式：new=基于基线新建分支（默认），existing=签出已有分支'),
+    baseRef: z.string().optional().describe('全局默认基线分支（如 origin/master）；不传时各项目自动取默认远程基线'),
+    dependencyStrategy: z
+      .enum(['install', 'skip'])
+      .optional()
+      .describe('依赖策略：install=独立安装（默认，Windows 推荐）、skip=不处理'),
+    generateWorkspace: z.boolean().optional().describe('是否生成 .code-workspace 工作区文件，默认 true'),
+    stageTag: z.enum(['待开发', '开发中', '测试中']).optional().describe('初始阶段标签，默认 待开发'),
+    reservedContent: z.string().optional().describe('备注说明，可选'),
+    allowDuplicate: z
+      .boolean()
+      .optional()
+      .describe('默认 false：按「需求名 + 分支名」查重，已存在则直接返回已有任务')
+  },
+  async (toolArguments) => {
+    try {
+      const result = await callApi(
+        'POST',
+        '/api/agent-commander/create-requirement-one-stop',
+        {
+          requirementName: toolArguments.requirementName,
+          requirementUrl: toolArguments.requirementUrl,
+          branchName: toolArguments.branchName,
+          projectList: toolArguments.projectList,
+          createWorktree: toolArguments.createWorktree !== false,
+          branchMode: toolArguments.branchMode || 'new',
+          baseRef: toolArguments.baseRef,
+          dependencyStrategy: toolArguments.dependencyStrategy || 'install',
+          generateWorkspace: toolArguments.generateWorkspace !== false,
+          stageTag: toolArguments.stageTag || '待开发',
+          reservedContent: toolArguments.reservedContent,
+          allowDuplicate: Boolean(toolArguments.allowDuplicate)
+        },
+        HERDR_TIMEOUT_MS
+      );
+
+      if (result.duplicated && result.task) {
+        return textResult(
+          [
+            '已存在同名同分支的需求任务，未重复创建：',
+            formatTaskSummary(result.task)
+          ].join('\n')
         );
-        if (duplicatedTask) {
-          return textResult(
-            [
-              '已存在同名同分支的需求任务，未重复创建（如需强制新建请传 allowDuplicate=true）：',
-              formatTaskSummary(duplicatedTask)
-            ].join('\n')
-          );
-        }
       }
 
-      const createResult = await callApi('POST', '/api/requirement-tasks', {
-        requirementName: toolArguments.requirementName,
-        requirementUrl: toolArguments.requirementUrl,
-        branchName: toolArguments.branchName,
-        projectList: toolArguments.projectList,
-        dependencyStrategy: toolArguments.dependencyStrategy || 'install',
-        generateWorkspace: toolArguments.generateWorkspace !== false
+      const createdTask = result.task;
+      const wtLines = (result.worktreeResults || []).map((item) => {
+        if (item.skipped) return `  - ${item.projectName}：跳过建 worktree（${item.reason}）`;
+        if (item.created) {
+          const depMsg = item.dependency?.status ? `，依赖：${item.dependency.status}` : '';
+          return `  - ${item.projectName}：✅ worktree 已建（${item.worktreePath}，基线：${item.baseRef || 'HEAD'}${depMsg}）`;
+        }
+        return `  - ${item.projectName}：❌ worktree 创建失败（${item.error || '未知错误'}）`;
       });
-
-      const createdTask = (createResult && createResult.task) || null;
-      if (!createdTask) {
-        return textResult(`创建请求已提交，但接口未返回任务详情。原始响应：${JSON.stringify(createResult)}`);
-      }
-
-      // 阶段标签不是创建接口的参数，需要单独调一次
-      if (toolArguments.stageTag) {
-        try {
-          await callApi('POST', `/api/requirement-tasks/${createdTask.id}/stage`, {
-            stageTag: toolArguments.stageTag
-          });
-          createdTask.stageTag = toolArguments.stageTag;
-        } catch (stageError) {
-          console.error('[worktree-manager-mcp] 设置阶段标签失败：', stageError.message);
-        }
-      }
-
-      const warningTextList = [];
-      if (createResult.requirementTaskAttach && createResult.requirementTaskAttach.warning) {
-        warningTextList.push(createResult.requirementTaskAttach.warning);
-      }
-      const attachSkipped = createResult.attached === false;
-      if (attachSkipped && createResult.warning) {
-        warningTextList.push(createResult.warning);
-      }
 
       return textResult(
         [
-          '已创建需求任务：',
-          formatTaskSummary(createdTask),
-          warningTextList.length > 0 ? `\n注意：${warningTextList.join('；')}` : '',
-          '\n依赖安装若是 install 策略会在后台执行，进度可在平台「任务记录」查看。',
-          '需要立刻开工可以继续调用 open_in_herdr。'
-        ]
-          .filter(Boolean)
-          .join('\n')
+          '✅ 已一站式创建需求任务：',
+          createdTask ? formatTaskSummary(createdTask) : '(未返回任务对象)',
+          ...(wtLines.length > 0 ? ['\nWorktree 与依赖处理结果：', ...wtLines] : []),
+          '\n需求任务创建已完成。如需开始开发，请前往平台「Agent 工作台 → 需求开发与修复」对应需求启动开发 Agent。'
+        ].join('\n')
       );
     } catch (createError) {
       return errorResult(createError);

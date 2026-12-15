@@ -798,8 +798,8 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
             <form className="agent-pane steward-page-form" onSubmit={handleConfirmSteward}>
               <div className="agent-pane-head">
                 <div>
-                  <div className="agent-pane-title">🤖 需求管家（AI 自动建需求与 worktree）</div>
-                  <div className="agent-pane-sub">预选项目与需求说明后提交给管家，右侧实时对话确认分支与建仓</div>
+                  <div className="agent-pane-title">🤖 需求管家（仅负责创建需求任务与 worktree）</div>
+                  <div className="agent-pane-sub">贴入 TAPD 或需求说明，管家一次汇总 7 项确认后一步建完即收尾</div>
                 </div>
               </div>
               <div className="agent-pane-body">
@@ -870,7 +870,7 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
                   <input
                     type="text"
                     className="form-input"
-                    placeholder="例如：lifachao/1214_new_feature"
+                    placeholder="例如：feat/1215_new_feature（留空则由管家按 git 用户名推荐）"
                     value={stewardBranch}
                     onChange={(e) => setStewardBranch(e.target.value)}
                   />

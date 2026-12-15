@@ -1,9 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { persistenceManager } from '../storage/persistence-manager.js';
+import { executeGitCommand } from '../core/git-executor.js';
+import { generateWorkspaceFileForTask } from '../core/workspace-file-generator.js';
+import { executeCreationFlow } from './worktree-routes.js';
 import {
   buildAgentCliListWithAvailability,
   buildAgentLaunchArgv,
@@ -357,6 +361,107 @@ function buildDispatchPrompt({ action, requirementRecord, flowkitTask, userPromp
   ].join('\n');
 }
 
+/** 读取本机 git config user.name 并清洗为合法分支前缀，读不到退回 feat */
+function readGitBranchPrefix() {
+  try {
+    const rawName = execFileSync('git', ['config', '--get', 'user.name'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    }).trim();
+    const cleaned = rawName
+      .toLowerCase()
+      .replace(/\s+/g, '_')
+      .replace(/[^a-z0-9._-]/g, '');
+    return cleaned || 'feat';
+  } catch {
+    return 'feat';
+  }
+}
+
+/** 探测仓库默认基线分支（origin/HEAD → origin/master → origin/main → 当前分支） */
+async function detectDefaultBaseRef(repoPath) {
+  try {
+    const remoteResult = await executeGitCommand(repoPath, ['remote']);
+    const remoteNameList = remoteResult.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (remoteNameList.length > 0) {
+      const preferredRemote = remoteNameList.includes('origin') ? 'origin' : remoteNameList[0];
+      try {
+        const headResult = await executeGitCommand(repoPath, [
+          'symbolic-ref',
+          `refs/remotes/${preferredRemote}/HEAD`
+        ]);
+        const baseRef = headResult.stdout.trim().replace('refs/remotes/', '');
+        if (baseRef) return baseRef;
+      } catch {
+        // 回退候选分支
+      }
+      for (const candidate of ['master', 'main']) {
+        try {
+          await executeGitCommand(repoPath, [
+            'rev-parse',
+            '--verify',
+            '--quiet',
+            `refs/remotes/${preferredRemote}/${candidate}`
+          ]);
+          return `${preferredRemote}/${candidate}`;
+        } catch {
+          // 继续尝试
+        }
+      }
+    }
+    const localBranch = await executeGitCommand(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    return localBranch.stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** 汇总本机常用项目仓库清单（最近主仓库 + 历史需求涉及项目） */
+async function collectKnownProjects(activeRequirementList) {
+  const knownProjectMap = new Map();
+  const recentRepoResult = await persistenceManager.listRecentRepos(20);
+  const recentRepoList = Array.isArray(recentRepoResult)
+    ? recentRepoResult
+    : Array.isArray(recentRepoResult?.repositories)
+      ? recentRepoResult.repositories
+      : [];
+  for (const repoRecord of recentRepoList) {
+    const repoPath = String(repoRecord.repoPath || repoRecord.path || '').trim();
+    if (!repoPath) continue;
+    const key = normalizeFolderPath(repoPath);
+    if (!knownProjectMap.has(key)) {
+      knownProjectMap.set(key, {
+        projectName: path.basename(repoPath),
+        repoPath
+      });
+    }
+  }
+  for (const reqRecord of activeRequirementList) {
+    for (const proj of reqRecord.projectList || []) {
+      const repoPath = String(proj.repoPath || '').trim();
+      if (!repoPath) continue;
+      const key = normalizeFolderPath(repoPath);
+      if (!knownProjectMap.has(key)) {
+        knownProjectMap.set(key, {
+          projectName: proj.projectName || path.basename(repoPath),
+          repoPath
+        });
+      }
+    }
+  }
+  return Array.from(knownProjectMap.values());
+}
+
+/** 清洗目录名中的 Windows 非法路径字符 */
+function sanitizePathSegment(rawName) {
+  return String(rawName || '')
+    .replace(/[<>:"/\\|?*]+/g, '_')
+    .replace(/[\s.]+$/g, '')
+    .trim() || 'requirement';
+}
+
 /**
  * 为需求派发确定提示词存放目录：
  * 优先放到需求工作区聚合目录下的 `.wtm-prompts`（不进子项目 git worktree，不污染 git status）；
@@ -445,39 +550,7 @@ export function registerAgentCommanderRoutes(router) {
         String(item.tabName || '').startsWith('需求管家')
     );
 
-    // 汇总常用项目仓库（最近主仓库 + 历史需求涉及项目），供需求管家弹窗预填与多选
-    const knownProjectMap = new Map();
-    const recentRepoResult = await persistenceManager.listRecentRepos(20);
-    const recentRepoList = Array.isArray(recentRepoResult)
-      ? recentRepoResult
-      : Array.isArray(recentRepoResult?.repositories)
-        ? recentRepoResult.repositories
-        : [];
-    for (const repoRecord of recentRepoList) {
-      const repoPath = String(repoRecord.repoPath || repoRecord.path || '').trim();
-      if (!repoPath) continue;
-      const key = normalizeFolderPath(repoPath);
-      if (!knownProjectMap.has(key)) {
-        knownProjectMap.set(key, {
-          projectName: path.basename(repoPath),
-          repoPath
-        });
-      }
-    }
-    for (const reqRecord of activeRequirementList) {
-      for (const proj of reqRecord.projectList || []) {
-        const repoPath = String(proj.repoPath || '').trim();
-        if (!repoPath) continue;
-        const key = normalizeFolderPath(repoPath);
-        if (!knownProjectMap.has(key)) {
-          knownProjectMap.set(key, {
-            projectName: proj.projectName || path.basename(repoPath),
-            repoPath
-          });
-        }
-      }
-    }
-    const knownProjects = Array.from(knownProjectMap.values());
+    const knownProjects = await collectKnownProjects(activeRequirementList);
 
     const kpi = {
       runningTerminals: environment.terminals.length,
@@ -504,6 +577,249 @@ export function registerAgentCommanderRoutes(router) {
       })),
       stewardTerminals,
       items
+    };
+  });
+
+  /**
+   * 建需求前的一次性上下文准备接口：
+   * 返回本机 git 用户名分支前缀、常用项目仓库、各仓库默认基线分支及最近需求防重列表。
+   */
+  router.get('/api/agent-commander/prepare-requirement', async (context) => {
+    const requirementResult = await persistenceManager.listRequirementTaskRecords({
+      status: 'all',
+      page: 1,
+      pageSize: 200
+    });
+    const activeRequirementList = (requirementResult.records || []).filter((item) => !item.deletedAt);
+    const knownProjects = await collectKnownProjects(activeRequirementList);
+
+    const requestedNames = String(context.query.projects || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+    const targetProjects =
+      requestedNames.length > 0
+        ? knownProjects.filter(
+            (proj) =>
+              requestedNames.includes(proj.projectName.toLowerCase()) ||
+              requestedNames.includes(normalizeFolderPath(proj.repoPath))
+          )
+        : knownProjects.slice(0, 12);
+
+    const projectsWithBase = await Promise.all(
+      targetProjects.map(async (proj) => ({
+        ...proj,
+        defaultBaseRef: fs.existsSync(proj.repoPath) ? await detectDefaultBaseRef(proj.repoPath) : null
+      }))
+    );
+
+    const now = new Date();
+    const mmdd = `${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+    const branchPrefix = readGitBranchPrefix();
+
+    context.body = {
+      branchPrefix,
+      todayMmdd: mmdd,
+      suggestedBranchPattern: `${branchPrefix}/${mmdd}_<short_name>`,
+      defaultDependencyStrategy: 'install',
+      defaultStageTag: '待开发',
+      workspaceDirectory: persistenceManager.getWorkspaceDirectoryPath(),
+      workspaceLayoutEnabled: persistenceManager.getWorkspaceLayoutEnabled(),
+      knownProjects: projectsWithBase,
+      recentRequirements: activeRequirementList.slice(0, 10).map((item) => ({
+        id: item.id,
+        requirementName: item.requirementName,
+        branchName: item.branchName,
+        lifecycle: item.lifecycle || '待开发'
+      }))
+    };
+  });
+
+  /**
+   * 真正的一站式建需求接口：
+   * 支持项目名自动解析路径、防重、写需求记录、按需为每个项目建 worktree + 独立安装依赖、生成 .code-workspace。
+   */
+  router.post('/api/agent-commander/create-requirement-one-stop', async (context) => {
+    const body = context.request.body || {};
+    const requirementName = String(body.requirementName || '').trim();
+    const branchName = String(body.branchName || '').trim();
+    const requirementUrl = String(body.requirementUrl || '').trim();
+    const reservedContent = String(body.reservedContent || '').trim();
+    const stageTag = ['待开发', '开发中', '测试中'].includes(body.stageTag) ? body.stageTag : '待开发';
+    const globalCreateWorktree = body.createWorktree !== false;
+    const globalBranchMode = body.branchMode === 'existing' ? 'existing' : 'new';
+    const globalBaseRef = typeof body.baseRef === 'string' ? body.baseRef.trim() : '';
+    const globalDependencyStrategy = ['install', 'skip', 'share'].includes(body.dependencyStrategy)
+      ? body.dependencyStrategy
+      : 'install';
+    const shouldGenerateWorkspace = body.generateWorkspace !== false;
+    const allowDuplicate = Boolean(body.allowDuplicate);
+
+    if (!requirementName) throw new ValidationError('缺少需求名称（requirementName）');
+    if (!branchName) throw new ValidationError('缺少开发分支名（branchName）');
+    if (!Array.isArray(body.projectList) || body.projectList.length === 0) {
+      throw new ValidationError('请至少指定一个涉及项目（projectList）');
+    }
+
+    const requirementResult = await persistenceManager.listRequirementTaskRecords({
+      status: 'all',
+      page: 1,
+      pageSize: 500
+    });
+    const activeRequirementList = (requirementResult.records || []).filter((item) => !item.deletedAt);
+    const knownProjects = await collectKnownProjects(activeRequirementList);
+
+    if (!allowDuplicate) {
+      const duplicatedTask = activeRequirementList.find(
+        (item) => item.requirementName === requirementName && item.branchName === branchName
+      );
+      if (duplicatedTask) {
+        context.body = {
+          ok: true,
+          duplicated: true,
+          task: duplicatedTask,
+          worktreeResults: [],
+          workspaceFilePath: duplicatedTask.workspaceFilePath || null
+        };
+        return;
+      }
+    }
+
+    // 解析每个项目的 repoPath（支持只传 projectName 自动匹配本机常用仓库）
+    const resolvedProjects = body.projectList.map((rawItem) => {
+      const item = typeof rawItem === 'string' ? { projectName: rawItem } : rawItem || {};
+      let repoPath = String(item.repoPath || '').trim();
+      let projectName = String(item.projectName || '').trim();
+      if (!repoPath && projectName) {
+        const matched = knownProjects.find(
+          (kp) => kp.projectName.toLowerCase() === projectName.toLowerCase()
+        );
+        if (matched) repoPath = matched.repoPath;
+      }
+      if (!repoPath) {
+        throw new ValidationError(`无法解析项目「${projectName || '(空)'}」的主仓库路径，请提供 repoPath`);
+      }
+      if (!projectName) projectName = path.basename(repoPath);
+      return {
+        projectName,
+        repoPath: path.resolve(repoPath),
+        worktreePath: item.worktreePath ? path.resolve(String(item.worktreePath).trim()) : null,
+        createWorktree:
+          typeof item.createWorktree === 'boolean' ? item.createWorktree : globalCreateWorktree,
+        branchMode: item.branchMode === 'existing' ? 'existing' : globalBranchMode,
+        baseRef: typeof item.baseRef === 'string' && item.baseRef.trim() ? item.baseRef.trim() : globalBaseRef,
+        dependencyStrategy: ['install', 'skip', 'share'].includes(item.dependencyStrategy)
+          ? item.dependencyStrategy
+          : globalDependencyStrategy
+      };
+    });
+
+    // 1. 创建需求任务记录
+    const timestampIso = new Date().toISOString();
+    const taskRecord = {
+      id: randomUUID(),
+      requirementName,
+      requirementUrl,
+      branchName,
+      reservedContent,
+      projectList: resolvedProjects.map((proj) => ({
+        projectName: proj.projectName,
+        repoPath: proj.repoPath,
+        worktreePath: proj.worktreePath
+      })),
+      stageTag,
+      lifecycle: stageTag,
+      workspaceFilePath: null,
+      createdAt: timestampIso,
+      updatedAt: timestampIso
+    };
+    await persistenceManager.insertRequirementTaskRecord(taskRecord);
+
+    // 2. 按需为每个项目创建 worktree 并处理依赖
+    const workspaceRootDir = persistenceManager.getWorkspaceDirectoryPath();
+    const safeReqDirName = sanitizePathSegment(requirementName);
+    const worktreeResults = [];
+
+    for (const proj of resolvedProjects) {
+      if (!proj.createWorktree || proj.worktreePath) {
+        worktreeResults.push({
+          projectName: proj.projectName,
+          repoPath: proj.repoPath,
+          skipped: true,
+          worktreePath: proj.worktreePath,
+          reason: proj.worktreePath ? '已指定现有 worktree' : '用户选择暂不创建 worktree'
+        });
+        continue;
+      }
+      const targetPath = path.join(workspaceRootDir, safeReqDirName, proj.projectName);
+      let effectiveBaseRef = proj.baseRef;
+      if (proj.branchMode === 'new' && !effectiveBaseRef) {
+        effectiveBaseRef = (await detectDefaultBaseRef(proj.repoPath)) || '';
+      }
+      try {
+        const created = await executeCreationFlow({
+          repoPath: proj.repoPath,
+          targetPath,
+          branchMode: proj.branchMode,
+          branchName,
+          baseRef: effectiveBaseRef || undefined,
+          dependencyStrategy: proj.dependencyStrategy,
+          shouldCopyIgnoredFiles: true,
+          shouldOpenInEditor: false,
+          editorCommand: persistenceManager.getEditorCommand(),
+          ignoreFilePatterns: undefined,
+          requirementTaskId: taskRecord.id,
+          startedAtIso: new Date().toISOString()
+        });
+        worktreeResults.push({
+          projectName: proj.projectName,
+          repoPath: proj.repoPath,
+          created: true,
+          worktreePath: created.worktree?.path || targetPath,
+          baseRef: effectiveBaseRef || null,
+          dependency: created.dependency || null,
+          warnings: created.warnings || []
+        });
+      } catch (wtError) {
+        worktreeResults.push({
+          projectName: proj.projectName,
+          repoPath: proj.repoPath,
+          created: false,
+          error: wtError.message
+        });
+      }
+    }
+
+    // 3. 重新读取任务记录（含刚关联的 worktreePath）并生成 .code-workspace
+    const latestTask = (await persistenceManager.findRequirementTaskById(taskRecord.id)) || taskRecord;
+    let workspaceFilePath = latestTask.workspaceFilePath || null;
+    if (shouldGenerateWorkspace) {
+      try {
+        const wsResult = await generateWorkspaceFileForTask(
+          latestTask,
+          persistenceManager.getWorkspaceDirectoryPath(),
+          { groupWorktreesByRequirement: persistenceManager.getWorkspaceLayoutEnabled() }
+        );
+        if (wsResult && wsResult.workspaceFilePath) {
+          workspaceFilePath = wsResult.workspaceFilePath;
+          await persistenceManager.updateRequirementTaskRecord(latestTask.id, {
+            workspaceFilePath,
+            updatedAt: new Date().toISOString()
+          });
+          latestTask.workspaceFilePath = workspaceFilePath;
+        }
+      } catch {
+        // 工作区文件生成失败不阻断整体返回
+      }
+    }
+
+    context.body = {
+      ok: true,
+      duplicated: false,
+      task: latestTask,
+      worktreeResults,
+      workspaceFilePath
     };
   });
 
@@ -650,17 +966,22 @@ export function registerAgentCommanderRoutes(router) {
         : ['## 涉及项目', '（用户未预选，请根据需求内容识别或向用户确认项目主仓库路径）'];
 
     const stewardPrompt = [
-      '你是用户的「需求管家 Agent」，负责帮用户把原始需求整理并调用 worktree-manager 平台创建需求任务与 worktree。',
+      '你是用户的「需求创建 Agent（需求管家）」，**只负责创建需求任务与 worktree**，不要开启 /fk-start，也不要在当前会话中开展需求开发。',
       '',
-      '## 执行规则',
-      '1. 优先使用 worktree-manager MCP 工具（create_requirement_task / list_requirement_tasks / check_git_repository）；如未配置 MCP，也可使用 ai-tools/skill/worktree-manager/scripts/create-requirement.mjs。',
-      '2. 如果用户未明确提供开发分支名（branchName），**严禁自行编造**，先用简洁问题向用户确认分支名。',
-      '3. 建完需求任务和 worktree 后，汇报生成的目录与工作区文件，并询问用户是否立即在 Herdr 里启动开发 Agent（/fk-start）。',
+      '## 两步极简执行规则（Skill 优先，省 Token）',
+      '1. **准备 + 一次性汇总确认**（不要分多轮追问）：',
+      '   - 优先直接从用户粘贴的文本中提取「需求标题」与「需求链接」；**禁止未经确认擅自调用 TAPD MCP**（避免额外消耗 token）。如果识别不到需求标题，先问用户直接提供名称或确认是否允许调用 TAPD MCP 拉取；',
+      '   - 优先通过 `worktree-manager` Skill 脚本 `node ai-tools/skill/worktree-manager/scripts/requirement-cli.mjs prepare`（或直接 `GET http://127.0.0.1:5210/api/agent-commander/prepare-requirement`；若无命令行能力再退回 MCP `prepare_requirement_context`）一次获取本机 git 用户名推荐分支前缀、常用项目与各仓库默认基线分支；',
+      '   - 把以下 7 项汇总成一份清晰清单，一次性向用户确认（用 `❓ Q1` + `➡️ 推荐答案` 格式）：',
+      '     ① 需求标题与链接；② 涉及项目（未指明时列出推荐项）；③ 开发分支名（用户给了按用户的，没给按 `<gitUser>/<MMDD>_<short_name>` 推荐）；④ 是否建 worktree（默认是）；⑤ 分支模式与逐项目基线分支（如 `project-a ← origin/master`，允许按项目单独修改）；⑥ 依赖策略（默认 `install` 独立安装，Windows 不再推荐共享目录）；⑦ 初始阶段（默认「待开发」）。',
+      '2. **确认后一步创建并干净收尾**：',
+      '   - 用户确认后，优先调用 `node ai-tools/skill/worktree-manager/scripts/requirement-cli.mjs create --file <payload.json>`（或 `POST http://127.0.0.1:5210/api/agent-commander/create-requirement-one-stop`；无命令行能力时再退回 MCP `create_requirement_task`）一次性建好需求任务、worktree、独立安装依赖与工作区文件；',
+      '   - 汇报创建结果后直接结束，**严禁询问是否开启 /fk-start 或在当前终端直接做需求开发**（后续由用户在「Agent 工作台 → 需求开发与修复」另起开发 Agent）。',
       '',
       ...projectSectionLines,
       '',
       '## 用户提供的需求信息',
-      rawRequirementText || '（用户暂未填写具体内容，请主动询问需求链接/标题与分支名）',
+      rawRequirementText || '（用户暂未填写具体内容，请主动询问需求链接或标题）',
       suggestedBranchName ? `\n用户指定分支名：${suggestedBranchName}` : ''
     ]
       .filter((line) => line !== null && line !== undefined)

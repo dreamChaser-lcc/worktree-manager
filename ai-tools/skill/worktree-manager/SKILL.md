@@ -1,149 +1,84 @@
 ---
 name: worktree-manager
 description: |
-  操作本地 worktree-manager 平台（http://127.0.0.1:5210）：创建需求任务、建 git worktree、查任务与依赖状态、在 herdr 终端里打开工作区。
-  Use this skill when the user asks to:
+  操作本地 worktree-manager 平台（http://127.0.0.1:5210）：一站式创建需求任务与 git worktree、查询任务与依赖状态、操作 herdr 终端。
+  Use this skill ONLY when the user explicitly asks to (or invokes /worktree-manager, or is inside the platform's 需求管家 session):
   - 新建需求任务 / 建个需求 / 帮我建需求任务 / 创建需求任务
   - 拉个 worktree / 开一个开发目录 / 给这个需求建 worktree
-  - 打开 herdr 终端 / 在 herdr 里打开 / 关掉 herdr 终端
-  - 看看这个需求的状态 / 有哪些需求任务 / 依赖装好了没
+  - 打开或关闭 herdr 终端 / 查需求状态与依赖进度
   - create requirement task / open in herdr / worktree status
 
-  若已安装同名 MCP（worktree-manager），优先用 MCP 工具；MCP 不可用时按本 skill 用脚本或 curl 直接调 HTTP 接口。
+  Do NOT use this skill when:
+  - 用户只是在 CLI 中粘贴了 TAPD 链接或需求文本（用于查看、分析、评审、排查 bug、问问题或开发），但没有明确要求“建需求 / 创建需求任务 / 建 worktree”；
+  - 用户正在执行 /fk-start、/fk-fix 或常规代码开发与缺陷修复。
+
+  策略：Skill 优先（按需加载、最省 token），直接通过随包脚本或 HTTP 接口调平台；仅在无命令行能力的客户端才使用 MCP 兜底。
 ---
 
-# worktree-manager 平台操作
+# worktree-manager 建需求极简流程（Skill 优先）
 
-本地平台默认跑在 `http://127.0.0.1:5210`，无鉴权。所有操作都是普通 JSON HTTP 接口。
+> 维护约定：若本流程、参数或接口发生变更，请同步更新 `docs/创建需求使用用例.md`。
 
-> **路径说明**：下文示例用项目级路径 `.codebuddy/skills/worktree-manager/scripts/...`。
-> 如果本 skill 是通过全局安装到用户目录的，把前缀换成 `%USERPROFILE%\.codebuddy\skills\worktree-manager\scripts\...`（bash / macOS 则是 `~/.codebuddy/skills/worktree-manager/scripts/...`）。
+本地平台默认跑在 `http://127.0.0.1:5210`（无鉴权）。**平时无需开启常驻 MCP（避免每轮对话消耗 Schema token），直接用本 Skill 的两步极简流程直调平台接口即可；建完即收尾。**
 
-## 一、开始前必做
+> 脚本路径：用户级全局安装位于 `%USERPROFILE%\.codebuddy\skills\worktree-manager\scripts\requirement-cli.mjs`（仓库内为 `ai-tools/skill/worktree-manager/scripts/requirement-cli.mjs`）。
 
-```bash
-curl -s http://127.0.0.1:5210/api/health
-```
+## 第一步：查齐信息 + 一次性汇总确认
 
-连不通就停下来，告诉用户「平台未启动，请双击项目根目录的 start.bat」，不要继续尝试其它接口。
+1. **提取标题与链接（默认不调 TAPD MCP）**：
+   - 优先直接从用户输入文本中提取「需求标题」与「需求链接（如有）」（用户通常会整段粘贴“标题 + 链接”）。
+   - **禁止未经确认擅自调用 TAPD MCP**（避免无谓消耗 token）；如果用户只贴了裸链接、未提供需求标题，先在确认清单里询问「请直接提供需求名称，或确认是否允许我调用 TAPD MCP 拉取」。
+2. **一次拉齐本机环境**：运行极简脚本（或直接 `GET http://127.0.0.1:5210/api/agent-commander/prepare-requirement`）：
+   ```bash
+   node <脚本路径>/requirement-cli.mjs prepare
+   ```
+   一次拿到：
+   - 本机 `git config user.name` 推荐的分支前缀与格式（`<gitUser>/<MMDD>_<short_name>`，不要写死个人姓名）；
+   - 本机常用项目仓库列表及每个仓库的默认基线分支（如 `origin/master`）；
+   - 最近需求列表（防重）。
+3. **一次性汇总 7 项请用户确认**（不要分好几轮问，全部拼成一份清晰清单让用户回「是」即可）：
+   - **需求标题 & 需求链接**（原样保留）
+   - **涉及项目**（用户已指明则直接列出；未指明则从常用项目列表推荐或请用户确认）
+   - **开发分支名**（用户给了按用户给的；没给则按 `<gitUser>/<MMDD>_<英文简名>` 推荐）
+   - **是否创建 worktree**（默认「是」，也可选择暂不建）
+   - **分支模式与各项目基线分支**（默认「新建分支 `new`」，逐项目列出默认基线如 `project-a ← origin/master`，支持按项目单独修改；若签出已有分支则为 `existing`）
+   - **依赖策略**（默认「独立安装 `install`」——Windows 升级后不支持共享目录，不再推荐 `share`；可选 `skip` 不处理）
+   - **初始阶段**（默认「待开发」，可选「开发中」）
 
-## 二、参数规则（最容易出错的地方）
+## 第二步：确认后一步创建 + 干净收尾
 
-| 参数 | 规则 |
-| --- | --- |
-| `branchName` | **必须由用户明确提供**。用户没给就直接问，禁止自行编造、猜测或从需求标题推断 |
-| `repoPath` | 主仓库的**绝对路径**。不确定是否有效时先跑「仓库校验」 |
-| `requirementName` | 需求标题，通常来自 TAPD/需求文档，保持原样（含【】等符号） |
-| `dependencyStrategy` | 默认 `install`（独立安装，几分钟但隔离最稳）；用户明确要省时间/磁盘才用 `share` |
-| `projectList` | 至少 1 个；`projectName` 可不填，平台会取目录名 |
-
-**查重**：创建前先按「需求名 + 分支名」查重，已存在就复用，不要重复创建（脚本默认已做）。
-
-**校验**：创建脚本内置参数校验（必填、枚举、git 分支命名规则、路径存在性、是否 git 仓库）。
-参数不确定时**先跑 `--check` 预检**，通过再创建。完整约束见 `schemas/create-requirement.schema.json`。
-
-## 三、核心操作
-
-### 1. 创建需求任务（推荐用脚本）
-
-**第一步：预检参数（强烈建议）**
+用户确认（或微调某项）后，将 JSON 参数写入临时文件并执行（或直接 `POST http://127.0.0.1:5210/api/agent-commander/create-requirement-one-stop`）：
 
 ```bash
-node .codebuddy/skills/worktree-manager/scripts/create-requirement.mjs \
-  --name "【微赞+星享】【惠康】客服支持语音转文字" \
-  --branch "lifachao/1103_add_feature" \
-  --repo "D:\project\userlive" \
-  --repo "D:\project\CustomerServiceSystem" \
-  --strategy install --stage 开发中 \
-  --check
+node <脚本路径>/requirement-cli.mjs create --file <payload.json>
 ```
 
-预检通过才输出「参数校验通过」并列回显参数；不通过会逐条列出问题（字段 + 原因）并以非 0 退出。加 `--json` 可拿到 `{ valid, errors: [{ field, message }] }`。
-
-校验覆盖：
-- 必填项：`--name`、`--branch`、至少一个 `--repo`
-- 分支命名：不含空格与 `~ ^ : ? * [ \`，不含 `..`/`//`，不以 `/` 或 `.` 开头结尾，不以 `.lock` 结尾
-- 路径：必须是绝对路径（盘符或 UNC）且目录存在
-- 枚举：`--strategy` 只能 `install|share|skip`，`--stage` 只能 `待开发|开发中|测试中`
-- 平台侧：`/api/health` 可达 + 每个 repo 确实是 git 仓库
-
-**第二步：确认无误后去掉 `--check` 执行创建**
-
-```bash
-node .codebuddy/skills/worktree-manager/scripts/create-requirement.mjs \
-  --name "..." --branch "..." --repo "D:\project\userlive" --strategy install
+参数 JSON 示例：
+```json
+{
+  "requirementName": "【示例】商品列表支持筛选导出",
+  "requirementUrl": "https://www.tapd.cn/10000000/story/detail/1000000000000000001",
+  "branchName": "zhangsan/1215_goods_filter",
+  "projectList": [
+    { "projectName": "project-a", "baseRef": "origin/master" },
+    { "projectName": "project-b", "baseRef": "origin/test" }
+  ],
+  "createWorktree": true,
+  "branchMode": "new",
+  "dependencyStrategy": "install",
+  "stageTag": "待开发"
+}
 ```
 
-脚本干了这些事：本地校验 → 查重 → 调 `POST /api/requirement-tasks` → 每个项目建 worktree → 按策略处理依赖 → 生成 `.code-workspace` → 可选设置阶段标签 → 打印 taskId 与路径。
+- 支持直接传 `projectName`（平台自动解析常用仓库路径），也支持逐项目覆盖 `baseRef` / `branchMode` / `createWorktree` / `dependencyStrategy`；
+- 接口会一次完成：防重 → 写需求任务 → 为每个项目创建 worktree + 后台独立安装依赖 + 关联任务 → 生成 `.code-workspace`。
 
-**为什么要用脚本**：`projectList` 是嵌套数组，Windows 路径在 curl/PowerShell 里容易转义出错；脚本还附带上面那套 schema 级校验，参数错了本地就拦住，不必等接口报 400。
+**创建完成后的硬边界**：
+- 只汇报任务 ID、各项目 worktree 路径、基线分支、依赖安装状态与工作区文件路径，**到此结束**；
+- **不要询问或自动开启 `/fk-start`**，也**不要在当前会话里直接开始需求开发**（后续开发请在平台「Agent 工作台 → 需求开发与修复」对应需求下单独启动开发 Agent）。
 
-### 2. 查询任务列表
+## 其他常用查询与禁止事项
 
-```bash
-curl -s "http://127.0.0.1:5210/api/requirement-tasks?status=all&page=1&pageSize=20"
-```
-
-`status` 取值：`pending-test`（待提测，默认口径）/ `tested`（已提测）/ `published`（已发布）/ `all`。
-可叠加 `stageTag=待开发|开发中|测试中|unset`、`startDate=YYYY-MM-DD`、`endDate=YYYY-MM-DD`。
-
-### 3. 查单个任务的状态
-
-```bash
-# 分支定位：各项目 worktree 当前在哪个分支、是否有未提交修改
-curl -s "http://127.0.0.1:5210/api/requirement-tasks/<taskId>/locate"
-
-# 依赖状态：shared / independent / missing
-curl -s "http://127.0.0.1:5210/api/requirement-tasks/<taskId>/dependency-check"
-```
-
-### 4. 在 herdr 终端打开该需求
-
-```bash
-curl -s -X POST http://127.0.0.1:5210/api/filesystem/open-herdr \
-  -H "Content-Type: application/json" \
-  -d "{\"targetPath\":\"<工作区文件 .code-workspace 的绝对路径>\",\"label\":\"<需求名>\"}"
-```
-
-- `targetPath` 传 `.code-workspace` 文件时，后端自动取其所在目录作为工作目录；
-- 工作区按 `label` 幂等：已存在则只切焦点，不重复创建；
-- 返回 `{"needsServerStart":true}` 表示 herdr 服务没跑，**必须先问用户**，同意后再带 `"startServer":true` 重试。
-
-### 5. 关闭 herdr 工作区（破坏性）
-
-```bash
-curl -s -X POST http://127.0.0.1:5210/api/filesystem/close-herdr \
-  -H "Content-Type: application/json" \
-  -d "{\"targetPath\":\"<工作区文件路径>\",\"label\":\"<需求名>\"}"
-```
-
-会结束该工作区内正在运行的进程。**只在用户明确要求「关闭/删掉终端」时调用**。
-
-### 6. 校验仓库
-
-```bash
-curl -s "http://127.0.0.1:5210/api/filesystem/repository-check?path=D:\project\userlive"
-```
-
-返回 `{ isGitRepository, currentBranch }`。创建任务前不确定路径是否有效时先跑这个。
-
-## 四、错误对照
-
-| 现象 | 原因 / 处理 |
-| --- | --- |
-| 连接被拒（ECONNREFUSED） | 平台没启动 → 提示用户开 start.bat |
-| 400 | 参数问题，读返回的 `message` 修正后重试；常见是不存在的 repoPath、空 branchName |
-| 404 | 任务 id 不存在 |
-| `needsServerStart: true` | herdr 服务没跑，先征得用户同意 |
-| 依赖是 `shared` 但用户报「依赖读不到」 | 目录链接在当前系统不可用，建议改用 `install` 策略 |
-
-## 五、禁止事项
-
-- **不要调用任何删除类接口**（删除需求、彻底删除、删除 worktree、清空历史）；
-- **不要**在用户没给 `branchName` 时自己编一个；
-- **不要**在用户没同意时传 `startServer: true` 拉起 herdr；
-- **不要**批量创建多个需求任务，除非用户逐个明确要求。
-
-## 六、更多
-
-接口全表（含 worktree、分支、任务日志等未在此列出的端点）见 `references/api-endpoints.md`。
+- 查需求列表：`GET /api/requirement-tasks?status=all&page=1&pageSize=20`
+- 查分支与依赖：`GET /api/requirement-tasks/<taskId>/locate` 与 `/dependency-check`
+- **禁止事项**：禁止调用任何删除需求、删除 worktree、清空历史接口。
