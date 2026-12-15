@@ -1071,33 +1071,36 @@ export default class MultiRepo extends View {
         const name = parts.pop();
         const dirPrefix = parts.length ? parts.join("/") + "/" : "";
         items.push(
-          h_flex().id(`mr-chg-${repo.root}-${f.path}`).h(26).flex_none().pl(20).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+          h_flex().id(`mr-chg-${repo.root}-${f.path}`).h(26).flex_none().pl(20).pr(6).gap(4).items_center().rounded(6)
             .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) =>
-              this.openPreview(
-                {
-                  kind: "diff",
-                  repoName: repo.name,
-                  repoRoot: repo.root,
-                  path: f.path,
-                  subtitle: "uncommitted",
-                  fresh: f.fresh,
-                  hasHead: repo.hasHead,
-                  status: f.status,
-                  binary: f.binary,
-                  on: this.context?.on,
-                },
-                cx,
-              ),
-            )
-            .child(div().w(12).flex_none().text_size(11).font_medium().text_color(this.statusColor(f.status, t)).child(f.fresh ? "?" : f.status))
             .child(
-              h_flex().flex_1().min_w(0).text_size(12)
-                .when(Boolean(dirPrefix), (el) => el.child(div().text_color(t.dim).truncate().child(dirPrefix)))
-                .child(div().max_w(200).min_w(0).truncate().child(name)),
+              h_flex().id(`mr-chg-open-${repo.root}-${f.path}`).flex_1().min_w(0).h_full().gap(6).items_center().cursor_pointer()
+                .on_click((_e, cx) =>
+                  this.openPreview(
+                    {
+                      kind: "diff",
+                      repoName: repo.name,
+                      repoRoot: repo.root,
+                      path: f.path,
+                      subtitle: "uncommitted",
+                      fresh: f.fresh,
+                      hasHead: repo.hasHead,
+                      status: f.status,
+                      binary: f.binary,
+                      on: this.context?.on,
+                    },
+                    cx,
+                  ),
+                )
+                .child(div().w(12).flex_none().text_size(11).font_medium().text_color(this.statusColor(f.status, t)).child(f.fresh ? "?" : f.status))
+                .child(
+                  h_flex().flex_1().min_w(0).text_size(12)
+                    .when(Boolean(dirPrefix), (el) => el.child(div().text_color(t.dim).truncate().child(dirPrefix)))
+                    .child(div().max_w(200).min_w(0).truncate().child(name)),
+                )
+                .when(f.add > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+                .when(f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`))),
             )
-            .when(f.add > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-            .when(f.del > 0, (el) => el.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)))
             .child(
               div()
                 .id(`mr-discard-${repo.root}-${f.path}`)
@@ -1112,9 +1115,7 @@ export default class MultiRepo extends View {
                 .text_color(t.dim)
                 .hover((s) => s.bg(t.ansi1 + "28").text_color(t.ansi1))
                 .tooltip(f.fresh ? "删除未跟踪文件" : "撤回文件改动")
-                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                .on_click((_e, cx) => {
-                  cx.stop_propagation();
+                .on_click(() => {
                   this.openDiscardConfirm({
                     repoName: repo.name,
                     repoRoot: repo.root,
