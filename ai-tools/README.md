@@ -1,6 +1,8 @@
 # ai-tools
 
-把 worktree-manager 平台的能力暴露给 AI agent 的两套实现。两者打同一批接口，装哪个都能用，也可以都装（MCP 优先，不可用时走 skill）。
+把 worktree-manager 平台的能力暴露给 AI agent 的两套实现。两者打同一批接口，**推荐 Skill 优先**（按需加载最省 token，直调平台一站式接口），MCP 作为不支持 Skill 的客户端可选兜底。
+
+> 建需求的完整流程图、Skill/MCP 分工与典型用例见 **[docs/创建需求使用用例.md](../docs/创建需求使用用例.md)**（修改建需求逻辑时请同步更新该文档）。
 
 ```
 ai-tools/
