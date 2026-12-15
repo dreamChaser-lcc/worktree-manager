@@ -520,7 +520,7 @@ export default class MultiRepo extends View {
     this.preview = null;
     this.previewError = null;
     this.previewLoading = false;
-    cx.notify();
+    if (cx) cx.notify();
   }
 
   openWideModal() {
@@ -595,7 +595,7 @@ export default class MultiRepo extends View {
       this.treeEntries = new Map();
       this.treePending = new Set();
       this.repoFileIndex = new Map();
-      this.closePreview(cx);
+      this.closePreview(null);
       this.error = null;
       this.loading = false;
     }
