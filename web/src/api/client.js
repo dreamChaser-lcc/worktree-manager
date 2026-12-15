@@ -250,3 +250,46 @@ export function fetchFlowkitFile(relativePath) {
 export function openFlowkitFileInEditor(relativePath) {
   return postJson('/api/flowkit/open-in-editor', { path: relativePath });
 }
+
+/** Agent 指挥台：聚合需求、flowkit 阶段/Gate、Herdr 终端与可用 CLI */
+export function fetchAgentCommanderOverview() {
+  return getJson('/api/agent-commander/overview');
+}
+
+/** Agent 指挥台：获取精简的 flowkit 交接摘要（可按 taskId 或 cwd） */
+export function fetchFlowkitHandoff({ taskId, cwd } = {}) {
+  const params = new URLSearchParams();
+  if (taskId) params.set('taskId', taskId);
+  if (cwd) params.set('cwd', cwd);
+  return getJson(`/api/agent-commander/handoff?${params.toString()}`);
+}
+
+/** Agent 指挥台：派发开发 / Bug 修复 / 需求调整 / 换新会话接力 */
+export function dispatchAgentTask(payload) {
+  return postJson('/api/agent-commander/dispatch', payload);
+}
+
+/** Agent 指挥台：在 Herdr 专用 Space 拉起「需求管家 Agent」 */
+export function launchRequirementSteward(payload) {
+  return postJson('/api/agent-commander/steward', payload);
+}
+
+/** Agent 指挥台：读取 Herdr 终端屏幕输出（hc read） */
+export function fetchHerdrTerminalOutput(address) {
+  return getJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/output`);
+}
+
+/** Agent 指挥台：向 Herdr 终端发送消息（hc send） */
+export function sendHerdrTerminalMessage(address, text) {
+  return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/send`, { text });
+}
+
+/** Agent 指挥台：暂停/中断 Herdr 终端当前执行（hc interrupt，不关终端） */
+export function interruptHerdrTerminal(address) {
+  return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/interrupt`, {});
+}
+
+/** Agent 指挥台：关闭 Herdr 终端（hc kill） */
+export function killHerdrTerminal(address) {
+  return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/kill`, {});
+}

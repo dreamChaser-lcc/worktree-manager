@@ -26,6 +26,13 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
   const [projectSaveState, setProjectSaveState] = useState(null);
   const [workspaceSaveState, setWorkspaceSaveState] = useState(null);
   const [editorSaveState, setEditorSaveState] = useState(null);
+  const [agentCliList, setAgentCliList] = useState([]);
+  const [defaultAgentCliId, setDefaultAgentCliId] = useState('');
+  const [newCliLabel, setNewCliLabel] = useState('');
+  const [newCliCommand, setNewCliCommand] = useState('');
+  const [newCliArgsText, setNewCliArgsText] = useState('');
+  const [agentCliSaveState, setAgentCliSaveState] = useState(null);
+  const [savingAgentCli, setSavingAgentCli] = useState(false);
   const [savingData, setSavingData] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
   const [savingWorkspace, setSavingWorkspace] = useState(false);
@@ -46,6 +53,8 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
         setWorkspaceLayoutEnabled(settingsData.workspaceLayoutEnabled !== false);
         setCurrentEditorCommand(settingsData.editorCommand || '');
         setInputEditorCommand(settingsData.editorCommand || '');
+        setAgentCliList(Array.isArray(settingsData.agentCliList) ? settingsData.agentCliList : []);
+        setDefaultAgentCliId(settingsData.defaultAgentCliId || '');
       })
       .catch((loadError) => {
         setDataSaveState({ type: 'error', text: `读取设置失败: ${loadError.message}` });
@@ -57,6 +66,47 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
       .then((detectData) => setEditorOptionList(detectData.editors || []))
       .catch(() => setEditorOptionList([]));
   }, []);
+
+  async function saveAgentCliList(nextList, nextDefaultId) {
+    setSavingAgentCli(true);
+    setAgentCliSaveState(null);
+    try {
+      const saved = await updateSettings({
+        agentCliList: nextList.map(({ id, label, command, args, builtin }) => ({ id, label, command, args, builtin })),
+        defaultAgentCliId: nextDefaultId
+      });
+      setAgentCliList(Array.isArray(saved.agentCliList) ? saved.agentCliList : nextList);
+      setDefaultAgentCliId(saved.defaultAgentCliId || nextDefaultId);
+      setAgentCliSaveState({ type: 'success', text: saved.notice || 'Agent CLI 配置已保存。' });
+    } catch (err) {
+      setAgentCliSaveState({ type: 'error', text: err.message });
+    } finally {
+      setSavingAgentCli(false);
+    }
+  }
+
+  async function handleAddCustomAgentCli() {
+    const command = newCliCommand.trim();
+    if (!command) return;
+    const label = newCliLabel.trim() || command;
+    const args = newCliArgsText
+      .split(/\s+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const id = command.replace(/[^A-Za-z0-9_-]+/g, '-').toLowerCase() + '-' + Date.now().toString(36).slice(-4);
+    const nextList = [...agentCliList, { id, label, command, args, builtin: false }];
+    await saveAgentCliList(nextList, defaultAgentCliId || id);
+    setNewCliLabel('');
+    setNewCliCommand('');
+    setNewCliArgsText('');
+  }
+
+  async function handleRemoveAgentCli(cliId) {
+    const nextList = agentCliList.filter((item) => item.id !== cliId);
+    if (nextList.length === 0) return;
+    const nextDefault = defaultAgentCliId === cliId ? nextList[0].id : defaultAgentCliId;
+    await saveAgentCliList(nextList, nextDefault);
+  }
 
   async function handleSaveDataDirectory() {
     setSavingData(true);
@@ -392,6 +442,95 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
         {editorSaveState ? (
           <div className={editorSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
             {editorSaveState.text}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="section-block">
+        <div className="form-row">
+          <label className="form-label">Agent CLI 模板（供「Agent 工作台」在 Herdr 中启动任意 CLI）</label>
+          <div className="form-hint">
+            自动探测本机是否已安装；你可以将常用 CLI 设为默认，或自由新增其他终端 Agent CLI（例如 claude / codex / gemini）。
+          </div>
+          <div className="agent-cli-config-list">
+            {agentCliList.map((cliItem) => {
+              const isDefault = defaultAgentCliId === cliItem.id;
+              return (
+                <div key={cliItem.id} className="agent-cli-config-row">
+                  <div className="agent-cli-config-info">
+                    <strong>{cliItem.label}</strong>
+                    <code className="agent-cli-cmd">
+                      {cliItem.command}
+                      {cliItem.args && cliItem.args.length > 0 ? ` ${cliItem.args.join(' ')}` : ''}
+                    </code>
+                    <span className={cliItem.available ? 'agent-badge agent-badge-success' : 'agent-badge'}>
+                      {cliItem.available ? '本机已安装' : '未检测到'}
+                    </span>
+                    {isDefault ? <span className="agent-badge agent-badge-accent">默认</span> : null}
+                  </div>
+                  <div className="agent-cli-config-actions">
+                    {!isDefault ? (
+                      <button
+                        type="button"
+                        className="button-ghost"
+                        disabled={savingAgentCli}
+                        onClick={() => saveAgentCliList(agentCliList, cliItem.id)}
+                      >
+                        设为默认
+                      </button>
+                    ) : null}
+                    {agentCliList.length > 1 ? (
+                      <button
+                        type="button"
+                        className="button-ghost"
+                        disabled={savingAgentCli}
+                        onClick={() => handleRemoveAgentCli(cliItem.id)}
+                      >
+                        移除
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="agent-cli-add-row">
+          <input
+            type="text"
+            className="form-input"
+            placeholder="显示名（如 Claude Code）"
+            value={newCliLabel}
+            onChange={(e) => setNewCliLabel(e.target.value)}
+          />
+          <input
+            type="text"
+            className="form-input"
+            placeholder="启动命令（如 claude）"
+            value={newCliCommand}
+            onChange={(e) => setNewCliCommand(e.target.value)}
+          />
+          <input
+            type="text"
+            className="form-input"
+            placeholder="附加参数（空格分隔，可选）"
+            value={newCliArgsText}
+            onChange={(e) => setNewCliArgsText(e.target.value)}
+          />
+          <button
+            type="button"
+            className="button-secondary"
+            disabled={savingAgentCli || !newCliCommand.trim()}
+            onClick={handleAddCustomAgentCli}
+          >
+            + 添加 CLI
+          </button>
+        </div>
+
+        {agentCliSaveState ? (
+          <div className={agentCliSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
+            {agentCliSaveState.text}
           </div>
         ) : null}
       </div>

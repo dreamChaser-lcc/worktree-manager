@@ -1,0 +1,1619 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  dispatchAgentTask,
+  fetchAgentCommanderOverview,
+  fetchFlowkitFile,
+  fetchFlowkitHandoff,
+  fetchHerdrTerminalOutput,
+  interruptHerdrTerminal,
+  killHerdrTerminal,
+  launchRequirementSteward,
+  openInHerdrApp,
+  sendHerdrTerminalMessage
+} from '../api/client.js';
+import { usePendingActions } from '../utils/usePendingActions.js';
+import { FlowkitSelfTestCard } from './FlowkitSelfTestCard.jsx';
+import { DirectoryPicker } from './DirectoryPicker.jsx';
+
+async function copyText(textValue) {
+  const text = String(textValue || '');
+  if (!text) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 降级
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    return document.execCommand('copy');
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
+const PERMISSION_MODE_OPTION_LIST = [
+  { value: 'bypass', label: '全部权限（自动跳过权限确认，推荐）' },
+  { value: 'acceptEdits', label: '自动同意文件编辑（高危命令仍确认）' },
+  { value: 'default', label: '默认权限（按 CLI 原策略逐次询问）' }
+];
+
+const LIFECYCLE_TAB_LIST = [
+  { value: '全部', label: '全部' },
+  { value: '待开发', label: '待开发' },
+  { value: '开发中', label: '开发中' },
+  { value: '测试中', label: '测试中' },
+  { value: '已发布', label: '已发布' }
+];
+
+function previewLaunchCommand(cliItem, permissionMode, continueLastSession = false) {
+  if (!cliItem) return '';
+  const cmd = String(cliItem.command || '').trim();
+  const base = cmd.split(/[\\/]/).pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
+  const extraArgs = Array.isArray(cliItem.args) ? cliItem.args : [];
+  const continueArgs = continueLastSession && (base === 'codebuddy' || base === 'claude') ? ['--continue'] : [];
+  let permArgs = [];
+  if (permissionMode === 'bypass') {
+    if (base === 'codebuddy') permArgs = ['--permission-mode', 'bypassPermissions'];
+    else if (base === 'claude') permArgs = ['--dangerously-skip-permissions'];
+    else if (base === 'codex') permArgs = ['--dangerously-bypass-approvals-and-sandbox'];
+    else if (base === 'gemini') permArgs = ['--yolo'];
+  } else if (permissionMode === 'acceptEdits') {
+    if (base === 'codebuddy' || base === 'claude') permArgs = ['--permission-mode', 'acceptEdits'];
+    else if (base === 'codex') permArgs = ['--full-auto'];
+  }
+  return [cmd, ...continueArgs, ...permArgs, ...extraArgs].filter(Boolean).join(' ');
+}
+
+/**
+ * 从终端输出尾部解析真实上下文大小（如 45k/200k、context 32% 等）；
+ * 若终端尚未打印 token 指标，则按对话轮数估算占用比例，确保窗口内始终直观可见上下文大小。
+ */
+function parseTerminalContextUsage(outputText, turnCount) {
+  const tailText = String(outputText || '').slice(-1800);
+  // 匹配形如 "45.2k / 200k" 或 "120K/400K" 或 "45000 / 200000 tokens"
+  const ratioMatch = tailText.match(/(\d+(?:\.\d+)?)\s*([kKmM])?\s*\/\s*(\d+(?:\.\d+)?)\s*([kKmM])?(?:\s*(?:tokens?|ctx|context))?/);
+  if (ratioMatch) {
+    const toNumber = (val, unit) => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return 0;
+      if (unit && unit.toLowerCase() === 'k') return n * 1000;
+      if (unit && unit.toLowerCase() === 'm') return n * 1000000;
+      return n;
+    };
+    const used = toNumber(ratioMatch[1], ratioMatch[2]);
+    const total = toNumber(ratioMatch[3], ratioMatch[4]);
+    if (total >= 8000 && used <= total * 1.1) {
+      const pct = Math.min(100, Math.round((used / total) * 100));
+      const label = `${ratioMatch[1]}${ratioMatch[2] || ''} / ${ratioMatch[3]}${ratioMatch[4] || ''}`;
+      return {
+        source: 'terminal',
+        percent: pct,
+        label: `上下文 ${label}（${pct}%）`,
+        level: pct >= 85 ? 'danger' : pct >= 60 ? 'warning' : 'normal'
+      };
+    }
+  }
+  // 匹配形如 "context: 42%" 或 "上下文 42%" 或 "42% context"
+  const pctMatch =
+    tailText.match(/(?:context|ctx|上下文)[^0-9\n]{0,12}(\d{1,3})\s*%/i) ||
+    tailText.match(/(\d{1,3})\s*%\s*(?:context|ctx|上下文)/i);
+  if (pctMatch) {
+    const pct = Math.min(100, Number(pctMatch[1]));
+    return {
+      source: 'terminal',
+      percent: pct,
+      label: `上下文占用 ${pct}%`,
+      level: pct >= 85 ? 'danger' : pct >= 60 ? 'warning' : 'normal'
+    };
+  }
+  // 回退：按对话轮数估算（约 28 轮满窗）
+  const turns = Math.max(0, Number(turnCount || 0));
+  const estimatedPct = Math.min(100, Math.round((turns / 28) * 100));
+  return {
+    source: 'turns',
+    percent: estimatedPct,
+    label: `上下文（约 ${estimatedPct}% · ${turns} 轮）`,
+    level: turns >= 25 ? 'danger' : turns >= 15 ? 'warning' : 'normal'
+  };
+}
+
+const DISPATCH_ACTION_META = {
+  start: { title: '🚀 启动需求开发（/fk-start）', placeholder: '可选：补充需求文档链接、原型或首轮注意事项...' },
+  fix: { title: '🐛 派发 Bug 修复（/fk-fix）', placeholder: '粘贴 TAPD 缺陷链接或简要描述缺陷现象...' },
+  adjust: { title: '✏️ 发起需求调整', placeholder: '描述需要调整的功能点或变更范围...' },
+  handoff: { title: '♻️ 换新会话接力（Handoff）', placeholder: '可选：给新满血会话的额外补充指示...' }
+};
+
+/**
+ * Agent 指挥台（方案 B）：
+ * 顶部 KPI + 需求管家入口；左侧按待确认/预警优先排序的需求列表；
+ * 右侧双栏：Herdr 通用 Agent 终端控制台 + flowkit 自测与交接视图。
+ */
+export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
+  const [overview, setOverview] = useState(null);
+  const [overviewError, setOverviewError] = useState(null);
+  const [lifecycleTab, setLifecycleTab] = useState('开发中');
+  const [keyword, setKeyword] = useState('');
+  const [selectedReqId, setSelectedReqId] = useState('');
+  const [selectedTerminalAddress, setSelectedTerminalAddress] = useState('');
+  const [terminalOutput, setTerminalOutput] = useState('');
+  const [terminalOutputError, setTerminalOutputError] = useState(null);
+  const [autoRefreshTerminal, setAutoRefreshTerminal] = useState(true);
+  const [flowkitPanelExpanded, setFlowkitPanelExpanded] = useState(false);
+  const terminalOutputRef = useRef(null);
+  const [quickSendText, setQuickSendText] = useState('');
+  const [selfTestRaw, setSelfTestRaw] = useState('');
+  const [noticeText, setNoticeText] = useState('');
+  const [actionError, setActionError] = useState('');
+
+  // 派发弹窗状态
+  const [dispatchDialog, setDispatchDialog] = useState(null);
+  // 工作台视图切换：tasks = 需求开发与修复；steward = 🤖 需求管家（全屏页面视图）
+  const [workspaceMode, setWorkspaceMode] = useState('tasks');
+  const [stewardCliId, setStewardCliId] = useState('');
+  const [stewardPermissionMode, setStewardPermissionMode] = useState('bypass');
+  const [stewardContinueSession, setStewardContinueSession] = useState(true);
+  const [stewardText, setStewardText] = useState('');
+  const [stewardBranch, setStewardBranch] = useState('');
+  const [stewardSelectedRepoPaths, setStewardSelectedRepoPaths] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem('stewardSelectedRepoPaths');
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [stewardCustomRepoInput, setStewardCustomRepoInput] = useState('');
+  const [stewardActiveTerminalAddress, setStewardActiveTerminalAddress] = useState('');
+  const [stewardTerminalOutput, setStewardTerminalOutput] = useState('');
+  const [stewardChatInput, setStewardChatInput] = useState('');
+  const [stewardStatusMsg, setStewardStatusMsg] = useState('');
+  const [stewardErrorMsg, setStewardErrorMsg] = useState('');
+  const stewardOutputRef = useRef(null);
+
+  const pending = usePendingActions();
+
+  // 按 Esc 关闭派发弹窗
+  useEffect(() => {
+    if (!dispatchDialog) return undefined;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setDispatchDialog(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [dispatchDialog]);
+
+  async function refreshOverview({ silent = false } = {}) {
+    const task = async () => {
+      try {
+        const data = await fetchAgentCommanderOverview();
+        setOverview(data);
+        setOverviewError(null);
+        setSelectedReqId((currentId) => {
+          if (currentId && (data.items || []).some((item) => item.id === currentId)) {
+            return currentId;
+          }
+          return data.items?.[0]?.id || '';
+        });
+        setStewardCliId((currentCli) => currentCli || data.defaultAgentCliId || data.agentCliList?.[0]?.id || '');
+        // 首次打开且尚未保存过偏好时，自动预填第一个常用项目
+        setStewardSelectedRepoPaths((currentPaths) => {
+          if (currentPaths.length > 0) return currentPaths;
+          const firstKnown = data.knownProjects?.[0]?.repoPath;
+          return firstKnown ? [firstKnown] : [];
+        });
+        setStewardActiveTerminalAddress((currentAddr) => {
+          const list = data.stewardTerminals || [];
+          if (currentAddr && list.some((t) => t.address === currentAddr)) return currentAddr;
+          return list[0]?.address || '';
+        });
+      } catch (loadError) {
+        if (!silent) setOverviewError(loadError.message);
+      }
+    };
+    if (silent) {
+      await task();
+    } else {
+      await pending.run('commander-overview', task);
+    }
+  }
+
+  useEffect(() => {
+    refreshOverview();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshOverview({ silent: true });
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const lifecycleCountMap = useMemo(() => {
+    const list = overview?.items || [];
+    const counts = { 全部: list.length, 待开发: 0, 开发中: 0, 测试中: 0, 已发布: 0 };
+    for (const item of list) {
+      const stage = item.lifecycle || item.stageTag || '待开发';
+      if (Object.prototype.hasOwnProperty.call(counts, stage)) {
+        counts[stage] += 1;
+      }
+    }
+    return counts;
+  }, [overview]);
+
+  const filteredItems = useMemo(() => {
+    const list = overview?.items || [];
+    const q = keyword.trim().toLowerCase();
+    return list.filter((item) => {
+      const stage = item.lifecycle || item.stageTag || '待开发';
+      const lifecycleMatched = lifecycleTab === '全部' || stage === lifecycleTab;
+      if (!lifecycleMatched) return false;
+      if (!q) return true;
+      return (
+        item.requirementName.toLowerCase().includes(q) ||
+        item.branchName.toLowerCase().includes(q) ||
+        (item.flowkit?.taskId || '').toLowerCase().includes(q)
+      );
+    });
+  }, [overview, lifecycleTab, keyword]);
+
+  const selectedItem = useMemo(
+    () => filteredItems.find((item) => item.id === selectedReqId) || filteredItems[0] || null,
+    [filteredItems, selectedReqId]
+  );
+
+  // 选中需求变更时同步默认终端与自测卡片内容
+  useEffect(() => {
+    if (!selectedItem) {
+      setSelectedTerminalAddress('');
+      setTerminalOutput('');
+      setSelfTestRaw('');
+      return;
+    }
+    const nextAddr = selectedItem.terminals.some((t) => t.address === selectedTerminalAddress)
+      ? selectedTerminalAddress
+      : selectedItem.terminals[0]?.address || '';
+    setSelectedTerminalAddress(nextAddr);
+
+    if (selectedItem.flowkit?.selfTestRelativePath) {
+      fetchFlowkitFile(selectedItem.flowkit.selfTestRelativePath)
+        .then((res) => setSelfTestRaw(res.content || ''))
+        .catch(() => setSelfTestRaw(''));
+    } else {
+      setSelfTestRaw('');
+    }
+  }, [selectedItem?.id, selectedItem?.flowkit?.selfTestRelativePath]);
+
+  const activeTerminal = useMemo(
+    () => selectedItem?.terminals?.find((t) => t.address === selectedTerminalAddress) || selectedItem?.terminals?.[0] || null,
+    [selectedItem, selectedTerminalAddress]
+  );
+
+  async function loadTerminalOutput(address, { silent = false } = {}) {
+    if (!address) {
+      setTerminalOutput('');
+      return;
+    }
+    const runner = async () => {
+      try {
+        const res = await fetchHerdrTerminalOutput(address);
+        setTerminalOutput((prev) => {
+          const next = res.output || '';
+          return prev === next ? prev : next;
+        });
+        setTerminalOutputError(null);
+      } catch (err) {
+        if (!silent) setTerminalOutputError(err.message);
+      }
+    };
+    if (silent) {
+      await runner();
+    } else {
+      await pending.run(`term-read:${address}`, runner);
+    }
+  }
+
+  useEffect(() => {
+    const addr = activeTerminal?.address;
+    if (!addr) {
+      setTerminalOutput('');
+      setTerminalOutputError(null);
+      return undefined;
+    }
+    loadTerminalOutput(addr);
+    if (!autoRefreshTerminal) return undefined;
+    const pollTimer = window.setInterval(() => {
+      if (!document.hidden) loadTerminalOutput(addr, { silent: true });
+    }, 2500);
+    return () => window.clearInterval(pollTimer);
+  }, [activeTerminal?.address, autoRefreshTerminal]);
+
+  // 终端输出更新时自动滚到底部查看最新内容
+  useEffect(() => {
+    const el = terminalOutputRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [terminalOutput]);
+
+  const contextUsage = useMemo(
+    () => (activeTerminal ? parseTerminalContextUsage(terminalOutput, activeTerminal.turn) : null),
+    [terminalOutput, activeTerminal]
+  );
+
+  function openDispatch(action) {
+    if (!selectedItem) return;
+    setDispatchDialog({
+      action,
+      requirementTaskId: selectedItem.id,
+      cliId: overview?.defaultAgentCliId || overview?.agentCliList?.[0]?.id || '',
+      permissionMode: 'bypass',
+      continueLastSession: action !== 'handoff',
+      targetFolder:
+        selectedItem.defaultFolder ||
+        selectedItem.directoryOptions?.[0]?.path ||
+        selectedItem.workspaceRoot ||
+        '',
+      sessionMode: 'new',
+      terminalAddress: activeTerminal?.address || '',
+      killOldTerminalAddress: action === 'handoff' && activeTerminal ? activeTerminal.address : '',
+      prompt: ''
+    });
+  }
+
+  async function handleQuickResumeOrHandoff(action) {
+    if (!selectedItem) return;
+    setActionError('');
+    setNoticeText('');
+    const cliId = overview?.defaultAgentCliId || overview?.agentCliList?.[0]?.id || '';
+    const targetFolder =
+      selectedItem.defaultFolder ||
+      selectedItem.directoryOptions?.[0]?.path ||
+      selectedItem.workspaceRoot ||
+      '';
+    await pending.run(`commander-quick:${action}`, async () => {
+      try {
+        const result = await dispatchAgentTask({
+          action,
+          requirementTaskId: selectedItem.id,
+          cliId,
+          permissionMode: 'bypass',
+          continueLastSession: action === 'resume',
+          targetFolder,
+          sessionMode: 'new',
+          focus: false
+        });
+        setNoticeText(
+          action === 'resume'
+            ? `已恢复上次会话（${result.cli?.label || result.cli?.id}），正在加载终端输出…`
+            : `已按 flowkit 进度拉起接力新会话（${result.cli?.label || result.cli?.id}）`
+        );
+        await refreshOverview({ silent: true });
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  async function handleConfirmDispatch(event) {
+    event.preventDefault();
+    if (!dispatchDialog) return;
+    setActionError('');
+    setNoticeText('');
+    await pending.run('commander-dispatch', async () => {
+      try {
+        const result = await dispatchAgentTask(dispatchDialog);
+        setDispatchDialog(null);
+        setNoticeText(
+          result.mode === 'send'
+            ? `已发送指令到终端 ${result.address}`
+            : `已在 Herdr 拉起 ${result.cli?.label || result.cli?.id}（${result.launchResult?.tabName || '新 Tab'}）`
+        );
+        await refreshOverview({ silent: true });
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  // 处于需求管家页面视图且有活跃终端时，自动轮询最新对话输出
+  useEffect(() => {
+    if (workspaceMode !== 'steward' || !stewardActiveTerminalAddress) return undefined;
+    const pollSteward = async () => {
+      try {
+        const res = await fetchHerdrTerminalOutput(stewardActiveTerminalAddress);
+        setStewardTerminalOutput((prev) => {
+          const next = res.output || '';
+          return prev === next ? prev : next;
+        });
+      } catch {
+        // 静默容错
+      }
+    };
+    pollSteward();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) pollSteward();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [workspaceMode, stewardActiveTerminalAddress]);
+
+  useEffect(() => {
+    const el = stewardOutputRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [stewardTerminalOutput]);
+
+  function toggleStewardProject(repoPath) {
+    setStewardSelectedRepoPaths((prev) => {
+      const exists = prev.includes(repoPath);
+      const next = exists ? prev.filter((item) => item !== repoPath) : [...prev, repoPath];
+      try {
+        window.localStorage.setItem('stewardSelectedRepoPaths', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
+
+  function handleAddCustomStewardProject(directPath) {
+    const trimmed = String(directPath ?? stewardCustomRepoInput).trim();
+    if (!trimmed) return;
+    if (!stewardSelectedRepoPaths.includes(trimmed)) {
+      const next = [...stewardSelectedRepoPaths, trimmed];
+      setStewardSelectedRepoPaths(next);
+      try {
+        window.localStorage.setItem('stewardSelectedRepoPaths', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+    }
+    if (directPath === undefined) {
+      setStewardCustomRepoInput('');
+    }
+  }
+
+  async function handleConfirmSteward(event) {
+    event.preventDefault();
+    setStewardErrorMsg('');
+    setStewardStatusMsg('');
+    const knownProjects = overview?.knownProjects || [];
+    const selectedProjects = stewardSelectedRepoPaths.map((repoPath) => {
+      const matched = knownProjects.find((p) => p.repoPath === repoPath);
+      return {
+        projectName: matched?.projectName || repoPath.split(/[\\/]/).filter(Boolean).pop() || repoPath,
+        repoPath
+      };
+    });
+    await pending.run('commander-steward', async () => {
+      try {
+        const result = await launchRequirementSteward({
+          cliId: stewardCliId,
+          permissionMode: stewardPermissionMode,
+          continueLastSession: stewardContinueSession,
+          requirementText: stewardText,
+          branchName: stewardBranch,
+          selectedProjects,
+          terminalAddress: stewardActiveTerminalAddress || undefined,
+          focus: false
+        });
+        if (result.terminalAddress) {
+          setStewardActiveTerminalAddress(result.terminalAddress);
+        }
+        setStewardStatusMsg(
+          result.mode === 'send'
+            ? `已发送给运行中的需求管家终端（${result.terminalAddress}），请在右侧对话区查看回复`
+            : `已在后台拉起需求管家（${result.cli?.label || result.cli?.id}），正在右侧对话区加载输出…`
+        );
+        await refreshOverview({ silent: true });
+      } catch (err) {
+        setStewardErrorMsg(err.message);
+      }
+    });
+  }
+
+  async function handleStewardChatSend(textToSend) {
+    const text = String(textToSend || '').trim();
+    if (!stewardActiveTerminalAddress || !text) return;
+    setStewardErrorMsg('');
+    await pending.run('steward-send', async () => {
+      try {
+        await sendHerdrTerminalMessage(stewardActiveTerminalAddress, text);
+        setStewardChatInput('');
+        window.setTimeout(async () => {
+          try {
+            const res = await fetchHerdrTerminalOutput(stewardActiveTerminalAddress);
+            setStewardTerminalOutput(res.output || '');
+          } catch {
+            // ignore
+          }
+        }, 700);
+      } catch (err) {
+        setStewardErrorMsg(err.message);
+      }
+    });
+  }
+
+  /** 多行输入框按键处理：Enter 发送；Ctrl+Enter / Shift+Enter 在光标处插入换行 */
+  function handleChatInputKeyDown(event, currentText, setText, onSubmit) {
+    if (event.key !== 'Enter' || event.nativeEvent?.isComposing) return;
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      event.preventDefault();
+      const target = event.currentTarget;
+      const start = target.selectionStart ?? currentText.length;
+      const end = target.selectionEnd ?? currentText.length;
+      const nextText = `${currentText.slice(0, start)}\n${currentText.slice(end)}`;
+      setText(nextText);
+      window.requestAnimationFrame(() => {
+        target.selectionStart = start + 1;
+        target.selectionEnd = start + 1;
+      });
+      return;
+    }
+    event.preventDefault();
+    onSubmit(currentText);
+  }
+
+  async function handleInterruptTerminal(address, { isSteward = false } = {}) {
+    if (!address) return;
+    if (isSteward) {
+      setStewardErrorMsg('');
+    } else {
+      setActionError('');
+    }
+    await pending.run(`term-interrupt:${address}`, async () => {
+      try {
+        await interruptHerdrTerminal(address);
+        if (isSteward) {
+          setStewardStatusMsg(`已向需求管家终端 ${address} 发送暂停/中断信号`);
+        } else {
+          setNoticeText(`已向终端 ${address} 发送暂停/中断信号`);
+        }
+        window.setTimeout(() => {
+          if (isSteward) {
+            fetchHerdrTerminalOutput(address)
+              .then((res) => setStewardTerminalOutput(res.output || ''))
+              .catch(() => {});
+          } else {
+            loadTerminalOutput(address, { silent: true });
+          }
+        }, 600);
+      } catch (err) {
+        if (isSteward) {
+          setStewardErrorMsg(err.message);
+        } else {
+          setActionError(err.message);
+        }
+      }
+    });
+  }
+
+  async function handleKillStewardTerminal() {
+    if (!stewardActiveTerminalAddress) return;
+    if (!window.confirm(`确认关闭需求管家终端 ${stewardActiveTerminalAddress} 吗？`)) return;
+    setStewardErrorMsg('');
+    await pending.run('steward-kill', async () => {
+      try {
+        await killHerdrTerminal(stewardActiveTerminalAddress);
+        setStewardActiveTerminalAddress('');
+        setStewardTerminalOutput('');
+        setStewardStatusMsg('已关闭当前需求管家终端');
+        await refreshOverview({ silent: true });
+      } catch (err) {
+        setStewardErrorMsg(err.message);
+      }
+    });
+  }
+
+  async function handleQuickSend(textToSend) {
+    if (!activeTerminal?.address || !String(textToSend || '').trim()) return;
+    setActionError('');
+    setNoticeText('');
+    await pending.run('commander-send', async () => {
+      try {
+        await sendHerdrTerminalMessage(activeTerminal.address, textToSend);
+        setQuickSendText('');
+        setNoticeText(`已发送到终端 ${activeTerminal.address}`);
+        window.setTimeout(() => loadTerminalOutput(activeTerminal.address), 800);
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  async function handleKillTerminal(address) {
+    if (!address) return;
+    if (!window.confirm(`确认关闭 Herdr 终端 ${address} 吗？`)) return;
+    setActionError('');
+    await pending.run(`term-kill:${address}`, async () => {
+      try {
+        await killHerdrTerminal(address);
+        setNoticeText(`已关闭终端 ${address}`);
+        await refreshOverview({ silent: true });
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  async function handleFocusHerdr() {
+    if (!selectedItem?.workspaceRoot) return;
+    setActionError('');
+    await pending.run('commander-focus-herdr', async () => {
+      try {
+        await openInHerdrApp({
+          targetPath: selectedItem.workspaceRoot,
+          label: selectedItem.requirementName
+        });
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  async function handleCopyHandoff() {
+    if (!selectedItem?.flowkit?.taskId && !selectedItem?.workspaceRoot) return;
+    setActionError('');
+    await pending.run('commander-handoff-copy', async () => {
+      try {
+        const data = await fetchFlowkitHandoff({
+          taskId: selectedItem.flowkit?.taskId || undefined,
+          cwd: !selectedItem.flowkit?.taskId ? selectedItem.workspaceRoot : undefined
+        });
+        await copyText(data.promptText || '');
+        setNoticeText('已复制精简 Handoff 交接上下文，可直接粘贴到任意 CLI 继续');
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  const cliList = overview?.agentCliList || [];
+
+  return (
+    <div className="agent-commander">
+      <header className="agent-commander-header">
+        <div>
+          <h2 className="page-title">Agent 工作台</h2>
+          <p className="form-hint">
+            基于 Herdr + hc + flowkit 的通用多 Agent 调度工作台（不绑定单一 CLI，可在设置页增删改 CLI 模板）。
+          </p>
+        </div>
+        <div className="agent-commander-header-actions">
+          <div className="agent-mode-switch" role="tablist" aria-label="工作台模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'tasks'}
+              className={
+                workspaceMode === 'tasks'
+                  ? 'agent-mode-tab agent-mode-tab-active'
+                  : 'agent-mode-tab'
+              }
+              onClick={() => setWorkspaceMode('tasks')}
+            >
+              需求开发与修复
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === 'steward'}
+              className={
+                workspaceMode === 'steward'
+                  ? 'agent-mode-tab agent-mode-tab-active'
+                  : 'agent-mode-tab'
+              }
+              onClick={() => setWorkspaceMode('steward')}
+            >
+              🤖 需求管家（AI 建需求）
+              {(overview?.stewardTerminals || []).length > 0 ? (
+                <span className="agent-dot agent-dot-live" />
+              ) : null}
+            </button>
+          </div>
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={() => onNavigateTab && onNavigateTab('settings')}
+          >
+            配置 CLI
+          </button>
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={() => refreshOverview()}
+            disabled={pending.isPending('commander-overview')}
+          >
+            {pending.isPending('commander-overview') ? '刷新中…' : '刷新'}
+          </button>
+        </div>
+      </header>
+
+      {overview ? (
+        <div className="agent-commander-kpi">
+          <span className="agent-kpi-chip">
+            <span className={overview.environment?.herdrAppRunning ? 'agent-dot agent-dot-live' : 'agent-dot'} />
+            Herdr {overview.environment?.herdrAppRunning ? '运行中' : overview.environment?.herdrAppInstalled ? '未启动' : '未安装'}
+          </span>
+          <span className="agent-kpi-chip">
+            <strong>{overview.kpi?.runningTerminals || 0}</strong> 个活跃终端
+          </span>
+          <span
+            className={
+              (overview.kpi?.waitingGates || 0) > 0
+                ? 'agent-kpi-chip agent-kpi-chip-warning'
+                : 'agent-kpi-chip'
+            }
+          >
+            <strong>{overview.kpi?.waitingGates || 0}</strong> 个待你确认 Gate
+          </span>
+          <span
+            className={
+              (overview.kpi?.highTurnTerminals || 0) > 0
+                ? 'agent-kpi-chip agent-kpi-chip-danger'
+                : 'agent-kpi-chip'
+            }
+          >
+            <strong>{overview.kpi?.highTurnTerminals || 0}</strong> 个高轮数（≥15 轮建议接力）
+          </span>
+        </div>
+      ) : null}
+
+      {overviewError ? <div className="alert-error">{overviewError}</div> : null}
+      {actionError ? <div className="alert-error">{actionError}</div> : null}
+      {noticeText ? <div className="alert-success">{noticeText}</div> : null}
+
+      {workspaceMode === 'steward' ? (
+        <div className="steward-page-body">
+          {stewardErrorMsg ? <div className="alert-error">{stewardErrorMsg}</div> : null}
+          {stewardStatusMsg ? <div className="alert-success">{stewardStatusMsg}</div> : null}
+
+          <div className="steward-page-split">
+            {/* 左栏：需求信息与多选项目预填 */}
+            <form className="agent-pane steward-page-form" onSubmit={handleConfirmSteward}>
+              <div className="agent-pane-head">
+                <div>
+                  <div className="agent-pane-title">🤖 需求管家（AI 自动建需求与 worktree）</div>
+                  <div className="agent-pane-sub">预选项目与需求说明后提交给管家，右侧实时对话确认分支与建仓</div>
+                </div>
+              </div>
+              <div className="agent-pane-body">
+                <div className="commander-field">
+                  <div className="steward-proj-header">
+                    <span className="form-label">
+                      涉及项目（可选 · 多选，已选 {stewardSelectedRepoPaths.length} 个，自动记忆预填）
+                    </span>
+                    {stewardSelectedRepoPaths.length > 0 ? (
+                      <button
+                        type="button"
+                        className="button-ghost flowkit-selftest-copy-mini"
+                        onClick={() => {
+                          setStewardSelectedRepoPaths([]);
+                          try {
+                            window.localStorage.setItem('stewardSelectedRepoPaths', '[]');
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                      >
+                        清空
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="steward-project-list">
+                    {Array.from(
+                      new Map([
+                        ...(overview?.knownProjects || []).map((p) => [p.repoPath, p]),
+                        ...stewardSelectedRepoPaths.map((p) => [
+                          p,
+                          { projectName: p.split(/[\\/]/).filter(Boolean).pop() || p, repoPath: p }
+                        ])
+                      ]).values()
+                    ).map((proj) => {
+                      const checked = stewardSelectedRepoPaths.includes(proj.repoPath);
+                      return (
+                        <label
+                          key={proj.repoPath}
+                          className={checked ? 'steward-proj-chip steward-proj-chip-active' : 'steward-proj-chip'}
+                          title={proj.repoPath}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleStewardProject(proj.repoPath)}
+                          />
+                          <span>{proj.projectName}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <DirectoryPicker
+                    label=""
+                    value={stewardCustomRepoInput}
+                    initialPath={initialBrowsePath}
+                    onChange={(pickedPath) => {
+                      if (pickedPath) {
+                        handleAddCustomStewardProject(pickedPath);
+                      }
+                    }}
+                    hintText="点击「浏览」可直接从本机目录选择任意仓库加入上方多选列表（可多次选择）。"
+                  />
+                </div>
+
+                <label className="commander-field">
+                  <span className="form-label">开发分支名（可选，不填时管家会先向你确认）</span>
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="例如：lifachao/1214_new_feature"
+                    value={stewardBranch}
+                    onChange={(e) => setStewardBranch(e.target.value)}
+                  />
+                </label>
+
+                <label className="commander-field">
+                  <span className="form-label">粘贴原始需求 / TAPD 链接 / 说明</span>
+                  <textarea
+                    className="form-input"
+                    rows={5}
+                    placeholder="直接粘贴产品需求标题、TAPD 链接或说明文字…"
+                    value={stewardText}
+                    onChange={(e) => setStewardText(e.target.value)}
+                  />
+                </label>
+
+                <div className="commander-modal-grid">
+                  <label className="commander-field">
+                    <span className="form-label">选择 Agent CLI</span>
+                    <select
+                      className="form-input"
+                      value={stewardCliId}
+                      onChange={(e) => setStewardCliId(e.target.value)}
+                    >
+                      {cliList.map((cli) => (
+                        <option key={cli.id} value={cli.id}>
+                          {cli.label}（{cli.command}）{cli.available ? ' ✅' : ' ⚠️'}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="commander-field">
+                    <span className="form-label">权限模式</span>
+                    <select
+                      className="form-input"
+                      value={stewardPermissionMode}
+                      onChange={(e) => setStewardPermissionMode(e.target.value)}
+                    >
+                      {PERMISSION_MODE_OPTION_LIST.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                <label className="commander-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={stewardContinueSession}
+                    onChange={(e) => setStewardContinueSession(e.target.checked)}
+                  />
+                  <span>复用上次需求管家上下文（<code>--continue</code>）</span>
+                </label>
+
+                <div className="commander-cmd-preview">
+                  <span className="form-hint">启动命令：</span>
+                  <code>
+                    {previewLaunchCommand(
+                      cliList.find((c) => c.id === stewardCliId),
+                      stewardPermissionMode,
+                      stewardContinueSession
+                    )}
+                  </code>
+                </div>
+
+                <div className="commander-modal-footer">
+                  <button
+                    type="submit"
+                    className="button-primary"
+                    disabled={pending.isPending('commander-steward')}
+                  >
+                    {pending.isPending('commander-steward')
+                      ? '发送中…'
+                      : stewardActiveTerminalAddress
+                        ? '发送新需求给当前管家'
+                        : '🚀 拉起需求管家并开始对话'}
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            {/* 右栏：全高实时对话窗口 */}
+            <div className="agent-pane steward-page-chat">
+              <div className="agent-pane-head">
+                <div className="agent-term-tabs">
+                  {(overview?.stewardTerminals || []).length > 0 ? (
+                    (overview?.stewardTerminals || []).map((term) => (
+                      <button
+                        key={term.address}
+                        type="button"
+                        className={
+                          stewardActiveTerminalAddress === term.address
+                            ? 'button-ghost agent-term-tab agent-term-tab-active'
+                            : 'button-ghost agent-term-tab'
+                        }
+                        onClick={() => setStewardActiveTerminalAddress(term.address)}
+                      >
+                        <span className="agent-dot agent-dot-live" />
+                        {term.tabName || term.address} ({term.address})
+                      </button>
+                    ))
+                  ) : (
+                    <span className="agent-pane-title">需求管家实时对话</span>
+                  )}
+                </div>
+                <div className="agent-pane-actions">
+                  <button
+                    type="button"
+                    className="button-ghost"
+                    onClick={() => {
+                      refreshOverview();
+                      setWorkspaceMode('tasks');
+                    }}
+                    title="建完需求后切回需求开发列表"
+                  >
+                    返回需求列表 →
+                  </button>
+                  {stewardActiveTerminalAddress ? (
+                    <button
+                      type="button"
+                      className="button-ghost"
+                      onClick={handleKillStewardTerminal}
+                      disabled={pending.isPending('steward-kill')}
+                    >
+                      关闭终端
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="agent-pane-body steward-page-chat-body">
+                <pre ref={stewardOutputRef} className="agent-term-output steward-page-output">
+                  {stewardActiveTerminalAddress
+                    ? stewardTerminalOutput || '（正在等待需求管家输出，每 2.5 秒自动刷新…）'
+                    : '在左侧勾选涉及项目、填入需求说明后点击「🚀 拉起需求管家并开始对话」，这里会全高实时显示管家的对话输出，你可以直接回复确认分支或项目。'}
+                </pre>
+
+                <div className="agent-composer">
+                  <textarea
+                    rows={2}
+                    className="agent-composer-input"
+                    placeholder={
+                      stewardActiveTerminalAddress
+                        ? '直接回复需求管家（例如确认分支名、补充项目…）'
+                        : '请先在左侧拉起需求管家'
+                    }
+                    disabled={!stewardActiveTerminalAddress}
+                    value={stewardChatInput}
+                    onChange={(e) => setStewardChatInput(e.target.value)}
+                    onKeyDown={(e) =>
+                      handleChatInputKeyDown(e, stewardChatInput, setStewardChatInput, handleStewardChatSend)
+                    }
+                  />
+                  <div className="agent-composer-bar">
+                    <div className="agent-composer-left">
+                      {stewardActiveTerminalAddress ? (
+                        <>
+                          <button
+                            type="button"
+                            className="agent-quick-chip"
+                            onClick={() => handleStewardChatSend('是，确认')}
+                            disabled={pending.isPending('steward-send')}
+                          >
+                            ✅ 是，确认
+                          </button>
+                          <button
+                            type="button"
+                            className="agent-quick-chip"
+                            onClick={() => handleStewardChatSend('继续')}
+                            disabled={pending.isPending('steward-send')}
+                          >
+                            继续
+                          </button>
+                        </>
+                      ) : null}
+                      <span className="agent-composer-hint">Enter 发送 · Ctrl+Enter 换行</span>
+                    </div>
+                    <div className="agent-composer-actions">
+                      <button
+                        type="button"
+                        className="button-ghost agent-composer-btn"
+                        disabled={
+                          !stewardActiveTerminalAddress ||
+                          pending.isPending(`term-interrupt:${stewardActiveTerminalAddress}`)
+                        }
+                        onClick={() =>
+                          handleInterruptTerminal(stewardActiveTerminalAddress, { isSteward: true })
+                        }
+                        title="发送中断信号暂停当前 Agent 生成（不关闭终端）"
+                      >
+                        ⏹ 暂停
+                      </button>
+                      <button
+                        type="button"
+                        className="button-primary agent-composer-btn"
+                        disabled={
+                          !stewardActiveTerminalAddress ||
+                          !stewardChatInput.trim() ||
+                          pending.isPending('steward-send')
+                        }
+                        onClick={() => handleStewardChatSend(stewardChatInput)}
+                      >
+                        发送 ↵
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+      <div className="agent-commander-body">
+        <aside className="agent-commander-list">
+          <div className="agent-lifecycle-tabs" role="tablist" aria-label="需求状态筛选">
+            {LIFECYCLE_TAB_LIST.map((tabItem) => {
+              const isActive = lifecycleTab === tabItem.value;
+              const count = lifecycleCountMap[tabItem.value] || 0;
+              return (
+                <button
+                  key={tabItem.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  className={
+                    isActive
+                      ? 'agent-lifecycle-tab agent-lifecycle-tab-active'
+                      : 'agent-lifecycle-tab'
+                  }
+                  onClick={() => setLifecycleTab(tabItem.value)}
+                >
+                  <span>{tabItem.label}</span>
+                  <span className="agent-lifecycle-count">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+          <input
+            type="text"
+            className="form-input"
+            placeholder="筛选需求名、分支或 flowkit ID…"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+          />
+          {filteredItems.length === 0 ? (
+            <p className="form-hint">当前筛选条件下暂无需求任务，可切换状态标签或点「🤖 需求管家」新建。</p>
+          ) : (
+            <ul className="agent-req-list">
+              {filteredItems.map((item) => {
+                const isSelected = selectedItem?.id === item.id;
+                const stageText = item.lifecycle || item.stageTag || '待开发';
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      className={isSelected ? 'agent-req-item agent-req-item-active' : 'agent-req-item'}
+                      onClick={() => setSelectedReqId(item.id)}
+                    >
+                      <span className="agent-req-item-title">{item.requirementName || item.id}</span>
+                      <span className="agent-req-item-branch">{item.branchName || '未设置分支'}</span>
+                      <div className="agent-req-item-tags">
+                        <span
+                          className={
+                            stageText === '已发布'
+                              ? 'agent-badge agent-badge-success'
+                              : stageText === '测试中'
+                                ? 'agent-badge agent-badge-warning'
+                                : stageText === '开发中'
+                                  ? 'agent-badge agent-badge-accent'
+                                  : 'agent-badge'
+                          }
+                        >
+                          {stageText}
+                        </span>
+                        {item.flowkit?.gateWaiting ? (
+                          <span className="agent-badge agent-badge-warning">{item.flowkit.gateLabel}</span>
+                        ) : item.flowkit ? (
+                          <span className="agent-badge agent-badge-accent">{item.flowkit.phaseLabel}</span>
+                        ) : (
+                          <span className="agent-badge">未建 flowkit</span>
+                        )}
+                        {item.terminals.length > 0 ? (
+                          <span
+                            className={
+                              item.maxTurn >= 25
+                                ? 'agent-badge agent-badge-danger'
+                                : item.maxTurn >= 15
+                                  ? 'agent-badge agent-badge-warning'
+                                  : 'agent-badge agent-badge-success'
+                            }
+                          >
+                            {item.terminals.length} 终端 · {item.maxTurn} 轮
+                          </span>
+                        ) : null}
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </aside>
+
+        <section className="agent-commander-workspace">
+          {!selectedItem ? (
+            <p className="form-hint">从左侧选择一个需求任务。</p>
+          ) : (
+            <div
+              className={
+                flowkitPanelExpanded
+                  ? 'agent-commander-split'
+                  : 'agent-commander-split agent-commander-split-collapsed'
+              }
+            >
+              {/* 右侧左栏：Herdr Agent 控制台 */}
+              <div className="agent-pane">
+                <div className="agent-pane-head">
+                  <div>
+                    <div className="agent-pane-title">Herdr Agent 控制台</div>
+                    <div className="agent-pane-sub">{selectedItem.branchName || selectedItem.workspaceRoot}</div>
+                  </div>
+                  <div className="agent-pane-actions">
+                    <button type="button" className="button-ghost" onClick={handleFocusHerdr}>
+                      聚焦 Herdr ↗
+                    </button>
+                    <button type="button" className="button-primary" onClick={() => openDispatch('fix')}>
+                      🐛 派发修 Bug
+                    </button>
+                    <button type="button" className="button-secondary" onClick={() => openDispatch('start')}>
+                      🚀 启动开发
+                    </button>
+                    <button type="button" className="button-secondary" onClick={() => openDispatch('adjust')}>
+                      ✏️ 需求调整
+                    </button>
+                    <button
+                      type="button"
+                      className={
+                        flowkitPanelExpanded
+                          ? 'button-secondary agent-flowkit-toggle agent-flowkit-toggle-active'
+                          : 'button-secondary agent-flowkit-toggle'
+                      }
+                      onClick={() => setFlowkitPanelExpanded((val) => !val)}
+                      title={flowkitPanelExpanded ? '收起右侧 flowkit 进度与自测面板' : '展开右侧 flowkit 进度与自测面板'}
+                    >
+                      {selectedItem.flowkit?.hasSelfTest || selectedItem.flowkit?.gateWaiting ? (
+                        <span className="agent-dot agent-dot-live" />
+                      ) : null}
+                      <span>{flowkitPanelExpanded ? '收起自测 ▸' : '进度与自测'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="agent-pane-body">
+                  {selectedItem.terminals.length > 0 ? (
+                    <>
+                      <div className="agent-term-tabs">
+                        {selectedItem.terminals.map((term) => (
+                          <button
+                            key={term.address}
+                            type="button"
+                            className={
+                              activeTerminal?.address === term.address
+                                ? 'button-ghost agent-term-tab agent-term-tab-active'
+                                : 'button-ghost agent-term-tab'
+                            }
+                            onClick={() => setSelectedTerminalAddress(term.address)}
+                          >
+                            <span className="agent-dot agent-dot-live" />
+                            {term.tabName || term.address} ({term.turn} 轮)
+                          </button>
+                        ))}
+                      </div>
+
+                      {activeTerminal ? (
+                        <>
+                          <div className="agent-term-toolbar">
+                            <div className="agent-term-context-box">
+                              <span className="agent-pane-sub">
+                                终端 <code>{activeTerminal.address}</code>
+                              </span>
+                              {contextUsage ? (
+                                <span className="agent-ctx-meter" title={contextUsage.label}>
+                                  <span
+                                    className={
+                                      contextUsage.level === 'danger'
+                                        ? 'agent-ctx-text agent-ctx-text-danger'
+                                        : contextUsage.level === 'warning'
+                                          ? 'agent-ctx-text agent-ctx-text-warning'
+                                          : 'agent-ctx-text'
+                                    }
+                                  >
+                                    {contextUsage.label}
+                                  </span>
+                                  <span className="agent-ctx-track">
+                                    <span
+                                      className={`agent-ctx-fill agent-ctx-fill-${contextUsage.level}`}
+                                      style={{ width: `${Math.max(4, contextUsage.percent)}%` }}
+                                    />
+                                  </span>
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="agent-pane-actions">
+                              <button
+                                type="button"
+                                className="button-ghost"
+                                onClick={() => setAutoRefreshTerminal((val) => !val)}
+                                title="每 2.5 秒自动同步 Herdr 终端最新输出"
+                              >
+                                {autoRefreshTerminal ? '自动刷新：开' : '自动刷新：关'}
+                              </button>
+                              <button
+                                type="button"
+                                className="button-ghost"
+                                onClick={() => loadTerminalOutput(activeTerminal.address)}
+                                disabled={pending.isPending(`term-read:${activeTerminal.address}`)}
+                              >
+                                手动刷新
+                              </button>
+                              <button
+                                type="button"
+                                className={
+                                  activeTerminal.contextWarningLevel !== 'normal' ||
+                                  (contextUsage && contextUsage.level !== 'normal')
+                                    ? 'button-primary'
+                                    : 'button-secondary'
+                                }
+                                onClick={() => openDispatch('handoff')}
+                              >
+                                ♻️ 换新会话接力
+                              </button>
+                              <button
+                                type="button"
+                                className="button-ghost"
+                                onClick={() => handleKillTerminal(activeTerminal.address)}
+                              >
+                                关闭终端
+                              </button>
+                            </div>
+                          </div>
+
+                          {terminalOutputError ? <div className="alert-error">{terminalOutputError}</div> : null}
+                          <pre ref={terminalOutputRef} className="agent-term-output">
+                            {terminalOutput || '（终端暂无可见输出，等待 Agent 输出或点「手动刷新」）'}
+                          </pre>
+
+                          <div className="agent-composer">
+                            <textarea
+                              rows={2}
+                              className="agent-composer-input"
+                              placeholder="向当前 Herdr 终端发送回复或指令…"
+                              value={quickSendText}
+                              onChange={(e) => setQuickSendText(e.target.value)}
+                              onKeyDown={(e) =>
+                                handleChatInputKeyDown(e, quickSendText, setQuickSendText, handleQuickSend)
+                              }
+                            />
+                            <div className="agent-composer-bar">
+                              <div className="agent-composer-left">
+                                {selectedItem.flowkit?.gateWaiting ? (
+                                  <button
+                                    type="button"
+                                    className="agent-quick-chip agent-quick-chip-primary"
+                                    onClick={() => handleQuickSend('是，确认')}
+                                    disabled={pending.isPending('commander-send')}
+                                  >
+                                    ✅ 是，确认（{selectedItem.flowkit.gateLabel}）
+                                  </button>
+                                ) : null}
+                                <span className="agent-composer-hint">Enter 发送 · Ctrl+Enter 换行</span>
+                              </div>
+                              <div className="agent-composer-actions">
+                                <button
+                                  type="button"
+                                  className="button-ghost agent-composer-btn"
+                                  onClick={() => handleInterruptTerminal(activeTerminal.address)}
+                                  disabled={pending.isPending(`term-interrupt:${activeTerminal.address}`)}
+                                  title="发送中断信号暂停当前 Agent 生成（不关闭终端）"
+                                >
+                                  ⏹ 暂停
+                                </button>
+                                <button
+                                  type="button"
+                                  className="button-primary agent-composer-btn"
+                                  onClick={() => handleQuickSend(quickSendText)}
+                                  disabled={pending.isPending('commander-send') || !quickSendText.trim()}
+                                >
+                                  发送 ↵
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </>
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="agent-empty-box">
+                      <p className="flowkit-selftest-empty-title">当前需求没有运行中的 Herdr Agent</p>
+                      <p className="form-hint">
+                        重启电脑或关闭终端后，可直接一键恢复之前的对话，或按 flowkit 磁盘进度开干净新会话接着干。
+                      </p>
+                      <div className="agent-pane-actions" style={{ marginTop: 12 }}>
+                        <button
+                          type="button"
+                          className="button-primary"
+                          onClick={() => handleQuickResumeOrHandoff('resume')}
+                          disabled={pending.isPending('commander-quick:resume')}
+                        >
+                          {pending.isPending('commander-quick:resume')
+                            ? '恢复中…'
+                            : '🔄 恢复上次会话（--continue）'}
+                        </button>
+                        <button
+                          type="button"
+                          className="button-secondary"
+                          onClick={() => handleQuickResumeOrHandoff('handoff')}
+                          disabled={
+                            !selectedItem.flowkit || pending.isPending('commander-quick:handoff')
+                          }
+                          title={
+                            selectedItem.flowkit
+                              ? '读取 flowkit 精简交接摘要，开满血新会话继续'
+                              : '该需求尚未关联 flowkit 任务'
+                          }
+                        >
+                          {pending.isPending('commander-quick:handoff')
+                            ? '接力中…'
+                            : '♻️ 按 flowkit 进度接力（Handoff）'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* 右侧右栏：flowkit 状态、Handoff 与自测卡片（默认折叠不占空间，点顶部按钮展开） */}
+              {flowkitPanelExpanded ? (
+                <div className="agent-pane">
+                  <div className="agent-pane-head">
+                    <div>
+                      <div className="agent-pane-title">flowkit 进度与一键自测</div>
+                      <div className="agent-pane-sub">
+                        {selectedItem.flowkit
+                          ? `${selectedItem.flowkit.taskId} · ${selectedItem.flowkit.phaseLabel}`
+                          : '尚未关联 flowkit 任务'}
+                      </div>
+                    </div>
+                    <div className="agent-pane-actions">
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        onClick={handleCopyHandoff}
+                        disabled={pending.isPending('commander-handoff-copy') || !selectedItem.flowkit}
+                      >
+                        📋 复制 Handoff
+                      </button>
+                      <button
+                        type="button"
+                        className="button-ghost"
+                        onClick={() => onNavigateTab && onNavigateTab('requirement-docs')}
+                      >
+                        完整文档 →
+                      </button>
+                      <button
+                        type="button"
+                        className="button-ghost"
+                        onClick={() => setFlowkitPanelExpanded(false)}
+                        title="收起 flowkit 面板"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                  <div className="agent-pane-body">
+                    {selectedItem.flowkit ? (
+                      <div className="agent-flowkit-summary">
+                        <span className="agent-badge agent-badge-accent">
+                          阶段：{selectedItem.flowkit.phaseLabel}
+                        </span>
+                        <span className="agent-badge">
+                          G1 {selectedItem.flowkit.gates?.g1 ? '已确认' : '未确认'}
+                        </span>
+                        <span className="agent-badge">
+                          G2 {selectedItem.flowkit.gates?.g2 ? '已确认' : '未确认'}
+                        </span>
+                        {selectedItem.flowkit.roundCount > 1 ? (
+                          <span className="agent-badge">
+                            第 {selectedItem.flowkit.currentRound}/{selectedItem.flowkit.roundCount} 轮
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {selfTestRaw ? (
+                      <FlowkitSelfTestCard
+                        taskId={selectedItem.flowkit?.taskId || selectedItem.id}
+                        rawContent={selfTestRaw}
+                      />
+                    ) : (
+                      <div className="agent-empty-box">
+                        <p className="flowkit-selftest-empty-title">暂无自测信息卡片</p>
+                        <p className="form-hint">
+                          等 Agent 跑到 P2/P5 或完成缺陷验证生成 <code>self-test.json</code> 后，这里会自动出现一键打开自测地址与测试账号卡片。
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </section>
+      </div>
+      )}
+
+      {/* 派发任务弹窗 */}
+      {dispatchDialog ? (
+        <div className="commander-modal-overlay" role="presentation" onClick={() => setDispatchDialog(null)}>
+          <div className="commander-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="commander-modal-header">
+              <h3 className="commander-modal-title">
+                {DISPATCH_ACTION_META[dispatchDialog.action]?.title || '派发任务'}
+              </h3>
+              <button
+                type="button"
+                className="button-ghost commander-modal-close"
+                aria-label="关闭"
+                onClick={() => setDispatchDialog(null)}
+              >
+                ×
+              </button>
+            </div>
+            <form className="commander-modal-form" onSubmit={handleConfirmDispatch}>
+              <div className="commander-modal-grid">
+                <label className="commander-field">
+                  <span className="form-label">选择 Agent CLI</span>
+                  <select
+                    className="form-input"
+                    value={dispatchDialog.cliId}
+                    onChange={(e) => setDispatchDialog({ ...dispatchDialog, cliId: e.target.value })}
+                  >
+                    {cliList.map((cli) => (
+                      <option key={cli.id} value={cli.id}>
+                        {cli.label}（{cli.command}）{cli.available ? ' ✅ 已安装' : ' ⚠️ 未检测到'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="commander-field">
+                  <span className="form-label">权限模式</span>
+                  <select
+                    className="form-input"
+                    value={dispatchDialog.permissionMode}
+                    onChange={(e) => setDispatchDialog({ ...dispatchDialog, permissionMode: e.target.value })}
+                  >
+                    {PERMISSION_MODE_OPTION_LIST.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <label className="commander-checkbox">
+                <input
+                  type="checkbox"
+                  checked={Boolean(dispatchDialog.continueLastSession)}
+                  onChange={(e) =>
+                    setDispatchDialog({ ...dispatchDialog, continueLastSession: e.target.checked })
+                  }
+                />
+                <span>复用该目录最近一次上下文（<code>--continue</code>，不每次新建上下文；接力清零时可取消）</span>
+              </label>
+
+              <div className="commander-cmd-preview">
+                <span className="form-hint">实际启动命令：</span>
+                <code>
+                  {previewLaunchCommand(
+                    cliList.find((c) => c.id === dispatchDialog.cliId),
+                    dispatchDialog.permissionMode,
+                    dispatchDialog.continueLastSession
+                  )}
+                </code>
+              </div>
+
+              <label className="commander-field">
+                <span className="form-label">工作目录（默认第一个项目，与原 CodeBuddy 一致）</span>
+                <select
+                  className="form-input"
+                  value={dispatchDialog.targetFolder}
+                  onChange={(e) => setDispatchDialog({ ...dispatchDialog, targetFolder: e.target.value })}
+                >
+                  {(selectedItem?.directoryOptions || []).map((opt) => (
+                    <option key={opt.path} value={opt.path}>
+                      {opt.label} — {opt.path}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {activeTerminal && dispatchDialog.action !== 'handoff' ? (
+                <label className="commander-field">
+                  <span className="form-label">会话策略</span>
+                  <select
+                    className="form-input"
+                    value={dispatchDialog.sessionMode}
+                    onChange={(e) => setDispatchDialog({ ...dispatchDialog, sessionMode: e.target.value })}
+                  >
+                    <option value="new">开全新干净 Herdr Tab（推荐，防上下文爆窗）</option>
+                    <option value="send">发送到当前已有终端 {activeTerminal.address}</option>
+                  </select>
+                </label>
+              ) : null}
+
+              {dispatchDialog.action === 'handoff' && activeTerminal ? (
+                <label className="commander-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(dispatchDialog.killOldTerminalAddress)}
+                    onChange={(e) =>
+                      setDispatchDialog({
+                        ...dispatchDialog,
+                        killOldTerminalAddress: e.target.checked ? activeTerminal.address : ''
+                      })
+                    }
+                  />
+                  <span>新会话启动后顺手关闭旧终端（{activeTerminal.address}）</span>
+                </label>
+              ) : null}
+
+              <label className="commander-field">
+                <span className="form-label">任务说明 / TAPD 链接</span>
+                <textarea
+                  className="form-input"
+                  rows={4}
+                  placeholder={DISPATCH_ACTION_META[dispatchDialog.action]?.placeholder}
+                  value={dispatchDialog.prompt}
+                  onChange={(e) => setDispatchDialog({ ...dispatchDialog, prompt: e.target.value })}
+                />
+              </label>
+
+              <div className="commander-modal-footer">
+                <button type="button" className="button-secondary" onClick={() => setDispatchDialog(null)}>
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="button-primary"
+                  disabled={pending.isPending('commander-dispatch')}
+                >
+                  {pending.isPending('commander-dispatch') ? '派发中…' : '在 Herdr 中启动并派发'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

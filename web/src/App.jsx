@@ -3,6 +3,7 @@ import { CreateWorktreeForm } from './components/CreateWorktreeForm.jsx';
 import { WorktreeListPanel } from './components/WorktreeListPanel.jsx';
 import { RequirementTaskPanel } from './components/RequirementTaskPanel.jsx';
 import { CodebuddyPanel } from './components/CodebuddyPanel.jsx';
+import { AgentCommanderPanel } from './components/AgentCommanderPanel.jsx';
 import { TaskHistoryPanel } from './components/TaskHistoryPanel.jsx';
 import { FlowkitDocsPanel } from './components/FlowkitDocsPanel.jsx';
 import { CreationHistoryPanel } from './components/CreationHistoryPanel.jsx';
@@ -116,6 +117,12 @@ export function App() {
               />
               <CreationHistoryPanel />
             </div>
+          ) : null}
+          {activeTab === 'agent-commander' ? (
+            <AgentCommanderPanel
+              onNavigateTab={setActiveTab}
+              initialBrowsePath={projectDirectory}
+            />
           ) : null}
           {activeTab === 'requirements' ? (
             <RequirementTaskPanel

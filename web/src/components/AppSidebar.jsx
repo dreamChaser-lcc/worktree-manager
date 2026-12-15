@@ -15,6 +15,14 @@ function SidebarIcon({ iconType }) {
     'aria-hidden': true
   };
 
+  if (iconType === 'commander') {
+    return (
+      <svg {...commonProps}>
+        <rect x="2.5" y="3" width="11" height="10" rx="1.6" />
+        <path d="M5 7l2 1.6L5 10.2M8.5 10.2h2.5" />
+      </svg>
+    );
+  }
   if (iconType === 'requirements') {
     return (
       <svg {...commonProps}>
@@ -83,14 +91,15 @@ function SidebarIcon({ iconType }) {
 
 /** 导航项定义：顺序即侧栏顺序；带 children 的是可展开分组，分组本身不对应页面 */
 const NAV_ITEM_LIST = [
+  { key: 'agent-commander', label: 'Agent 工作台', iconType: 'commander' },
   { key: 'requirements', label: '需求任务', iconType: 'requirements' },
   { key: 'requirement-docs', label: '需求文档', iconType: 'docs' },
-  { key: 'codebuddy', label: 'CodeBuddy', iconType: 'codebuddy' },
   {
     key: 'worktree-tools',
     label: 'Worktree 工具',
     iconType: 'tools',
     children: [
+      { key: 'codebuddy', label: 'CodeBuddy（旧版）', iconType: 'codebuddy' },
       { key: 'task-records', label: '任务记录', iconType: 'history' },
       { key: 'create', label: '创建 Worktree', iconType: 'create' },
       { key: 'manage', label: 'Worktree 管理', iconType: 'manage' }
