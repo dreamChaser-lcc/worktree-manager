@@ -453,6 +453,51 @@ mcpServer.tool(
   }
 );
 
+mcpServer.tool(
+  'list_flowkit_tasks',
+  '列出 flowkit 的全部需求与缺陷任务（含阶段、验收等级、当前修复轮次状态），便于新会话快速找到要接力的任务 ID。',
+  {},
+  async () => {
+    try {
+      const overviewData = await callApi('GET', '/api/flowkit/overview');
+      if (!overviewData || !overviewData.initialized) {
+        return textResult('flowkit 尚未初始化。请先运行 /fk-start 选择任务目录。');
+      }
+      const taskList = Array.isArray(overviewData.taskList) ? overviewData.taskList : [];
+      if (taskList.length === 0) {
+        return textResult('flowkit 任务目录里暂无任务记录。');
+      }
+      const lines = taskList.map((taskItem) => {
+        const roundText = taskItem.roundCount > 1 ? ` · 第 ${taskItem.currentRound}/${taskItem.roundCount} 轮` : '';
+        return `- ${taskItem.id}｜${taskItem.title || '(无标题)'}｜阶段：${taskItem.phase}${roundText}｜验收：${taskItem.verifyLevel || '未定'}`;
+      });
+      return textResult(`共 ${taskList.length} 个 flowkit 任务：\n${lines.join('\n')}`);
+    } catch (listError) {
+      return errorResult(listError);
+    }
+  }
+);
+
+mcpServer.tool(
+  'get_flowkit_handoff',
+  '获取某个 flowkit 任务（或按当前工作目录反查）的精简交接上下文（阶段、Gate、澄清结论、临场交接笔记、自测入口、文档路径），适合跨会话/跨 CLI 接力时直接承接上下文。',
+  {
+    taskId: z.string().optional().describe('flowkit 任务 ID（如 T-20261204-coin-validity），不传时可改用 cwd 反查'),
+    cwd: z.string().optional().describe('当前工作区目录绝对路径，用于自动反查关联的 flowkit 任务')
+  },
+  async (toolArguments) => {
+    try {
+      const queryParams = new URLSearchParams();
+      if (toolArguments.taskId) queryParams.set('taskId', toolArguments.taskId);
+      if (toolArguments.cwd) queryParams.set('cwd', toolArguments.cwd);
+      const handoffData = await callApi('GET', `/api/agent-commander/handoff?${queryParams.toString()}`);
+      return textResult(handoffData.promptText || JSON.stringify(handoffData, null, 2));
+    } catch (handoffError) {
+      return errorResult(handoffError);
+    }
+  }
+);
+
 const transport = new StdioServerTransport();
 await mcpServer.connect(transport);
 console.error(`[worktree-manager-mcp] 已启动，平台地址：${API_BASE_URL}`);

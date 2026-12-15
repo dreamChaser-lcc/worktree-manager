@@ -2,6 +2,21 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.4.1 - 2026-12-14
+
+### 变更
+
+- **`/fk-fix` 改为静态优先定位**：更新 `skills/fk-fix/SKILL.md` 与 `references/bug-fix.md`，去掉“先开浏览器复现”的前置要求；优先通过代码和接口文档定位根因与归属，修完默认静态验证 + 更新 `self-test.json` 后汇总确认。
+- **浏览器工具全局使用边界**：在 `references/cross-cutting.md` 与 `references/verification.md` 明确 `ego` 与 `Playwright MCP` 仅在 P1 需求分析阶段开放；P1 之后所有阶段及 `/fk-fix` 全程默认禁止擅自启动，启用前必须用统一提问格式征得用户同意。
+
+## 0.4.0 - 2026-12-14
+
+### 新增
+
+- **`flowkit.mjs handoff`**：支持 `handoff [<任务ID>] [--cwd <目录>] [--markdown]`，按工作目录反查关联任务并生成精简交接上下文。
+- **`/fk-handoff` skill**：新增 `skills/fk-handoff/SKILL.md` 并纳入 `install.mjs` 自动部署清单，引导旧会话沉淀临场笔记 `handoff.md` 后交接给新会话。
+- **MCP 工具扩展**：`ai-tools/mcp-server/index.js` 新增 `list_flowkit_tasks` 与 `get_flowkit_handoff`。
+
 ## 0.3.0 - 2026-12-10
 
 ### 新增

@@ -67,6 +67,7 @@ const DONE_PHASE = 'done';
 /** 建任务时从 templates/ 复制的任务文件；status 按这份清单返回文件路径 */
 const TASK_FILE_NAME_MAP = {
   selfTest: 'self-test.json',
+  handoff: 'handoff.md',
   input: 'input.md',
   plan: 'plan.md',
   cases: '测试用例与自测结果.md',
@@ -88,6 +89,7 @@ const TASK_TEMPLATE_OVERRIDE_MAP = {
 };
 /** 独立缺陷任务只建输入文件与自测入口；方案、用例、自检、知识库候选都不预置空模板 */
 const TASK_TEMPLATE_FILE_KEY_MAP = {
+  requirement: ['selfTest', 'input', 'plan', 'cases', 'verification', 'knowledgeDraft'],
   bug: ['input', 'selfTest'],
 };
 /** 缺陷轮次记录文件模板，生成时文件名替换成 修复-第N轮.md */
@@ -1010,6 +1012,197 @@ async function handleLink({ values }, workspaceDir) {
   printResult({ ok: true, action: 'link', task: taskObject });
 }
 
+function normalizePathForMatch(directoryPath) {
+  return String(directoryPath || '')
+    .trim()
+    .replace(/[\\/]+$/, '')
+    .replace(/\//g, '\\')
+    .toLowerCase();
+}
+
+/** 根据当前工作目录反查关联的 flowkit 任务（匹配 worktreePath 或其共同父目录） */
+function findTaskByWorkingDirectory(workspaceDir, cwdPath) {
+  const normalizedCwd = normalizePathForMatch(cwdPath);
+  if (!normalizedCwd) return null;
+  const candidateList = [];
+  for (const taskObject of collectTaskObjectList(workspaceDir)) {
+    const pathSet = new Set();
+    for (const repoItem of taskObject.repos || []) {
+      if (repoItem.worktreePath) {
+        pathSet.add(normalizePathForMatch(repoItem.worktreePath));
+        pathSet.add(normalizePathForMatch(path.dirname(repoItem.worktreePath)));
+      }
+    }
+    const projectList = taskObject.requirement && Array.isArray(taskObject.requirement.projectList)
+      ? taskObject.requirement.projectList
+      : [];
+    for (const projectItem of projectList) {
+      if (projectItem.worktreePath) {
+        pathSet.add(normalizePathForMatch(projectItem.worktreePath));
+        pathSet.add(normalizePathForMatch(path.dirname(projectItem.worktreePath)));
+      }
+    }
+    const matched = Array.from(pathSet).some(
+      (knownPath) =>
+        knownPath &&
+        (normalizedCwd === knownPath ||
+          normalizedCwd.startsWith(`${knownPath}\\`) ||
+          knownPath.startsWith(`${normalizedCwd}\\`))
+    );
+    if (matched) candidateList.push(taskObject);
+  }
+  if (candidateList.length === 0) return null;
+  candidateList.sort((firstTask, secondTask) =>
+    String(firstTask.updatedAt || '') < String(secondTask.updatedAt || '') ? 1 : -1
+  );
+  return candidateList[0];
+}
+
+/** 提取 Markdown 文件中某个二级标题小节的正文（截断避免过长） */
+function extractMarkdownSection(filePath, headingTitle, maxChars = 1500) {
+  if (!fs.existsSync(filePath)) return '';
+  const content = fs.readFileSync(filePath, 'utf8');
+  const lines = content.split(/\r?\n/);
+  let capturing = false;
+  const capturedLines = [];
+  for (const line of lines) {
+    if (/^##\s+/.test(line)) {
+      if (capturing) break;
+      if (line.replace(/^##\s+/, '').trim() === headingTitle) {
+        capturing = true;
+      }
+      continue;
+    }
+    if (capturing) capturedLines.push(line);
+  }
+  const text = capturedLines.join('\n').trim();
+  if (!text) return '';
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n…（已截断，完整内容见源文件）` : text;
+}
+
+/** 生成跨会话 / 跨 CLI 的精简交接摘要，避免新会话一上来吞几千行历史文档 */
+function handleHandoff({ values, flags }, workspaceDir) {
+  let taskId = values.get('_taskId');
+  const cwdPath = values.get('cwd');
+  if (!taskId && cwdPath) {
+    const matchedTask = findTaskByWorkingDirectory(workspaceDir, cwdPath);
+    if (!matchedTask) {
+      fail(`未能按目录匹配到 flowkit 任务：${cwdPath}`, { code: 'TASK_NOT_FOUND_FOR_CWD', cwd: cwdPath });
+    }
+    taskId = matchedTask.id;
+  }
+  if (!taskId) {
+    taskId = resolveTaskId(values, workspaceDir);
+  }
+  const taskObject = loadTask(workspaceDir, taskId);
+  const taskDirectory = taskDirectoryPath(workspaceDir, taskId);
+  const files = buildTaskFilePathMap(taskDirectory);
+  const roundSummary = buildRoundSummary(taskObject);
+  const nextStep = describeNextStep(taskObject);
+  const knowledgeDir = ensureKnowledgeDirectory(workspaceDir);
+
+  const clarifications = extractMarkdownSection(files.input, '需求澄清结论', 1400);
+  const handoffNote = fs.existsSync(files.handoff)
+    ? fs.readFileSync(files.handoff, 'utf8').trim().slice(0, 2000)
+    : '';
+  const selfTestObject = readJsonFile(files.selfTest);
+  const selfTestSummary = selfTestObject
+    ? {
+        safetyNotes: Array.isArray(selfTestObject.safetyNotes) ? selfTestObject.safetyNotes : [],
+        prerequisites: Array.isArray(selfTestObject.prerequisites) ? selfTestObject.prerequisites : [],
+        entries: Array.isArray(selfTestObject.entries)
+          ? selfTestObject.entries.slice(0, 6).map((item) => ({
+              label: item.label || '',
+              env: item.env || '',
+              url: item.url || '',
+              navPath: item.navPath || '',
+            }))
+          : [],
+      }
+    : null;
+
+  const latestRoundFilePath =
+    roundSummary.currentRoundType === 'bug'
+      ? path.join(taskDirectory, buildBugRoundFileName(roundSummary.currentRound))
+      : null;
+
+  const promptLines = [
+    `# flowkit 任务接力上下文：${taskObject.title || taskId}`,
+    '',
+    `- 任务 ID：\`${taskId}\`（类型：${taskObject.taskType || 'requirement'}，当前阶段：${PHASE_LABEL_MAP[taskObject.phase] || taskObject.phase}，验收等级：${taskObject.verifyLevel || '未定'}）`,
+    `- 轮次：第 ${roundSummary.currentRound} 轮（${roundSummary.currentRoundType === 'bug' ? `缺陷修复 · ${roundSummary.currentRoundStatusLabel || roundSummary.currentRoundStatus}` : '需求开发'}，共 ${roundSummary.roundCount} 轮）`,
+    `- Gate：G1 方案确认=${taskObject.gates?.g1 ? '已确认' : '未确认'}，G2 验收确认=${taskObject.gates?.g2 ? '已确认' : '未确认'}`,
+  ];
+  if (taskObject.requirement) {
+    promptLines.push(
+      `- 关联平台需求：${taskObject.requirement.requirementName}（ID: \`${taskObject.requirement.taskId}\`，分支：\`${taskObject.requirement.branchName || ''}\`）`
+    );
+  }
+  if ((taskObject.repos || []).length > 0) {
+    promptLines.push(
+      `- 涉及项目：${taskObject.repos.map((repo) => `${repo.name}（${repo.worktreePath || repo.mainRepoPath}）`).join('；')}`
+    );
+  }
+  if (clarifications) {
+    promptLines.push('', '## 需求澄清结论（摘要）', clarifications);
+  }
+  if (handoffNote) {
+    promptLines.push('', '## 上一会话临场交接笔记（handoff.md）', handoffNote);
+  }
+  if (selfTestSummary && (selfTestSummary.safetyNotes.length > 0 || selfTestSummary.entries.length > 0)) {
+    promptLines.push('', '## 自测入口与安全约定');
+    for (const note of selfTestSummary.safetyNotes) promptLines.push(`- [红线] ${note}`);
+    for (const entry of selfTestSummary.entries) {
+      promptLines.push(`- ${entry.label}${entry.env ? `（${entry.env}）` : ''}：${entry.url}`);
+    }
+  }
+  promptLines.push(
+    '',
+    '## 详细文档路径（按需读取，不必一次全读）',
+    `- 任务目录：\`${taskDirectory}\``,
+    `- 状态脚本：\`${path.join(pluginRootDirectory, 'scripts', 'flowkit.mjs')}\``,
+    `- 知识库：\`${knowledgeDir}\``,
+    `- 输入：\`${files.input}\``,
+    `- 方案：\`${files.plan}\``,
+    `- 用例与结果：\`${files.cases}\``,
+    `- 自测信息：\`${files.selfTest}\``,
+    ...(latestRoundFilePath && fs.existsSync(latestRoundFilePath)
+      ? [`- 当前修复轮次：\`${latestRoundFilePath}\``]
+      : []),
+    '',
+    '请先基于以上精简上下文继续工作，只在需要核对细节时按路径读取对应文件；遵守 flowkit 门控与不擅自 git 提交/推送的规则。'
+  );
+  const promptText = promptLines.join('\n');
+
+  if (flags.has('markdown')) {
+    console.log(promptText);
+    return;
+  }
+
+  printResult({
+    ok: true,
+    action: 'handoff',
+    taskId,
+    title: taskObject.title || '',
+    taskType: taskObject.taskType || 'requirement',
+    phase: taskObject.phase,
+    phaseLabel: PHASE_LABEL_MAP[taskObject.phase],
+    verifyLevel: taskObject.verifyLevel || null,
+    gates: taskObject.gates || { g1: false, g2: false },
+    roundSummary,
+    nextStep,
+    requirement: taskObject.requirement || null,
+    repos: taskObject.repos || [],
+    taskDirectory,
+    knowledgeDir,
+    files,
+    latestRoundFile: latestRoundFilePath && fs.existsSync(latestRoundFilePath) ? latestRoundFilePath : null,
+    hasHandoffNote: Boolean(handoffNote),
+    selfTestSummary,
+    promptText,
+  });
+}
+
 async function main() {
   const [commandName, ...restArgumentList] = process.argv.slice(2);
   const argumentObject = parseArguments(restArgumentList);
@@ -1050,6 +1243,8 @@ async function main() {
     await handleFind(argumentObject, workspaceDir);
   } else if (commandName === 'refresh') {
     await handleRefresh(argumentObject, workspaceDir);
+  } else if (commandName === 'handoff') {
+    handleHandoff(argumentObject, workspaceDir);
   } else {
     fail(`未知命令：${commandName || '(空)'}`, {
       code: 'UNKNOWN_COMMAND',
@@ -1061,6 +1256,7 @@ async function main() {
         'fix <任务ID> [--severity <等级>] [--from <源任务ID>] [--note "<说明>"]',
         'fix-status <任务ID> <locating|fixing|verifying|awaiting-confirm>',
         'fix-close <任务ID> --confirm [--note "<说明>"]',
+        'handoff [<任务ID>] [--cwd <目录>] [--markdown]',
         'status [<任务ID>]',
         'list',
         'advance <任务ID> [--to <阶段>]',
