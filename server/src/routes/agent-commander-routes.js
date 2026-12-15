@@ -218,6 +218,76 @@ function matchTerminalsForRequirement(allTerminals, requirementRecord, workspace
     });
 }
 
+/**
+ * 三级匹配平台需求对应的 flowkit 任务：
+ * 1) requirement.taskId 精确匹配（linked）
+ * 2) repos[].worktreePath 与平台需求的 worktreePath / workspaceRoot 路径重合（worktree）
+ * 3) 需求标题去除首尾空白后完全一致（title）
+ */
+function matchFlowkitForRequirement(flowkitTaskList, requirementRecord, workspaceRoot) {
+  const reqIdStr = String(requirementRecord.id);
+  const byId = flowkitTaskList.find((taskItem) => taskItem.requirementTaskId === reqIdStr);
+  if (byId) return { ...byId, matchSource: 'linked' };
+
+  const reqFolderSet = new Set();
+  if (workspaceRoot) reqFolderSet.add(normalizeFolderPath(workspaceRoot));
+  for (const proj of requirementRecord.projectList || []) {
+    if (proj.worktreePath) reqFolderSet.add(normalizeFolderPath(proj.worktreePath));
+  }
+
+  if (reqFolderSet.size > 0) {
+    const byWorktree = flowkitTaskList.find((taskItem) =>
+      (taskItem.repos || []).some((repo) => {
+        const wtNorm = normalizeFolderPath(repo.worktreePath);
+        if (!wtNorm) return false;
+        if (reqFolderSet.has(wtNorm)) return true;
+        const parentNorm = normalizeFolderPath(path.dirname(repo.worktreePath));
+        return Boolean(workspaceRoot) && parentNorm === normalizeFolderPath(workspaceRoot);
+      })
+    );
+    if (byWorktree) return { ...byWorktree, matchSource: 'worktree' };
+  }
+
+  const trimmedReqName = String(requirementRecord.requirementName || '').trim();
+  if (trimmedReqName) {
+    const byTitle = flowkitTaskList.find(
+      (taskItem) => String(taskItem.title || '').trim() === trimmedReqName
+    );
+    if (byTitle) return { ...byTitle, matchSource: 'title' };
+  }
+
+  return null;
+}
+
+/** 通过 flowkit.mjs link 将平台需求正式写回 task.json（遵守状态只走脚本的约定） */
+function runFlowkitLink(flowkitTaskId, requirementTaskId) {
+  if (!fs.existsSync(flowkitScriptPath)) {
+    throw new NotFoundError('未找到 flowkit.mjs 脚本');
+  }
+  try {
+    const stdoutText = execFileSync(
+      process.execPath,
+      [flowkitScriptPath, 'link', String(flowkitTaskId).trim(), '--requirement', String(requirementTaskId).trim()],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 12000,
+        env: process.env
+      }
+    );
+    return JSON.parse(stdoutText);
+  } catch (execError) {
+    const rawStderr = String(execError.stderr || execError.message || '').trim();
+    try {
+      const parsedError = JSON.parse(rawStderr);
+      throw new ValidationError(parsedError.error || '关联 flowkit 任务失败', { details: parsedError });
+    } catch (innerError) {
+      if (innerError instanceof ValidationError) throw innerError;
+      throw new ValidationError(`关联 flowkit 任务失败：${rawStderr}`);
+    }
+  }
+}
+
 /** 运行 flowkit.mjs handoff 获取精简交接摘要 */
 function runFlowkitHandoff({ taskId, cwd }) {
   if (!fs.existsSync(flowkitScriptPath)) {
@@ -328,8 +398,7 @@ export function registerAgentCommanderRoutes(router) {
 
     const items = activeRequirementList.map((requirementRecord) => {
       const { workspaceRoot, defaultFolder, directoryOptions } = resolveRequirementDirectoryOptions(requirementRecord);
-      const matchedFlowkit =
-        flowkitTaskList.find((taskItem) => taskItem.requirementTaskId === String(requirementRecord.id)) || null;
+      const matchedFlowkit = matchFlowkitForRequirement(flowkitTaskList, requirementRecord, workspaceRoot);
       const terminals = matchTerminalsForRequirement(
         environment.terminals,
         requirementRecord,
@@ -426,6 +495,13 @@ export function registerAgentCommanderRoutes(router) {
       defaultAgentCliId,
       kpi,
       knownProjects,
+      allFlowkitTasks: flowkitTaskList.map((item) => ({
+        taskId: item.taskId,
+        title: item.title,
+        phase: item.phase,
+        phaseLabel: item.phaseLabel,
+        requirementTaskId: item.requirementTaskId
+      })),
       stewardTerminals,
       items
     };
@@ -460,8 +536,7 @@ export function registerAgentCommanderRoutes(router) {
     }
 
     const flowkitTaskList = readAllFlowkitTaskSummaries();
-    const matchedFlowkit =
-      flowkitTaskList.find((taskItem) => taskItem.requirementTaskId === String(requirementRecord.id)) || null;
+    const matchedFlowkit = matchFlowkitForRequirement(flowkitTaskList, requirementRecord, workspaceRoot);
 
     let handoffPromptText = '';
     if ((action === 'handoff' || action === 'adjust') && matchedFlowkit) {
@@ -645,6 +720,21 @@ export function registerAgentCommanderRoutes(router) {
       terminalAddress: launchResult.terminalAddress || null,
       launchResult
     };
+  });
+
+  router.post('/api/agent-commander/link-flowkit', async (context) => {
+    const body = context.request.body || {};
+    const requirementTaskId = String(body.requirementTaskId || '').trim();
+    const flowkitTaskId = String(body.flowkitTaskId || '').trim();
+    if (!requirementTaskId || !flowkitTaskId) {
+      throw new ValidationError('缺少 requirementTaskId 或 flowkitTaskId');
+    }
+    const requirementRecord = await persistenceManager.findRequirementTaskById(requirementTaskId);
+    if (!requirementRecord) {
+      throw new NotFoundError(`未找到需求任务：${requirementTaskId}`);
+    }
+    const linkResult = runFlowkitLink(flowkitTaskId, requirementTaskId);
+    context.body = { ok: true, linkResult };
   });
 
   router.get('/api/agent-commander/terminal/:address/output', async (context) => {

@@ -375,6 +375,60 @@ function describeNextStep(taskObject) {
   };
 }
 
+/** 未显式传 --requirement 时，尝试按当前工作目录或标题从平台静默匹配唯一需求 */
+async function autoAttachRequirementByContext(taskObject, cwdPath, titleText, hasExplicitRepos) {
+  let platformTaskList;
+  try {
+    platformTaskList = await fetchPlatformTaskList();
+  } catch {
+    return { linked: false, reason: 'NOT_REQUESTED', message: '未指定平台需求（平台未启动，跳过自动关联）' };
+  }
+  const activeList = platformTaskList.filter((item) => !item.deletedAt);
+  const normalizedCwd = normalizePathForMatch(cwdPath);
+  let matchedList = [];
+
+  if (normalizedCwd) {
+    matchedList = activeList.filter((platformTask) => {
+      const folderSet = new Set();
+      if (platformTask.workspaceFilePath) {
+        folderSet.add(normalizePathForMatch(path.dirname(platformTask.workspaceFilePath)));
+      }
+      for (const proj of platformTask.projectList || []) {
+        if (proj.worktreePath) {
+          folderSet.add(normalizePathForMatch(proj.worktreePath));
+          folderSet.add(normalizePathForMatch(path.dirname(proj.worktreePath)));
+        }
+      }
+      return Array.from(folderSet).some(
+        (known) =>
+          known &&
+          (normalizedCwd === known || normalizedCwd.startsWith(`${known}\\`))
+      );
+    });
+  }
+
+  if (matchedList.length !== 1 && titleText) {
+    const trimmedTitle = String(titleText).trim();
+    const titleMatched = activeList.filter(
+      (platformTask) => String(platformTask.requirementName || '').trim() === trimmedTitle
+    );
+    if (titleMatched.length === 1) {
+      matchedList = titleMatched;
+    }
+  }
+
+  if (matchedList.length !== 1) {
+    return { linked: false, reason: 'NOT_REQUESTED', message: '未指定平台需求' };
+  }
+
+  const requirementSnapshot = buildRequirementSnapshot(matchedList[0]);
+  taskObject.requirement = requirementSnapshot;
+  if (!hasExplicitRepos) {
+    taskObject.repos = buildRepoListFromSnapshot(requirementSnapshot);
+  }
+  return { linked: true, autoLinked: true, requirement: requirementSnapshot, repos: taskObject.repos };
+}
+
 async function attachRequirement(taskObject, requirementQuery) {
   let platformTaskList;
   try {
@@ -587,6 +641,9 @@ async function handleCreate({ values, flags }, workspaceDir) {
   let linkResult = { linked: false, reason: 'NOT_REQUESTED', message: '未指定平台需求' };
   if (requirementQuery) {
     linkResult = await attachRequirement(taskObject, requirementQuery);
+  } else {
+    // 未传 --requirement 时，静默尝试按当前工作目录或标题匹配唯一平台需求（平台未启动或匹配不到时不阻塞）
+    linkResult = await autoAttachRequirementByContext(taskObject, process.cwd(), title, Boolean(reposFile));
   }
   const allowSeparateTask = flags.has('standalone');
   if (linkResult.linked && !allowSeparateTask) {

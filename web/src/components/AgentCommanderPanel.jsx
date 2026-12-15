@@ -8,6 +8,7 @@ import {
   interruptHerdrTerminal,
   killHerdrTerminal,
   launchRequirementSteward,
+  linkFlowkitTaskToRequirement,
   openInHerdrApp,
   sendHerdrTerminalMessage
 } from '../api/client.js';
@@ -153,6 +154,7 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
   const [selfTestRaw, setSelfTestRaw] = useState('');
   const [noticeText, setNoticeText] = useState('');
   const [actionError, setActionError] = useState('');
+  const [manualLinkFlowkitId, setManualLinkFlowkitId] = useState('');
 
   // 派发弹窗状态
   const [dispatchDialog, setDispatchDialog] = useState(null);
@@ -652,6 +654,22 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
           targetPath: selectedItem.workspaceRoot,
           label: selectedItem.requirementName
         });
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  async function handleLinkFlowkit(flowkitTaskId) {
+    if (!selectedItem || !flowkitTaskId) return;
+    setActionError('');
+    setNoticeText('');
+    await pending.run('commander-link-flowkit', async () => {
+      try {
+        await linkFlowkitTaskToRequirement(selectedItem.id, flowkitTaskId);
+        setManualLinkFlowkitId('');
+        setNoticeText(`已将 flowkit 任务 ${flowkitTaskId} 写回关联到当前需求`);
+        await refreshOverview({ silent: true });
       } catch (err) {
         setActionError(err.message);
       }
@@ -1430,23 +1448,63 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
                   </div>
                   <div className="agent-pane-body">
                     {selectedItem.flowkit ? (
-                      <div className="agent-flowkit-summary">
-                        <span className="agent-badge agent-badge-accent">
-                          阶段：{selectedItem.flowkit.phaseLabel}
-                        </span>
-                        <span className="agent-badge">
-                          G1 {selectedItem.flowkit.gates?.g1 ? '已确认' : '未确认'}
-                        </span>
-                        <span className="agent-badge">
-                          G2 {selectedItem.flowkit.gates?.g2 ? '已确认' : '未确认'}
-                        </span>
-                        {selectedItem.flowkit.roundCount > 1 ? (
-                          <span className="agent-badge">
-                            第 {selectedItem.flowkit.currentRound}/{selectedItem.flowkit.roundCount} 轮
+                      <>
+                        <div className="agent-flowkit-summary">
+                          <span className="agent-badge agent-badge-accent">
+                            阶段：{selectedItem.flowkit.phaseLabel}
                           </span>
+                          <span className="agent-badge">
+                            G1 {selectedItem.flowkit.gates?.g1 ? '已确认' : '未确认'}
+                          </span>
+                          <span className="agent-badge">
+                            G2 {selectedItem.flowkit.gates?.g2 ? '已确认' : '未确认'}
+                          </span>
+                          {selectedItem.flowkit.roundCount > 1 ? (
+                            <span className="agent-badge">
+                              第 {selectedItem.flowkit.currentRound}/{selectedItem.flowkit.roundCount} 轮
+                            </span>
+                          ) : null}
+                        </div>
+                        {selectedItem.flowkit.matchSource && selectedItem.flowkit.matchSource !== 'linked' ? (
+                          <div className="agent-link-banner">
+                            <span className="form-hint">
+                              当前通过{selectedItem.flowkit.matchSource === 'worktree' ? ' worktree 路径' : '标题'}自动识别，尚未写入 task.json
+                            </span>
+                            <button
+                              type="button"
+                              className="button-secondary flowkit-selftest-copy-mini"
+                              onClick={() => handleLinkFlowkit(selectedItem.flowkit.taskId)}
+                              disabled={pending.isPending('commander-link-flowkit')}
+                            >
+                              {pending.isPending('commander-link-flowkit') ? '写回中…' : '🔗 一键写回关联'}
+                            </button>
+                          </div>
                         ) : null}
+                      </>
+                    ) : (
+                      <div className="agent-link-banner">
+                        <select
+                          className="form-input"
+                          value={manualLinkFlowkitId}
+                          onChange={(e) => setManualLinkFlowkitId(e.target.value)}
+                        >
+                          <option value="">选择已有 flowkit 任务手动关联…</option>
+                          {(overview?.allFlowkitTasks || []).map((fk) => (
+                            <option key={fk.taskId} value={fk.taskId}>
+                              {fk.taskId}｜{fk.title || '(无标题)'}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="button-secondary"
+                          disabled={!manualLinkFlowkitId || pending.isPending('commander-link-flowkit')}
+                          onClick={() => handleLinkFlowkit(manualLinkFlowkitId)}
+                        >
+                          {pending.isPending('commander-link-flowkit') ? '关联中…' : '关联'}
+                        </button>
                       </div>
-                    ) : null}
+                    )}
 
                     {selfTestRaw ? (
                       <FlowkitSelfTestCard

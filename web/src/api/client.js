@@ -289,6 +289,11 @@ export function interruptHerdrTerminal(address) {
   return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/interrupt`, {});
 }
 
+/** Agent 指挥台：将已有 flowkit 任务手动关联（或写回）到当前平台需求 */
+export function linkFlowkitTaskToRequirement(requirementTaskId, flowkitTaskId) {
+  return postJson('/api/agent-commander/link-flowkit', { requirementTaskId, flowkitTaskId });
+}
+
 /** Agent 指挥台：关闭 Herdr 终端（hc kill） */
 export function killHerdrTerminal(address) {
   return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/kill`, {});
