@@ -2,6 +2,7 @@ import Router from '@koa/router';
 import { spawnSync } from 'node:child_process';
 import { persistenceManager } from '../storage/persistence-manager.js';
 import { ValidationError } from '../core/errors.js';
+import { buildAgentCliListWithAvailability } from '../core/herdr-agent-runner.js';
 
 /**
  * 常见编辑器 CLI 候选清单（label 用于界面展示）。
@@ -48,6 +49,12 @@ export function registerSettingsRoutes(router) {
   });
 
   router.get('/api/settings', async (context) => {
+    const agentCliSettings = persistenceManager.getAgentCliSettings();
+    const agentCliList = buildAgentCliListWithAvailability(agentCliSettings.agentCliList);
+    const defaultAgentCliId =
+      agentCliSettings.defaultAgentCliId ||
+      (agentCliList.find((item) => item.available) || agentCliList[0] || {}).id ||
+      '';
     context.body = {
       dataDirectory: persistenceManager.getDataRootPath(),
       dataDirectoryResolved: Boolean(persistenceManager.getDataRootPath()),
@@ -58,7 +65,9 @@ export function registerSettingsRoutes(router) {
       projectDirectory: persistenceManager.getProjectDirectoryPath(),
       workspaceDirectory: persistenceManager.getWorkspaceDirectoryPath(),
       workspaceLayoutEnabled: persistenceManager.getWorkspaceLayoutEnabled(),
-      editorCommand: persistenceManager.getEditorCommand()
+      editorCommand: persistenceManager.getEditorCommand(),
+      agentCliList,
+      defaultAgentCliId
     };
   });
 
@@ -76,13 +85,16 @@ export function registerSettingsRoutes(router) {
     const editorCommandInput = typeof requestData.editorCommand === 'string' ? requestData.editorCommand.trim() : '';
     const workspaceLayoutEnabled =
       typeof requestData.workspaceLayoutEnabled === 'boolean' ? requestData.workspaceLayoutEnabled : null;
+    const hasAgentCliUpdate =
+      Array.isArray(requestData.agentCliList) || typeof requestData.defaultAgentCliId === 'string';
     if (
       !dataDirectoryInput &&
       !dataLocationModeInput &&
       !projectDirectoryInput &&
       !workspaceDirectoryInput &&
       !editorCommandInput &&
-      workspaceLayoutEnabled === null
+      workspaceLayoutEnabled === null &&
+      !hasAgentCliUpdate
     ) {
       throw new ValidationError('缺少可修改的设置项');
     }
@@ -106,6 +118,12 @@ export function registerSettingsRoutes(router) {
       }
       if (workspaceLayoutEnabled !== null) {
         await persistenceManager.changeWorkspaceLayout(workspaceLayoutEnabled);
+      }
+      if (hasAgentCliUpdate) {
+        await persistenceManager.changeAgentCliSettings({
+          agentCliList: requestData.agentCliList,
+          defaultAgentCliId: requestData.defaultAgentCliId
+        });
       }
     } catch (changeError) {
       if (changeError instanceof ValidationError) {
@@ -139,6 +157,11 @@ export function registerSettingsRoutes(router) {
     if (editorCommandInput) {
       noticeList.push('编辑器命令已生效，"打开"操作将使用该命令。');
     }
+    if (hasAgentCliUpdate) {
+      noticeList.push('Agent CLI 配置已保存并生效。');
+    }
+    const updatedAgentCliSettings = persistenceManager.getAgentCliSettings();
+    const updatedAgentCliList = buildAgentCliListWithAvailability(updatedAgentCliSettings.agentCliList);
     context.body = {
       dataDirectory: persistenceManager.getDataRootPath(),
       dataLocationMode: persistenceManager.getDataLocationMode(),
@@ -147,6 +170,8 @@ export function registerSettingsRoutes(router) {
       workspaceDirectory: persistenceManager.getWorkspaceDirectoryPath(),
       workspaceLayoutEnabled: persistenceManager.getWorkspaceLayoutEnabled(),
       editorCommand: persistenceManager.getEditorCommand(),
+      agentCliList: updatedAgentCliList,
+      defaultAgentCliId: updatedAgentCliSettings.defaultAgentCliId,
       notice: noticeList.join(' ')
     };
   });

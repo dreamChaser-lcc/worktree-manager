@@ -1,0 +1,506 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { resolveHerdrAppExecutable } from './herdr-app-opener.js';
+import { ValidationError } from './errors.js';
+
+/** 内置常用 Agent CLI 预设（解耦不绑定单一工具，设置页可自由增删改） */
+export const DEFAULT_AGENT_CLI_PRESET_LIST = [
+  { id: 'codebuddy', label: 'CodeBuddy CLI', command: 'codebuddy', args: [], builtin: true },
+  { id: 'claude', label: 'Claude Code', command: 'claude', args: [], builtin: true },
+  { id: 'codex', label: 'Codex CLI', command: 'codex', args: [], builtin: true },
+  { id: 'gemini', label: 'Gemini CLI', command: 'gemini', args: [], builtin: true },
+  { id: 'opencode', label: 'OpenCode', command: 'opencode', args: [], builtin: true }
+];
+
+/**
+ * 按 CLI 命令名解析不同权限模式对应的启动参数。
+ * 默认 permissionMode = 'bypass'（全部权限，自动跳过权限确认）。
+ */
+export function resolveAgentPermissionArgs(commandText, permissionMode = 'bypass') {
+  const mode = String(permissionMode || 'bypass').trim();
+  if (mode === 'default') return [];
+  const baseName = path
+    .basename(String(commandText || '').trim())
+    .replace(/\.(exe|cmd|bat|ps1)$/i, '')
+    .toLowerCase();
+
+  if (baseName === 'codebuddy') {
+    if (mode === 'bypass') return ['--permission-mode', 'bypassPermissions'];
+    if (mode === 'acceptEdits') return ['--permission-mode', 'acceptEdits'];
+  }
+  if (baseName === 'claude') {
+    if (mode === 'bypass') return ['--dangerously-skip-permissions'];
+    if (mode === 'acceptEdits') return ['--permission-mode', 'acceptEdits'];
+  }
+  if (baseName === 'codex') {
+    if (mode === 'bypass') return ['--dangerously-bypass-approvals-and-sandbox'];
+    if (mode === 'acceptEdits') return ['--full-auto'];
+  }
+  if (baseName === 'gemini') {
+    if (mode === 'bypass') return ['--yolo'];
+  }
+  return [];
+}
+
+/** 按 CLI 命令名解析“复用最近上下文”参数（仅支持的 CLI 追加） */
+export function resolveAgentContinueArgs(commandText, continueLastSession = false) {
+  if (!continueLastSession) return [];
+  const baseName = path
+    .basename(String(commandText || '').trim())
+    .replace(/\.(exe|cmd|bat|ps1)$/i, '')
+    .toLowerCase();
+  if (baseName === 'codebuddy' || baseName === 'claude') {
+    return ['--continue'];
+  }
+  return [];
+}
+
+/** 合并 CLI 自定义参数、复用上下文参数与权限模式参数（已有显式参数时不重复追加） */
+export function buildAgentLaunchArgv(cliItem, permissionMode = 'bypass', { continueLastSession = false } = {}) {
+  const baseCommand = String(cliItem?.command || '').trim();
+  const customArgs = Array.isArray(cliItem?.args) ? cliItem.args.map((item) => String(item)) : [];
+  const alreadyHasContinueFlag = customArgs.some((arg) =>
+    ['-c', '--continue', '--resume'].includes(arg)
+  );
+  const alreadyHasPermissionFlag = customArgs.some((arg) =>
+    ['--permission-mode', '--dangerously-skip-permissions', '-y', '--yolo', '--full-auto', '--dangerously-bypass-approvals-and-sandbox'].includes(arg)
+  );
+  const continueArgs = alreadyHasContinueFlag ? [] : resolveAgentContinueArgs(baseCommand, continueLastSession);
+  const permArgs = alreadyHasPermissionFlag ? [] : resolveAgentPermissionArgs(baseCommand, permissionMode);
+  return [baseCommand, ...continueArgs, ...permArgs, ...customArgs];
+}
+
+const SAFE_TERMINAL_ADDRESS_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+/** 规范化目录路径便于跨斜杠/大小写比较 */
+export function normalizeFolderPath(folderPath) {
+  return String(folderPath || '')
+    .trim()
+    .replace(/[\\/]+$/, '')
+    .replace(/\//g, '\\')
+    .toLowerCase();
+}
+
+/** 探测命令是否在 PATH 或绝对路径上可用（仅只读探测，不执行） */
+export function detectCommandAvailable(commandText) {
+  const normalizedCommand = String(commandText || '').trim();
+  if (!normalizedCommand) return false;
+  if (path.isAbsolute(normalizedCommand)) {
+    return fs.existsSync(normalizedCommand);
+  }
+  const lookupBin = process.platform === 'win32' ? 'where.exe' : 'which';
+  try {
+    const result = spawnSync(lookupBin, [normalizedCommand], {
+      stdio: 'ignore',
+      windowsHide: true,
+      timeout: 4000
+    });
+    return result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** 合并用户自定义 CLI 与内置预设，并附带本机安装探测结果 */
+export function buildAgentCliListWithAvailability(configuredCliList) {
+  const baseList =
+    Array.isArray(configuredCliList) && configuredCliList.length > 0
+      ? configuredCliList
+      : DEFAULT_AGENT_CLI_PRESET_LIST;
+
+  return baseList.map((cliItem) => ({
+    id: String(cliItem.id || '').trim(),
+    label: String(cliItem.label || cliItem.command || '').trim(),
+    command: String(cliItem.command || '').trim(),
+    args: Array.isArray(cliItem.args) ? cliItem.args.map((arg) => String(arg)) : [],
+    builtin: Boolean(cliItem.builtin),
+    available: detectCommandAvailable(cliItem.command)
+  }));
+}
+
+/** 定位 hc（herdr-core）可执行文件：PATH → 常见安装路径 → herdr-app 同级兄弟目录 */
+export function resolveHcExecutable() {
+  const lookupBin = process.platform === 'win32' ? 'where.exe' : 'which';
+  try {
+    const stdoutText = execFileSync(lookupBin, ['hc'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 4000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const firstMatch = String(stdoutText || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/^"|"$/g, ''))
+      .find(Boolean);
+    if (firstMatch && fs.existsSync(firstMatch)) return firstMatch;
+  } catch {
+    // 继续尝试常见路径
+  }
+
+  const candidatePathList = [];
+  const herdrAppPath = resolveHerdrAppExecutable();
+  if (herdrAppPath) {
+    const appDir = path.dirname(herdrAppPath);
+    candidatePathList.push(path.join(appDir, 'hc.exe'));
+    candidatePathList.push(path.join(path.dirname(appDir), 'herdr-core', 'hc.exe'));
+  }
+  candidatePathList.push('D:\\softwares\\herdr-core\\hc.exe');
+  if (process.env.LOCALAPPDATA) {
+    candidatePathList.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'herdr-core', 'hc.exe'));
+  }
+  for (const candidatePath of candidatePathList) {
+    if (candidatePath && fs.existsSync(candidatePath)) return candidatePath;
+  }
+  return null;
+}
+
+/** 查询 herdr-app 当前布局（未运行时返回 null） */
+export function readHerdrAppLayout(appExecutable) {
+  if (!appExecutable) return null;
+  try {
+    const rawText = execFileSync(appExecutable, ['ls'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 8000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const parsed = JSON.parse(rawText);
+    return parsed && Array.isArray(parsed.spaces) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 查询 hc 存活终端列表（失败或未安装时返回空数组） */
+export function readHcTerminalList(hcExecutable) {
+  if (!hcExecutable) return [];
+  try {
+    const rawText = execFileSync(hcExecutable, ['ls', '--json'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 8000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const parsed = JSON.parse(rawText);
+    return parsed && Array.isArray(parsed.terminals) ? parsed.terminals : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 综合 herdr-app 布局与 hc 终端状态，返回统一的活跃终端快照。
+ * 不抛错，方便 overview 接口在 herdr 未启动时优雅降级。
+ */
+export function inspectHerdrEnvironment() {
+  const herdrAppExecutable = resolveHerdrAppExecutable();
+  const hcExecutable = resolveHcExecutable();
+  const layout = readHerdrAppLayout(herdrAppExecutable);
+  const hcTerminalList = readHcTerminalList(hcExecutable);
+
+  const terminalMetaMap = new Map();
+  if (layout && Array.isArray(layout.spaces)) {
+    for (const spaceItem of layout.spaces) {
+      for (const tabItem of spaceItem.tabs || []) {
+        for (const paneTerm of tabItem.terminals || []) {
+          if (!paneTerm.terminal) continue;
+          terminalMetaMap.set(paneTerm.terminal, {
+            spaceId: spaceItem.id,
+            spaceName: spaceItem.name || '',
+            spaceFolder: spaceItem.folder || '',
+            tabId: tabItem.id,
+            tabName: tabItem.name || '',
+            tabActive: Boolean(tabItem.active),
+            paneId: paneTerm.pane || ''
+          });
+        }
+      }
+    }
+  }
+
+  const terminals = hcTerminalList.map((hcItem) => {
+    const layoutMeta = terminalMetaMap.get(hcItem.address) || {};
+    return {
+      address: hcItem.address,
+      agent: hcItem.agent || '',
+      cwd: hcItem.cwd || '',
+      state: hcItem.state || 'live',
+      turn: Number(hcItem.turn || 0),
+      where: hcItem.where || '',
+      labels: hcItem.labels && typeof hcItem.labels === 'object' ? hcItem.labels : {},
+      spaceId: layoutMeta.spaceId || null,
+      spaceName: layoutMeta.spaceName || '',
+      spaceFolder: layoutMeta.spaceFolder || '',
+      tabId: layoutMeta.tabId || null,
+      tabName: layoutMeta.tabName || ''
+    };
+  });
+
+  return {
+    herdrAppInstalled: Boolean(herdrAppExecutable),
+    herdrAppRunning: Boolean(layout),
+    hcInstalled: Boolean(hcExecutable),
+    spaces: layout ? layout.spaces : [],
+    terminals
+  };
+}
+
+/** 读取某个终端的当前屏幕与历史输出（hc read） */
+export function readHerdrTerminalOutput(address, maxChars = 12000) {
+  const trimmedAddress = String(address || '').trim();
+  if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
+    throw new ValidationError(`非法的终端地址：${address}`);
+  }
+  const hcExecutable = resolveHcExecutable();
+  if (!hcExecutable) {
+    throw new ValidationError('未找到 hc（herdr-core）可执行文件，无法读取终端输出');
+  }
+  try {
+    const outputText = execFileSync(hcExecutable, ['read', trimmedAddress], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const text = String(outputText || '');
+    return text.length > maxChars ? text.slice(-maxChars) : text;
+  } catch (readError) {
+    const message = String(readError.stderr || readError.message || '').trim();
+    throw new ValidationError(`读取终端 ${trimmedAddress} 输出失败：${message}`);
+  }
+}
+
+/** 向运行中的终端发送文本并回车（hc send） */
+export function sendTextToHerdrTerminal(address, text) {
+  const trimmedAddress = String(address || '').trim();
+  if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
+    throw new ValidationError(`非法的终端地址：${address}`);
+  }
+  const messageText = String(text || '')
+    .replace(/\r?\n+/g, ' ')
+    .trim();
+  if (!messageText) {
+    throw new ValidationError('发送内容不能为空');
+  }
+  const hcExecutable = resolveHcExecutable();
+  if (!hcExecutable) {
+    throw new ValidationError('未找到 hc（herdr-core）可执行文件，无法发送指令');
+  }
+  try {
+    execFileSync(hcExecutable, ['send', trimmedAddress, messageText], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 12000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    return { sent: true, address: trimmedAddress };
+  } catch (sendError) {
+    const message = String(sendError.stderr || sendError.message || '').trim();
+    throw new ValidationError(`向终端 ${trimmedAddress} 发送消息失败：${message}`);
+  }
+}
+
+/** 结束某个终端进程（hc kill） */
+export function killHerdrTerminal(address) {
+  const trimmedAddress = String(address || '').trim();
+  if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
+    throw new ValidationError(`非法的终端地址：${address}`);
+  }
+  const hcExecutable = resolveHcExecutable();
+  if (!hcExecutable) {
+    throw new ValidationError('未找到 hc（herdr-core）可执行文件，无法关闭终端');
+  }
+  try {
+    execFileSync(hcExecutable, ['kill', trimmedAddress], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    return { killed: true, address: trimmedAddress };
+  } catch (killError) {
+    const message = String(killError.stderr || killError.message || '').trim();
+    throw new ValidationError(`关闭终端 ${trimmedAddress} 失败：${message}`);
+  }
+}
+
+/** 中断某个终端中正在执行的 Agent 回合（hc interrupt，不关闭终端进程） */
+export function interruptHerdrTerminal(address) {
+  const trimmedAddress = String(address || '').trim();
+  if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
+    throw new ValidationError(`非法的终端地址：${address}`);
+  }
+  const hcExecutable = resolveHcExecutable();
+  if (!hcExecutable) {
+    throw new ValidationError('未找到 hc（herdr-core）可执行文件，无法暂停终端');
+  }
+  try {
+    const detail = execFileSync(hcExecutable, ['interrupt', trimmedAddress], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 10000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    return { interrupted: true, address: trimmedAddress, detail: String(detail || '').trim() };
+  } catch (interruptError) {
+    const message = String(interruptError.stderr || interruptError.message || '').trim();
+    throw new ValidationError(`暂停终端 ${trimmedAddress} 失败：${message}`);
+  }
+}
+
+/** 给终端打业务标签（失败不阻断主流程） */
+function labelHerdrTerminalQuietly(hcExecutable, address, labelMap) {
+  if (!hcExecutable || !address || !labelMap) return;
+  const pairs = Object.entries(labelMap)
+    .filter(([, value]) => value !== undefined && value !== null && String(value).trim() !== '')
+    .map(([key, value]) => `${key}=${String(value).replace(/\s+/g, '_')}`);
+  if (pairs.length === 0) return;
+  try {
+    execFileSync(hcExecutable, ['label', address, ...pairs], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+      stdio: ['ignore', 'ignore', 'ignore']
+    });
+  } catch {
+    // 标签为增强能力，失败不影响派发
+  }
+}
+
+/** 确保 herdr-app 运行并可读布局 */
+async function ensureHerdrAppRunning(appExecutable) {
+  const existingLayout = readHerdrAppLayout(appExecutable);
+  if (existingLayout) return existingLayout;
+  const child = spawn(appExecutable, [], { detached: true, stdio: 'ignore', windowsHide: false });
+  child.unref();
+  for (let attempt = 0; attempt < 25; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const nextLayout = readHerdrAppLayout(appExecutable);
+    if (nextLayout) return nextLayout;
+  }
+  throw new ValidationError('已尝试启动 Herdr 客户端，但等待超时；请手动打开 Herdr 后重试');
+}
+
+/**
+ * Windows 下 herdr-app 会通过 powershell.exe -Command "& 'cli' ... '<task>'" 启动终端，
+ * 如果 task 包含换行符、引号或反引号，PowerShell 会报 ParserError 导致 CLI 无法启动。
+ * 因此把多行/含特殊字符的指令落盘为 UTF-8 Markdown 文件，只向 CLI 传递一句纯单行读取指令。
+ */
+function prepareSafeTaskArgument(rawTaskPrompt, customPromptDir) {
+  const trimmed = String(rawTaskPrompt || '').trim();
+  if (!trimmed) return { taskArg: '', promptFilePath: null };
+  const hasUnsafeChars = /[\r\n'"`$]/.test(trimmed) || trimmed.length > 140;
+  if (!hasUnsafeChars) {
+    return { taskArg: trimmed, promptFilePath: null };
+  }
+  const promptDir = customPromptDir
+    ? path.resolve(String(customPromptDir).trim())
+    : path.join(os.tmpdir(), 'wtm-agent-prompts');
+  fs.mkdirSync(promptDir, { recursive: true });
+  const fileName = `task-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.md`;
+  const promptFilePath = path.join(promptDir, fileName);
+  fs.writeFileSync(promptFilePath, `${trimmed}\n`, 'utf8');
+  const posixPath = promptFilePath.replace(/\\/g, '/');
+  return {
+    taskArg: `请立即读取文件 ${posixPath} 并严格按其中的全部指令执行`,
+    promptFilePath
+  };
+}
+
+/**
+ * 在 Herdr 中按需建 Space 或新开 Tab 拉起任意 Agent CLI，并自动注入首条任务指令。
+ * 完全不绑定特定 Agent 的私有协议。
+ */
+export async function launchAgentTabInHerdr({
+  folder,
+  spaceName,
+  tabName,
+  argv,
+  taskPrompt,
+  promptDir,
+  labels,
+  focus = true,
+  matchSpaceByNameOnly = false
+}) {
+  const appExecutable = resolveHerdrAppExecutable();
+  if (!appExecutable) {
+    throw new ValidationError('未找到 Herdr 客户端（herdr-app.exe），请先安装 Herdr 桌面端');
+  }
+  const resolvedFolder = path.resolve(String(folder || '').trim());
+  if (!resolvedFolder || !fs.existsSync(resolvedFolder)) {
+    throw new ValidationError(`目标工作目录不存在：${folder}`);
+  }
+  if (!Array.isArray(argv) || argv.length === 0 || !String(argv[0] || '').trim()) {
+    throw new ValidationError('缺少要启动的 Agent CLI 命令（argv）');
+  }
+
+  const hcExecutable = resolveHcExecutable();
+  const beforeAddresses = new Set(readHcTerminalList(hcExecutable).map((item) => item.address));
+  const layout = await ensureHerdrAppRunning(appExecutable);
+
+  const normalizedFolder = normalizeFolderPath(resolvedFolder);
+  const matchedSpace = (layout.spaces || []).find((spaceItem) => {
+    if (spaceItem.machine) return false;
+    if (spaceName && spaceItem.name === spaceName) return true;
+    if (!matchSpaceByNameOnly && spaceItem.folder && normalizeFolderPath(spaceItem.folder) === normalizedFolder) {
+      return true;
+    }
+    return false;
+  });
+
+  const { taskArg, promptFilePath } = prepareSafeTaskArgument(taskPrompt, promptDir);
+  const payload = {
+    folder: resolvedFolder,
+    argv: argv.map((item) => String(item)),
+    focus: Boolean(focus)
+  };
+  if (taskArg) {
+    payload.task = taskArg;
+  }
+
+  const commandName = matchedSpace ? 'tab.new' : 'space.new';
+  if (matchedSpace) {
+    payload.space = matchedSpace.id;
+    if (tabName) payload.name = String(tabName).trim();
+  } else {
+    if (spaceName) payload.name = String(spaceName).trim();
+    if (tabName) payload.tab = String(tabName).trim();
+  }
+
+  try {
+    execFileSync(appExecutable, ['do', commandName, JSON.stringify(payload)], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch (launchError) {
+    const message = String(launchError.stderr || launchError.stdout || launchError.message || '').trim();
+    throw new ValidationError(`在 Herdr 中拉起 Agent 失败（${commandName}）：${message}`);
+  }
+
+  // 尝试找到刚刚新建出来的终端地址并打标签
+  let createdTerminalAddress = null;
+  if (hcExecutable) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const afterList = readHcTerminalList(hcExecutable);
+    const createdItem = afterList.find((item) => !beforeAddresses.has(item.address));
+    if (createdItem) {
+      createdTerminalAddress = createdItem.address;
+      labelHerdrTerminalQuietly(hcExecutable, createdTerminalAddress, labels);
+    }
+  }
+
+  return {
+    launched: true,
+    commandName,
+    createdSpace: !matchedSpace,
+    spaceId: matchedSpace ? matchedSpace.id : null,
+    folder: resolvedFolder,
+    tabName: tabName || '',
+    argv: payload.argv,
+    terminalAddress: createdTerminalAddress
+  };
+}

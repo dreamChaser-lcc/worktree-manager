@@ -1,0 +1,91 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createApp } from '../src/app.js';
+import { startTestServer } from './helpers/test-server.js';
+
+let tempRootDirectory;
+let workspaceDirectory;
+let configFilePath;
+let serverInstance;
+
+async function requestJson(method, pathWithQuery, requestBody) {
+  const options = { method, headers: { 'Content-Type': 'application/json' } };
+  if (requestBody !== undefined) options.body = JSON.stringify(requestBody);
+  const response = await fetch(`${serverInstance.baseUrl}${pathWithQuery}`, options);
+  return { status: response.status, body: await response.json() };
+}
+
+beforeAll(async () => {
+  tempRootDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-commander-'));
+  workspaceDirectory = path.join(tempRootDirectory, 'flowkit-ws');
+  configFilePath = path.join(tempRootDirectory, 'flowkit-config.json');
+  fs.mkdirSync(path.join(workspaceDirectory, 'tasks', 'T-20261214-demo'), { recursive: true });
+  fs.writeFileSync(configFilePath, JSON.stringify({ workspaceDir: workspaceDirectory }), 'utf8');
+  fs.writeFileSync(
+    path.join(workspaceDirectory, 'tasks', 'T-20261214-demo', 'task.json'),
+    JSON.stringify(
+      {
+        id: 'T-20261214-demo',
+        title: '测试接力需求',
+        taskType: 'requirement',
+        phase: 'P2-plan',
+        verifyLevel: 'L2',
+        gates: { g1: false, g2: false },
+        repos: [{ name: 'demo-web', worktreePath: path.join(tempRootDirectory, 'wt', 'demo-web') }],
+        createdAt: '2026-12-14T08:00:00.000Z',
+        updatedAt: '2026-12-14T09:00:00.000Z'
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(workspaceDirectory, 'tasks', 'T-20261214-demo', 'input.md'),
+    '# 输入\n\n## 需求澄清结论\n\n- 只改列表页筛选条件\n',
+    'utf8'
+  );
+  process.env.FLOWKIT_CONFIG = configFilePath;
+  serverInstance = await startTestServer(createApp());
+});
+
+afterAll(async () => {
+  await serverInstance.close();
+  fs.rmSync(tempRootDirectory, { recursive: true, force: true });
+  delete process.env.FLOWKIT_CONFIG;
+});
+
+describe('Agent 指挥台接口', () => {
+  it('overview 返回环境状态、CLI 列表与 KPI', async () => {
+    const { status, body } = await requestJson('GET', '/api/agent-commander/overview');
+    expect(status).toBe(200);
+    expect(Array.isArray(body.agentCliList)).toBe(true);
+    expect(body.agentCliList.length).toBeGreaterThanOrEqual(4);
+    expect(body.kpi).toHaveProperty('runningTerminals');
+    expect(body.kpi).toHaveProperty('waitingGates');
+    expect(body.kpi).toHaveProperty('highTurnTerminals');
+    expect(Array.isArray(body.items)).toBe(true);
+  });
+
+  it('handoff 接口可按 taskId 或 cwd 返回精简交接摘要', async () => {
+    const byId = await requestJson('GET', '/api/agent-commander/handoff?taskId=T-20261214-demo');
+    expect(byId.status).toBe(200);
+    expect(byId.body.taskId).toBe('T-20261214-demo');
+    expect(byId.body.promptText).toContain('只改列表页筛选条件');
+
+    const wtPath = path.join(tempRootDirectory, 'wt', 'demo-web');
+    const byCwd = await requestJson(
+      'GET',
+      `/api/agent-commander/handoff?cwd=${encodeURIComponent(wtPath)}`
+    );
+    expect(byCwd.status).toBe(200);
+    expect(byCwd.body.taskId).toBe('T-20261214-demo');
+  });
+
+  it('dispatch 缺少 requirementTaskId 时返回 400', async () => {
+    const { status } = await requestJson('POST', '/api/agent-commander/dispatch', { action: 'fix' });
+    expect(status).toBe(400);
+  });
+});

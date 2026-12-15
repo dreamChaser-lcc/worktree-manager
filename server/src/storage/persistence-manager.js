@@ -434,6 +434,46 @@ export function createPersistenceManager(managerOptions = {}) {
     return getEditorCommand();
   }
 
+  /** 读取自定义 Agent CLI 列表与默认 CLI ID（未配置时返回空数组，由调用方合并内置预设） */
+  function getAgentCliSettings() {
+    const cliList = Array.isArray(settingsCache.agentCliList) ? settingsCache.agentCliList : [];
+    const defaultAgentCliId =
+      typeof settingsCache.defaultAgentCliId === 'string' ? settingsCache.defaultAgentCliId.trim() : '';
+    return { agentCliList: cliList, defaultAgentCliId };
+  }
+
+  /** 更新 Agent CLI 列表与默认项 */
+  async function changeAgentCliSettings({ agentCliList, defaultAgentCliId }) {
+    const nextSettings = { ...settingsCache };
+    if (Array.isArray(agentCliList)) {
+      const sanitizedList = agentCliList
+        .map((item, index) => ({
+          id: String(item.id || `cli-${index + 1}`).trim(),
+          label: String(item.label || item.command || '').trim(),
+          command: String(item.command || '').trim(),
+          args: Array.isArray(item.args)
+            ? item.args.map((arg) => String(arg).trim()).filter(Boolean)
+            : [],
+          builtin: Boolean(item.builtin)
+        }))
+        .filter((item) => item.id && item.command);
+      if (sanitizedList.length === 0) {
+        throw new ValidationError('至少保留一个有效的 Agent CLI 配置');
+      }
+      nextSettings.agentCliList = sanitizedList;
+    }
+    if (typeof defaultAgentCliId === 'string') {
+      nextSettings.defaultAgentCliId = defaultAgentCliId.trim();
+    }
+    settingsCache = nextSettings;
+    try {
+      await writeSettingsFile(settingsFilePath, settingsCache);
+    } catch (persistSettingError) {
+      warnStorageError('设置文件写入失败（本次 Agent CLI 修改已生效，但重启后不保留）', persistSettingError);
+    }
+    return getAgentCliSettings();
+  }
+
   /** 修改工作区文件目录：校验绝对路径且可创建，写回设置文件；失败抛 ValidationError */
   async function changeWorkspaceDirectory(newWorkspaceDirectoryPath) {
     if (
@@ -838,6 +878,8 @@ export function createPersistenceManager(managerOptions = {}) {
     changeWorkspaceLayout,
     getEditorCommand,
     changeEditorCommand,
+    getAgentCliSettings,
+    changeAgentCliSettings,
     insertJobRecord,
     updateJobRecord,
     findJobRecordById,
