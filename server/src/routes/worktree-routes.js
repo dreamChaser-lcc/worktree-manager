@@ -6,8 +6,7 @@ import { createWorktree, listWorktrees, removeWorktree, pruneWorktrees } from '.
 import { executeGitCommand } from '../core/git-executor.js';
 import {
   applySharedDependencyLink,
-  startIndependentInstall,
-  detectPackageManager
+  resolveIndependentInstallPlan
 } from '../core/dep-linker.js';
 import { copyIgnoredFiles } from '../core/ignore-file-copier.js';
 import { openDirectoryInEditor } from '../core/editor-opener.js';
@@ -117,7 +116,7 @@ function requireString(value, errorMessage) {
 }
 
 /** 创建流程主体（design D8 编排）：校验+worktree add → 依赖处理 → 复制忽略文件 → 打开编辑器 */
-async function executeCreationFlow(creationInput) {
+export async function executeCreationFlow(creationInput) {
   const {
     repoPath,
     targetPath,
@@ -191,19 +190,27 @@ async function executeCreationFlow(creationInput) {
       warningList.push(`依赖共享失败: ${dependencyError.message}`);
     }
   } else if (dependencyStrategy === 'install') {
-    const packageManagerName = detectPackageManager(repoPath) || detectPackageManager(createdInfo.path);
-    if (!packageManagerName) {
-      dependencyResult = { status: 'failed', message: '未检测到包管理器(缺少 lockfile)，无法独立安装' };
+    const installPlan = resolveIndependentInstallPlan({
+      worktreePath: createdInfo.path,
+      repoPath
+    });
+    if (!installPlan) {
+      dependencyResult = { status: 'skipped', message: '未检测到 package.json 或 lockfile，已跳过独立安装' };
       warningList.push(dependencyResult.message);
     } else {
       const { job } = startProcessJob({
         jobName: `install:${branchName}`,
-        command: packageManagerName,
-        commandArguments: ['install'],
+        command: installPlan.packageManager,
+        commandArguments: installPlan.commandArguments,
         cwd: createdInfo.path
       });
       installJobId = job.id;
-      dependencyResult = { status: 'installing', packageManager: packageManagerName };
+      dependencyResult = {
+        status: 'installing',
+        packageManager: installPlan.packageManager,
+        commandLine: installPlan.commandLine,
+        source: installPlan.source
+      };
     }
   }
 

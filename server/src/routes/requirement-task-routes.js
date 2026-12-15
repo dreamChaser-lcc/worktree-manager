@@ -6,7 +6,7 @@ import { persistenceManager } from '../storage/persistence-manager.js';
 import { generateWorkspaceFileForTask } from '../core/workspace-file-generator.js';
 import { listWorktrees, removeWorktree, createWorktree, normalizePathForComparison } from '../core/worktree-manager.js';
 import { executeGitCommand } from '../core/git-executor.js';
-import { detectPackageManager, applySharedDependencyLink } from '../core/dep-linker.js';
+import { resolveIndependentInstallPlan, applySharedDependencyLink } from '../core/dep-linker.js';
 import { copyIgnoredFiles } from '../core/ignore-file-copier.js';
 import { checkWorktreeDependencyStatus } from '../core/dependency-risk-checker.js';
 import { startProcessJob, findRunningJob } from '../jobs/job-runner.js';
@@ -294,16 +294,13 @@ export function registerRequirementTaskRoutes(router) {
       // 不存在或删除失败时按原状继续（真实目录不会被删除）
     }
 
-    let packageManagerName = detectPackageManager(targetWorktreePath);
-    let packageManagerSource = 'worktree';
-    if (!packageManagerName && matchedProjectEntry.repoPath) {
-      packageManagerName = detectPackageManager(matchedProjectEntry.repoPath);
-      packageManagerSource = packageManagerName ? 'main-repo' : packageManagerSource;
-    }
-    if (!packageManagerName) {
-      packageManagerName = 'npm';
-      packageManagerSource = 'fallback';
-    }
+    const installPlan = resolveIndependentInstallPlan({
+      worktreePath: targetWorktreePath,
+      repoPath: matchedProjectEntry.repoPath
+    });
+    const packageManagerName = installPlan?.packageManager || 'npm';
+    const packageManagerSource = installPlan?.source || 'fallback';
+    const defaultInstallArguments = installPlan?.commandArguments || ['install', '--no-package-lock'];
 
     // 自定义脚本：非空时以 shell 在 worktree 目录执行整段脚本；留空保持默认（包管理器 install）
     const customScriptText = typeof requestBody.customScript === 'string' ? requestBody.customScript.trim() : '';
@@ -313,7 +310,7 @@ export function registerRequirementTaskRoutes(router) {
         ? `install-script:${matchedProjectEntry.projectName}`
         : `install-independent:${matchedProjectEntry.projectName}`,
       command: customScriptText || packageManagerName,
-      commandArguments: customScriptText ? [] : ['install'],
+      commandArguments: customScriptText ? [] : defaultInstallArguments,
       cwd: targetWorktreePath,
       useShell: customScriptText ? true : undefined,
       metadata: { kind: 'worktree-install', taskId, worktreePath: targetWorktreePath }
@@ -324,6 +321,7 @@ export function registerRequirementTaskRoutes(router) {
       installMode,
       packageManager: packageManagerName,
       packageManagerSource,
+      commandLine: customScriptText || `${packageManagerName} ${defaultInstallArguments.join(' ')}`,
       worktreePath: targetWorktreePath,
       junctionRemoved
     };

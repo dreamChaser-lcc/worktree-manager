@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   detectPackageManager,
+  resolveIndependentInstallPlan,
   recommendDependencyStrategy,
   applySharedDependencyLink,
   startIndependentInstall
@@ -64,11 +65,59 @@ describe('detectPackageManager / recommendDependencyStrategy', () => {
     expect(detectPackageManager(probeDir)).toBe('yarn');
   });
 
-  it('无 lockfile → null → 无推荐', () => {
+  it('无 lockfile 且无 package.json → null → 无推荐', () => {
     const probeDir = path.join(fixtureRepository.parentTempDir, 'probe-none');
     fs.mkdirSync(probeDir);
     expect(detectPackageManager(probeDir)).toBeNull();
     expect(recommendDependencyStrategy(null)).toBeNull();
+    expect(resolveIndependentInstallPlan({ worktreePath: probeDir })).toBeNull();
+  });
+
+  it('无 lockfile 但 package.json 声明 packageManager → 按声明包管理器安装', () => {
+    const probeDir = path.join(fixtureRepository.parentTempDir, 'probe-pkg-field');
+    fs.mkdirSync(probeDir);
+    fs.writeFileSync(
+      path.join(probeDir, 'package.json'),
+      JSON.stringify({ name: 'demo', packageManager: 'pnpm@9.12.0' }),
+      'utf8'
+    );
+    expect(detectPackageManager(probeDir)).toBe('pnpm');
+    const plan = resolveIndependentInstallPlan({ worktreePath: probeDir });
+    expect(plan).toMatchObject({
+      packageManager: 'pnpm',
+      commandArguments: ['install'],
+      hasLockFile: false,
+      source: 'worktree:package-json-field'
+    });
+  });
+
+  it('无 lockfile 但有普通 package.json → 兜底 npm install --no-package-lock', () => {
+    const probeDir = path.join(fixtureRepository.parentTempDir, 'probe-pkg-fallback');
+    fs.mkdirSync(probeDir);
+    fs.writeFileSync(
+      path.join(probeDir, 'package.json'),
+      JSON.stringify({ name: 'legacy-app', version: '1.0.0' }),
+      'utf8'
+    );
+    expect(detectPackageManager(probeDir)).toBe('npm');
+    const plan = resolveIndependentInstallPlan({ worktreePath: probeDir });
+    expect(plan).toMatchObject({
+      packageManager: 'npm',
+      commandArguments: ['install', '--no-package-lock'],
+      hasLockFile: false,
+      source: 'worktree:package-json-fallback',
+      commandLine: 'npm install --no-package-lock'
+    });
+  });
+
+  it('有 package-lock.json → 正常 npm install（不加 --no-package-lock）', () => {
+    const plan = resolveIndependentInstallPlan({ worktreePath: fixtureRepository.repoPath });
+    expect(plan).toMatchObject({
+      packageManager: 'npm',
+      commandArguments: ['install'],
+      hasLockFile: true,
+      commandLine: 'npm install'
+    });
   });
 });
 
@@ -129,7 +178,8 @@ describe('startIndependentInstall', () => {
       'utf8'
     );
 
-    const { installProcess } = startIndependentInstall({ worktreePath, packageManagerName: 'npm' });
+    const { installProcess, commandLine } = startIndependentInstall({ worktreePath });
+    expect(commandLine).toBe('npm install --no-package-lock');
 
     const exitCode = await new Promise((resolve, reject) => {
       installProcess.on('error', reject);
@@ -141,6 +191,7 @@ describe('startIndependentInstall', () => {
       'utf8'
     );
     expect(installedPackageManifest).toContain('local-demo-lib');
+    expect(fs.existsSync(path.join(worktreePath, 'package-lock.json'))).toBe(false);
   }, 60_000);
 
   it('未检测到包管理器时拒绝', async () => {
