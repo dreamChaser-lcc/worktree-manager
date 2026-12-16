@@ -33,6 +33,19 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
   const [newCliArgsText, setNewCliArgsText] = useState('');
   const [agentCliSaveState, setAgentCliSaveState] = useState(null);
   const [savingAgentCli, setSavingAgentCli] = useState(false);
+  const [flowkitRoleList, setFlowkitRoleList] = useState([
+    { id: 'flowkit-analyst', label: 'flowkit-analyst（调研与技术方案）', hint: '只读查源码/接口/Figma 并起草完整技术方案，适合强推理模型' },
+    { id: 'flowkit-implementer', label: 'flowkit-implementer（代码实现与修复）', hint: '按确认方案写代码与修阻断项，适合主力编码模型' },
+    { id: 'flowkit-reviewer', label: 'flowkit-reviewer（静态代码盲审）', hint: '独立只读 Code Review，可配异构推理模型交叉挑错' },
+    { id: 'flowkit-tester', label: 'flowkit-tester（测试用例与自测卡片）', hint: '生成用例与 self-test.json 及按需浏览器验收，可配快速轻量模型' }
+  ]);
+  const [flowkitAgentModels, setFlowkitAgentModels] = useState({});
+  const [savedFlowkitAgentModels, setSavedFlowkitAgentModels] = useState({});
+  const [flowkitAvailableModels, setFlowkitAvailableModels] = useState([]);
+  const [flowkitCustomModeMap, setFlowkitCustomModeMap] = useState({});
+  const [flowkitAgentsDir, setFlowkitAgentsDir] = useState('');
+  const [savingFlowkitModels, setSavingFlowkitModels] = useState(false);
+  const [flowkitModelsSaveState, setFlowkitModelsSaveState] = useState(null);
   const [savingData, setSavingData] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
   const [savingWorkspace, setSavingWorkspace] = useState(false);
@@ -55,6 +68,27 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
         setInputEditorCommand(settingsData.editorCommand || '');
         setAgentCliList(Array.isArray(settingsData.agentCliList) ? settingsData.agentCliList : []);
         setDefaultAgentCliId(settingsData.defaultAgentCliId || '');
+        if (settingsData.flowkitAgentModels) {
+          if (Array.isArray(settingsData.flowkitAgentModels.roles) && settingsData.flowkitAgentModels.roles.length > 0) {
+            setFlowkitRoleList(settingsData.flowkitAgentModels.roles);
+          }
+          const loadedModels = settingsData.flowkitAgentModels.models || {};
+          const detectedOptions = Array.isArray(settingsData.flowkitAgentModels.availableModels)
+            ? settingsData.flowkitAgentModels.availableModels
+            : [];
+          const knownSet = new Set(detectedOptions.map((opt) => opt.value));
+          const initialCustomMap = {};
+          for (const [roleId, modelVal] of Object.entries(loadedModels)) {
+            if (modelVal && !knownSet.has(modelVal)) {
+              initialCustomMap[roleId] = true;
+            }
+          }
+          setFlowkitAvailableModels(detectedOptions);
+          setFlowkitCustomModeMap(initialCustomMap);
+          setFlowkitAgentModels(loadedModels);
+          setSavedFlowkitAgentModels(loadedModels);
+          setFlowkitAgentsDir(settingsData.flowkitAgentModels.agentsDir || '');
+        }
       })
       .catch((loadError) => {
         setDataSaveState({ type: 'error', text: `读取设置失败: ${loadError.message}` });
@@ -238,13 +272,14 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
   const hasEditorCommandChanged = inputEditorCommand.trim() !== currentEditorCommand;
 
   return (
-    <div>
-      <header className="page-header">
+    <div className="settings-panel">
+      <header className="page-header settings-panel-header">
         <h2 className="page-title">设置</h2>
-        <p className="page-subtitle">项目存放目录、工作区文件目录与主题偏好</p>
+        <p className="page-subtitle">存储目录、编辑器、Agent CLI 与 flowkit 子角色本机模型偏好</p>
       </header>
-      <div className="form-row">
-        <label className="form-label">当前数据目录</label>
+      <div className="settings-scroll-body">
+        <div className="form-row">
+          <label className="form-label">当前数据目录</label>
         <div className="settings-current-path">{currentDataDirectory || '（未初始化）'}</div>
         <div className="form-hint">
           任务记录、创建历史、最近主仓库与安装日志均保存在该目录下。修改后立即生效；历史数据保留在原目录，不会自动迁移。
@@ -533,6 +568,151 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
             {agentCliSaveState.text}
           </div>
         ) : null}
+      </div>
+
+      <div className="section-block">
+        <div className="form-row">
+          <label className="form-label">flowkit 子角色模型覆盖（可选 · 仅写本机配置，不改仓库源码）</label>
+          <div className="form-hint">
+            默认全部留空即可（自动跟随你当前终端主会话所选模型，跨 CLI 最稳）。如需固定某个子角色使用指定模型（例如异构模型交叉 Code Review 或轻量模型写测试文档），填入对应模型 ID 保存即可；配置仅写入本机{' '}
+            <code>~/.flowkit/config.json</code> 与 <code>{flowkitAgentsDir || '~/.codebuddy/agents'}</code>，重跑{' '}
+            <code>install.mjs</code> 升级时也会自动保留。
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '12px', marginTop: '10px' }}>
+            {flowkitRoleList.map((roleItem) => {
+              const currentModelVal = flowkitAgentModels[roleItem.id] || '';
+              const isKnownOption = flowkitAvailableModels.some((opt) => opt.value === currentModelVal);
+              const isCustomInput =
+                Boolean(flowkitCustomModeMap[roleItem.id]) || (Boolean(currentModelVal) && !isKnownOption);
+              const selectValue = isCustomInput ? '__custom__' : currentModelVal;
+              const selectOptions = [
+                { value: '', label: '自动跟随主会话模型（推荐默认）' },
+                ...flowkitAvailableModels,
+                { value: '__custom__', label: '自定义输入其他模型 ID...' }
+              ];
+
+              return (
+                <div
+                  key={roleItem.id}
+                  style={{
+                    border: '1px solid var(--border-color, #e5e7eb)',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                    background: 'var(--surface-subtle, #fafafa)'
+                  }}
+                >
+                  <label className="form-label" htmlFor={`fk-model-${roleItem.id}`} style={{ marginBottom: '4px' }}>
+                    {roleItem.label}
+                  </label>
+                  <SearchableSelect
+                    id={`fk-model-${roleItem.id}`}
+                    value={selectValue}
+                    options={selectOptions}
+                    placeholder="自动跟随主会话模型（推荐默认）"
+                    filterPlaceholder="输入搜索模型..."
+                    emptyText="无匹配模型，可选底部「自定义输入」"
+                    onChange={(selectedVal) => {
+                      if (selectedVal === '__custom__') {
+                        setFlowkitCustomModeMap((prev) => ({ ...prev, [roleItem.id]: true }));
+                        if (isKnownOption) {
+                          setFlowkitAgentModels((prev) => ({ ...prev, [roleItem.id]: '' }));
+                        }
+                      } else {
+                        setFlowkitCustomModeMap((prev) => ({ ...prev, [roleItem.id]: false }));
+                        setFlowkitAgentModels((prev) => ({ ...prev, [roleItem.id]: selectedVal }));
+                      }
+                    }}
+                  />
+                  {isCustomInput ? (
+                    <input
+                      type="text"
+                      className="form-input"
+                      style={{ marginTop: '6px' }}
+                      placeholder="输入模型 ID，例如 deepseek-v4-pro"
+                      value={currentModelVal}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFlowkitAgentModels((prev) => ({ ...prev, [roleItem.id]: val }));
+                      }}
+                    />
+                  ) : null}
+                  <div className="form-hint" style={{ marginTop: '4px' }}>
+                    {roleItem.hint}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="button-primary"
+            disabled={
+              savingFlowkitModels ||
+              flowkitRoleList.every(
+                (roleItem) =>
+                  (flowkitAgentModels[roleItem.id] || '').trim() ===
+                  (savedFlowkitAgentModels[roleItem.id] || '').trim()
+              )
+            }
+            onClick={async () => {
+              setSavingFlowkitModels(true);
+              setFlowkitModelsSaveState(null);
+              try {
+                const payloadModels = {};
+                for (const roleItem of flowkitRoleList) {
+                  payloadModels[roleItem.id] = (flowkitAgentModels[roleItem.id] || '').trim();
+                }
+                const saved = await updateSettings({ flowkitAgentModels: payloadModels });
+                const nextModels = saved.flowkitAgentModels?.models || payloadModels;
+                if (Array.isArray(saved.flowkitAgentModels?.availableModels)) {
+                  setFlowkitAvailableModels(saved.flowkitAgentModels.availableModels);
+                }
+                setFlowkitAgentModels(nextModels);
+                setSavedFlowkitAgentModels(nextModels);
+                setFlowkitModelsSaveState({
+                  type: 'success',
+                  text: saved.notice || 'flowkit 子角色本机模型配置已保存。'
+                });
+              } catch (err) {
+                setFlowkitModelsSaveState({ type: 'error', text: err.message });
+              } finally {
+                setSavingFlowkitModels(false);
+              }
+            }}
+          >
+            {savingFlowkitModels ? '保存中...' : '保存子角色模型配置'}
+          </button>
+
+          <button
+            type="button"
+            className="button-secondary"
+            disabled={
+              savingFlowkitModels ||
+              flowkitRoleList.every((roleItem) => !(flowkitAgentModels[roleItem.id] || '').trim())
+            }
+            onClick={() => {
+              const cleared = {};
+              for (const roleItem of flowkitRoleList) {
+                cleared[roleItem.id] = '';
+              }
+              setFlowkitAgentModels(cleared);
+              setFlowkitCustomModeMap({});
+            }}
+          >
+            全部清空（恢复跟随主会话）
+          </button>
+        </div>
+
+        {flowkitModelsSaveState ? (
+          <div className={flowkitModelsSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
+            {flowkitModelsSaveState.text}
+          </div>
+        ) : null}
+      </div>
       </div>
     </div>
   );

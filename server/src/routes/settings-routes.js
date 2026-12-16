@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { persistenceManager } from '../storage/persistence-manager.js';
 import { ValidationError } from '../core/errors.js';
 import { buildAgentCliListWithAvailability } from '../core/herdr-agent-runner.js';
+import { readFlowkitAgentModels, saveFlowkitAgentModels } from '../core/flowkit-agent-models.js';
 
 /**
  * 常见编辑器 CLI 候选清单（label 用于界面展示）。
@@ -67,7 +68,8 @@ export function registerSettingsRoutes(router) {
       workspaceLayoutEnabled: persistenceManager.getWorkspaceLayoutEnabled(),
       editorCommand: persistenceManager.getEditorCommand(),
       agentCliList,
-      defaultAgentCliId
+      defaultAgentCliId,
+      flowkitAgentModels: readFlowkitAgentModels()
     };
   });
 
@@ -87,6 +89,8 @@ export function registerSettingsRoutes(router) {
       typeof requestData.workspaceLayoutEnabled === 'boolean' ? requestData.workspaceLayoutEnabled : null;
     const hasAgentCliUpdate =
       Array.isArray(requestData.agentCliList) || typeof requestData.defaultAgentCliId === 'string';
+    const hasFlowkitAgentModelsUpdate =
+      requestData.flowkitAgentModels && typeof requestData.flowkitAgentModels === 'object';
     if (
       !dataDirectoryInput &&
       !dataLocationModeInput &&
@@ -94,7 +98,8 @@ export function registerSettingsRoutes(router) {
       !workspaceDirectoryInput &&
       !editorCommandInput &&
       workspaceLayoutEnabled === null &&
-      !hasAgentCliUpdate
+      !hasAgentCliUpdate &&
+      !hasFlowkitAgentModelsUpdate
     ) {
       throw new ValidationError('缺少可修改的设置项');
     }
@@ -124,6 +129,9 @@ export function registerSettingsRoutes(router) {
           agentCliList: requestData.agentCliList,
           defaultAgentCliId: requestData.defaultAgentCliId
         });
+      }
+      if (hasFlowkitAgentModelsUpdate) {
+        saveFlowkitAgentModels(requestData.flowkitAgentModels);
       }
     } catch (changeError) {
       if (changeError instanceof ValidationError) {
@@ -160,6 +168,9 @@ export function registerSettingsRoutes(router) {
     if (hasAgentCliUpdate) {
       noticeList.push('Agent CLI 配置已保存并生效。');
     }
+    if (hasFlowkitAgentModelsUpdate) {
+      noticeList.push('flowkit 子角色本机模型配置已保存并同步到 ~/.codebuddy/agents/（未改动仓库源码）。');
+    }
     const updatedAgentCliSettings = persistenceManager.getAgentCliSettings();
     const updatedAgentCliList = buildAgentCliListWithAvailability(updatedAgentCliSettings.agentCliList);
     context.body = {
@@ -172,6 +183,7 @@ export function registerSettingsRoutes(router) {
       editorCommand: persistenceManager.getEditorCommand(),
       agentCliList: updatedAgentCliList,
       defaultAgentCliId: updatedAgentCliSettings.defaultAgentCliId,
+      flowkitAgentModels: readFlowkitAgentModels(),
       notice: noticeList.join(' ')
     };
   });

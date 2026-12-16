@@ -42,8 +42,8 @@ const deployFlowkitOnly = flagSet.has('--deploy-flowkit-only');
 
 const flowkitPluginSourceDirectory = path.join(aiToolsDirectory, 'flowkit');
 const flowkitSkillSourceDirectory = path.join(aiToolsDirectory, 'flowkit', 'skills');
-const flowkitSkillNameList = ['flowkit', 'fk-start', 'fk-fix', 'fk-status', 'fk-next', 'fk-done', 'fk-handoff'];
-const flowkitAgentNameList = ['flowkit-analyst', 'flowkit-implementer', 'flowkit-reviewer'];
+const flowkitSkillNameList = ['flowkit', 'fk-start', 'fk-fix', 'fk-test', 'fk-status', 'fk-next', 'fk-done', 'fk-handoff'];
+const flowkitAgentNameList = ['flowkit-analyst', 'flowkit-implementer', 'flowkit-reviewer', 'flowkit-tester'];
 /** skill 和角色文件里引用插件目录的变量，部署时替换成实际的副本目录 */
 const flowkitPluginRootToken = '${CLAUDE_PLUGIN_ROOT}';
 
@@ -164,15 +164,33 @@ function installMcpDependencies() {
   }
 }
 
-/** 把 skill / 角色文件里的插件目录变量替换成已部署的 flowkit 目录后写出 */
-function writeMarkdownWithResolvedRoot(sourceFilePath, targetFilePath) {
-  const fileContent = readFileSync(sourceFilePath, 'utf8');
+/** 把 skill / 角色文件里的插件目录变量替换成已部署的 flowkit 目录后写出（可选注入本机配置的 model 字段） */
+function writeMarkdownWithResolvedRoot(sourceFilePath, targetFilePath, modelOverride = '') {
+  let fileContent = readFileSync(sourceFilePath, 'utf8').replaceAll(flowkitPluginRootToken, flowkitRuntimeDirectory);
+  const cleanModel = typeof modelOverride === 'string' ? modelOverride.replace(/[\r\n]/g, '').trim() : '';
+  if (cleanModel) {
+    const fmMatch = fileContent.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/);
+    if (fmMatch) {
+      const eol = fileContent.includes('\r\n') ? '\r\n' : '\n';
+      const lines = fmMatch[1].split(/\r?\n/).filter((line) => !/^model\s*:/.test(line));
+      lines.push(`model: ${cleanModel}`);
+      fileContent = `---${eol}${lines.join(eol)}${eol}---${fmMatch[2]}${fileContent.slice(fmMatch[0].length)}`;
+    }
+  }
   mkdirSync(path.dirname(targetFilePath), { recursive: true });
-  writeFileSync(
-    targetFilePath,
-    fileContent.replaceAll(flowkitPluginRootToken, flowkitRuntimeDirectory),
-    'utf8'
-  );
+  writeFileSync(targetFilePath, fileContent, 'utf8');
+}
+
+/** 读取本机 ~/.flowkit/config.json 中用户可选配置的四角色模型映射，保证升级重部署时不丢配置 */
+function readLocalFlowkitAgentModelMap() {
+  const flowkitConfigPath = process.env.FLOWKIT_CONFIG || path.join(os.homedir(), '.flowkit', 'config.json');
+  if (!existsSync(flowkitConfigPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(flowkitConfigPath, 'utf8'));
+    return parsed && typeof parsed.agentModels === 'object' && parsed.agentModels !== null ? parsed.agentModels : {};
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -228,6 +246,7 @@ function deployFlowkitPlugin() {
     console.log(`✓ skill ${skillName} → ${targetDirectory}`);
   }
 
+  const localAgentModelMap = readLocalFlowkitAgentModelMap();
   for (const agentName of flowkitAgentNameList) {
     const sourceFilePath = path.join(flowkitPluginSourceDirectory, 'agents', `${agentName}.md`);
     if (!existsSync(sourceFilePath)) {
@@ -236,8 +255,11 @@ function deployFlowkitPlugin() {
       continue;
     }
     const targetFilePath = path.join(flowkitAgentTargetDirectory, `${agentName}.md`);
-    writeMarkdownWithResolvedRoot(sourceFilePath, targetFilePath);
-    console.log(`✓ 角色 ${agentName} → ${targetFilePath}`);
+    const configuredModel = typeof localAgentModelMap[agentName] === 'string' ? localAgentModelMap[agentName].trim() : '';
+    writeMarkdownWithResolvedRoot(sourceFilePath, targetFilePath, configuredModel);
+    console.log(
+      `✓ 角色 ${agentName} → ${targetFilePath}${configuredModel ? ` (本机绑定模型: ${configuredModel})` : ' (跟随主会话模型)'}`
+    );
   }
 
   if (!process.exitCode) {

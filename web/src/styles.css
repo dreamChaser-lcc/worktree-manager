@@ -780,6 +780,29 @@
   margin-top: 8px;
 }
 
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 64px);
+  max-height: calc(100vh - 64px);
+  overflow: hidden;
+}
+
+.settings-panel-header {
+  flex-shrink: 0;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.settings-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 10px;
+  padding-bottom: 220px;
+}
+
 .settings-current-path {
   font-size: var(--font-size-sm);
   color: var(--color-text);
