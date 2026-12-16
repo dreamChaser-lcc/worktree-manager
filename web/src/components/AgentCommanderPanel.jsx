@@ -79,10 +79,21 @@ function previewLaunchCommand(cliItem, permissionMode, continueLastSession = fal
 }
 
 /**
- * 从终端输出尾部解析真实上下文大小（如 45k/200k、context 32% 等）；
- * 若终端尚未打印 token 指标，则按对话轮数估算占用比例，确保窗口内始终直观可见上下文大小。
+ * 综合计算终端上下文占用：
+ * 1) 优先使用后端从实时会话 JSONL（~/.codebuddy / ~/.claude）读取的精确 token 与轮数；
+ * 2) 若当前 CLI 无本地会话 JSONL，则尝试从终端输出尾部解析 token/百分比；
+ * 3) 最后回退到对话轮数估算（结合 hc turn 与屏幕内 "✔ Worked for" 次数，避免误显 0 轮）。
  */
-function parseTerminalContextUsage(outputText, turnCount) {
+function parseTerminalContextUsage(outputText, turnCount, sessionContext) {
+  if (sessionContext && (sessionContext.usedTokens > 0 || sessionContext.turns > 0)) {
+    return {
+      source: sessionContext.source || 'session-jsonl',
+      percent: Number(sessionContext.percent || 0),
+      label: sessionContext.label || `上下文（${sessionContext.turns || 0} 轮）`,
+      level: sessionContext.level || 'normal',
+      model: sessionContext.model || ''
+    };
+  }
   const tailText = String(outputText || '').slice(-1800);
   // 匹配形如 "45.2k / 200k" 或 "120K/400K" 或 "45000 / 200000 tokens"
   const ratioMatch = tailText.match(/(\d+(?:\.\d+)?)\s*([kKmM])?\s*\/\s*(\d+(?:\.\d+)?)\s*([kKmM])?(?:\s*(?:tokens?|ctx|context))?/);
@@ -120,13 +131,15 @@ function parseTerminalContextUsage(outputText, turnCount) {
       level: pct >= 85 ? 'danger' : pct >= 60 ? 'warning' : 'normal'
     };
   }
-  // 回退：按对话轮数估算（约 28 轮满窗）
-  const turns = Math.max(0, Number(turnCount || 0));
+  // 回退：结合 hc turn 与终端屏幕里的 "✔ Worked for" 次数估算轮数
+  const workedMatches = String(outputText || '').match(/✔\s*Worked for\s+\d+/g);
+  const screenTurns = workedMatches ? workedMatches.length : 0;
+  const turns = Math.max(0, Number(turnCount || 0), screenTurns);
   const estimatedPct = Math.min(100, Math.round((turns / 28) * 100));
   return {
     source: 'turns',
     percent: estimatedPct,
-    label: `上下文（约 ${estimatedPct}% · ${turns} 轮）`,
+    label: turns > 0 ? `上下文（约 ${estimatedPct}% · ${turns} 轮）` : '上下文（等待首轮回复）',
     level: turns >= 25 ? 'danger' : turns >= 15 ? 'warning' : 'normal'
   };
 }
@@ -155,12 +168,15 @@ export function AgentCommanderPanel({
   const [overview, setOverview] = useState(() => initialOverview || null);
   const [overviewError, setOverviewError] = useState(null);
   const [lifecycleTab, setLifecycleTab] = useState('开发中');
+  // 顶部 KPI 胶囊快捷筛选：'' = 不限 | 'gate' = 仅看有待确认 Gate | 'active' = 仅看有活跃终端
+  const [quickFilter, setQuickFilter] = useState('');
   const [keyword, setKeyword] = useState('');
   const [selectedReqId, setSelectedReqId] = useState(() => initialOverview?.items?.[0]?.id || '');
   // 单需求内联子 Tab：terminal | docs | worktrees
   const [activeSubTab, setActiveSubTab] = useState('terminal');
   const [selectedTerminalAddress, setSelectedTerminalAddress] = useState('');
   const [terminalOutput, setTerminalOutput] = useState('');
+  const [liveSessionContext, setLiveSessionContext] = useState(null);
   const [autoRefreshTerminal, setAutoRefreshTerminal] = useState(true);
   const terminalOutputRef = useRef(null);
   const [quickSendText, setQuickSendText] = useState('');
@@ -285,6 +301,8 @@ export function AgentCommanderPanel({
     const list = overview?.items || [];
     const q = keyword.trim().toLowerCase();
     return list.filter((item) => {
+      if (quickFilter === 'gate' && !item.flowkit?.gateWaiting) return false;
+      if (quickFilter === 'active' && (!item.terminals || item.terminals.length === 0)) return false;
       const stage = item.lifecycle || item.stageTag || '待开发';
       const lifecycleMatched = lifecycleTab === '全部' || stage === lifecycleTab;
       if (!lifecycleMatched) return false;
@@ -295,7 +313,29 @@ export function AgentCommanderPanel({
         (item.flowkit?.taskId || '').toLowerCase().includes(q)
       );
     });
-  }, [overview, lifecycleTab, keyword]);
+  }, [overview, lifecycleTab, quickFilter, keyword]);
+
+  /** 切换顶部 KPI 胶囊快捷筛选：点击自动切回工作台并选中第一条匹配需求，再点一次取消 */
+  function handleToggleQuickFilter(nextFilter) {
+    if (quickFilter === nextFilter) {
+      setQuickFilter('');
+      return;
+    }
+    setWorkspaceMode('tasks');
+    setQuickFilter(nextFilter);
+    setLifecycleTab('全部');
+    setKeyword('');
+    const list = overview?.items || [];
+    const firstMatched = list.find((item) =>
+      nextFilter === 'gate'
+        ? Boolean(item.flowkit?.gateWaiting)
+        : Boolean(item.terminals && item.terminals.length > 0)
+    );
+    if (firstMatched) {
+      setSelectedReqId(firstMatched.id);
+      setActiveSubTab('terminal');
+    }
+  }
 
   const selectedItem = useMemo(
     () => filteredItems.find((item) => item.id === selectedReqId) || filteredItems[0] || null,
@@ -315,6 +355,7 @@ export function AgentCommanderPanel({
       return;
     }
     setWorkspaceMode('tasks');
+    setQuickFilter('');
     if (requestedSelection.subTab) {
       setActiveSubTab(requestedSelection.subTab);
     }
@@ -356,6 +397,7 @@ export function AgentCommanderPanel({
   async function loadTerminalOutput(address, { silent = false } = {}) {
     if (!address) {
       setTerminalOutput('');
+      setLiveSessionContext(null);
       return;
     }
     const runner = async () => {
@@ -365,6 +407,9 @@ export function AgentCommanderPanel({
           const next = res.output || '';
           return prev === next ? prev : next;
         });
+        if (res.sessionContext !== undefined) {
+          setLiveSessionContext(res.sessionContext || null);
+        }
       } catch (err) {
         if (!silent) toast.error(`读取终端输出失败：${err.message}`);
       }
@@ -380,8 +425,10 @@ export function AgentCommanderPanel({
     const addr = activeTerminal?.address;
     if (!addr) {
       setTerminalOutput('');
+      setLiveSessionContext(null);
       return undefined;
     }
+    setLiveSessionContext(activeTerminal?.sessionContext || null);
     loadTerminalOutput(addr);
     if (!autoRefreshTerminal) return undefined;
     const pollTimer = window.setInterval(() => {
@@ -398,8 +445,15 @@ export function AgentCommanderPanel({
   }, [terminalOutput]);
 
   const contextUsage = useMemo(
-    () => (activeTerminal ? parseTerminalContextUsage(terminalOutput, activeTerminal.turn) : null),
-    [terminalOutput, activeTerminal]
+    () =>
+      activeTerminal
+        ? parseTerminalContextUsage(
+            terminalOutput,
+            activeTerminal.turn,
+            liveSessionContext || activeTerminal.sessionContext
+          )
+        : null,
+    [terminalOutput, activeTerminal, liveSessionContext]
   );
 
   function openDispatch(action) {
@@ -808,18 +862,34 @@ export function AgentCommanderPanel({
                 <span className={overview.environment?.herdrAppRunning ? 'agent-dot agent-dot-live' : 'agent-dot'} />
                 Herdr {overview.environment?.herdrAppRunning ? '运行中' : overview.environment?.herdrAppInstalled ? '未启动' : '未安装'}
               </span>
-              <span className="agent-kpi-chip">
-                <strong>{overview.kpi?.runningTerminals || 0}</strong> 活跃终端
-              </span>
-              <span
+              <button
+                type="button"
                 className={
-                  (overview.kpi?.waitingGates || 0) > 0
-                    ? 'agent-kpi-chip agent-kpi-chip-warning'
-                    : 'agent-kpi-chip'
+                  quickFilter === 'active'
+                    ? 'agent-kpi-chip agent-kpi-btn agent-kpi-btn-active'
+                    : 'agent-kpi-chip agent-kpi-btn'
                 }
+                aria-pressed={quickFilter === 'active'}
+                onClick={() => handleToggleQuickFilter('active')}
+                title="点击筛选仅看当前有活跃终端的需求任务（不含无关项目与需求管家），再次点击取消"
+              >
+                <strong>{overview.kpi?.runningTerminals || 0}</strong> 活跃终端
+              </button>
+              <button
+                type="button"
+                className={
+                  quickFilter === 'gate'
+                    ? 'agent-kpi-chip agent-kpi-btn agent-kpi-chip-warning agent-kpi-btn-active-warn'
+                    : (overview.kpi?.waitingGates || 0) > 0
+                      ? 'agent-kpi-chip agent-kpi-btn agent-kpi-chip-warning'
+                      : 'agent-kpi-chip agent-kpi-btn'
+                }
+                aria-pressed={quickFilter === 'gate'}
+                onClick={() => handleToggleQuickFilter('gate')}
+                title="点击筛选仅看正等待你确认 Gate 的需求任务，再次点击取消"
               >
                 <strong>{overview.kpi?.waitingGates || 0}</strong> 待确认 Gate
-              </span>
+              </button>
               {(overview.kpi?.highTurnTerminals || 0) > 0 ? (
                 <span className="agent-kpi-chip agent-kpi-chip-danger">
                   <strong>{overview.kpi.highTurnTerminals}</strong> 高轮数
@@ -1205,6 +1275,20 @@ export function AgentCommanderPanel({
               );
             })}
           </div>
+          {quickFilter ? (
+            <div className="agent-quick-filter-banner">
+              <span>
+                {quickFilter === 'gate' ? '🔔 仅看：待确认 Gate' : '💻 仅看：有活跃终端'}（{filteredItems.length}）
+              </span>
+              <button
+                type="button"
+                className="agent-quick-filter-clear"
+                onClick={() => setQuickFilter('')}
+              >
+                清除 ×
+              </button>
+            </div>
+          ) : null}
           <input
             type="text"
             className="form-input"

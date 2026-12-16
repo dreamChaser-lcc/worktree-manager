@@ -28,6 +28,15 @@ import {
 
 const OVERVIEW_CACHE_KEY = 'wtm_commander_overview_v1';
 
+// 多栏与宽表类页面取消 1440px 上限铺满视口；单栏表单页（设置 / 创建 Worktree）保留舒适最大宽度
+const WIDE_LAYOUT_TAB_SET = new Set([
+  'agent-commander',
+  'requirements',
+  'requirement-docs',
+  'manage',
+  'codebuddy'
+]);
+
 function readCachedOverview() {
   try {
     const raw = window.sessionStorage.getItem(OVERVIEW_CACHE_KEY);
@@ -175,7 +184,7 @@ export function App() {
       <div className="app-content">
         {/* 侧栏承载品牌，主内容区保留页面主标题，避免无 h1 */}
         <h1 className="app-visually-hidden">Worktree 管理器</h1>
-        <main className="app-main">
+        <main className={WIDE_LAYOUT_TAB_SET.has(activeTab) ? 'app-main app-main-wide' : 'app-main'}>
           {activeTab === 'create' ? (
             <CreateWorktreeForm
               repoPath={repoPath}
