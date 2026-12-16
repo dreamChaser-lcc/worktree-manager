@@ -24,6 +24,10 @@ import {
   sendTextToHerdrTerminal
 } from '../core/herdr-agent-runner.js';
 import { NotFoundError, ValidationError } from '../core/errors.js';
+import { readSessionContextForCwd } from '../core/agent-session-context.js';
+
+// 缓存终端地址 -> cwd，方便每 2.5 秒拉取终端输出时零开销同步读取会话真实上下文 token
+const terminalCwdCache = new Map();
 
 const routeDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repoRootDirectory = path.resolve(routeDirectory, '../../..');
@@ -212,15 +216,26 @@ function matchTerminalsForRequirement(allTerminals, requirementRecord, workspace
       return false;
     })
     .map((terminalItem) => {
-      const turnCount = Number(terminalItem.turn || 0);
-      const contextWarningLevel =
-        turnCount >= TURN_DANGER_THRESHOLD
+      const sessionContext = readSessionContextForCwd(terminalItem.cwd);
+      const effectiveTurn = Math.max(
+        Number(terminalItem.turn || 0),
+        Number(sessionContext?.turns || 0)
+      );
+      let contextWarningLevel =
+        effectiveTurn >= TURN_DANGER_THRESHOLD
           ? 'danger'
-          : turnCount >= TURN_WARNING_THRESHOLD
+          : effectiveTurn >= TURN_WARNING_THRESHOLD
             ? 'warning'
             : 'normal';
+      if (sessionContext?.level === 'danger') {
+        contextWarningLevel = 'danger';
+      } else if (sessionContext?.level === 'warning' && contextWarningLevel === 'normal') {
+        contextWarningLevel = 'warning';
+      }
       return {
         ...terminalItem,
+        turn: effectiveTurn,
+        sessionContext,
         contextWarningLevel
       };
     });
@@ -515,6 +530,12 @@ export function registerAgentCommanderRoutes(router) {
     const activeRequirementList = (requirementResult.records || []).filter((item) => !item.deletedAt);
     const flowkitTaskList = readAllFlowkitTaskSummaries();
 
+    for (const term of environment.terminals || []) {
+      if (term.address && term.cwd) {
+        terminalCwdCache.set(term.address, term.cwd);
+      }
+    }
+
     const items = activeRequirementList.map((requirementRecord) => {
       const { workspaceRoot, defaultFolder, directoryOptions } = resolveRequirementDirectoryOptions(requirementRecord);
       const matchedFlowkit = matchFlowkitForRequirement(flowkitTaskList, requirementRecord, workspaceRoot);
@@ -570,10 +591,29 @@ export function registerAgentCommanderRoutes(router) {
 
     const knownProjects = await collectKnownProjects(activeRequirementList);
 
+    // 仅统计关联到平台需求任务的唯一活跃终端（排除本机其他无关项目与需求管家终端）
+    const requirementTerminalAddrSet = new Set();
+    for (const item of items) {
+      for (const term of item.terminals || []) {
+        if (term.address) requirementTerminalAddrSet.add(term.address);
+      }
+    }
+
     const kpi = {
-      runningTerminals: environment.terminals.length,
+      runningTerminals: requirementTerminalAddrSet.size,
+      totalHerdrTerminals: environment.terminals.length,
       waitingGates: items.filter((item) => Boolean(item.flowkit?.gateWaiting)).length,
-      highTurnTerminals: environment.terminals.filter((item) => Number(item.turn || 0) >= TURN_WARNING_THRESHOLD).length
+      highTurnTerminals: items.reduce(
+        (count, item) =>
+          count +
+          (item.terminals || []).filter(
+            (term) =>
+              term.contextWarningLevel === 'warning' ||
+              term.contextWarningLevel === 'danger' ||
+              Number(term.turn || 0) >= TURN_WARNING_THRESHOLD
+          ).length,
+        0
+      )
     };
 
     context.body = {
@@ -1079,8 +1119,13 @@ export function registerAgentCommanderRoutes(router) {
   });
 
   router.get('/api/agent-commander/terminal/:address/output', async (context) => {
-    const output = readHerdrTerminalOutput(context.params.address);
-    context.body = { address: context.params.address, output };
+    const address = context.params.address;
+    const output = readHerdrTerminalOutput(address);
+    const cachedCwd = terminalCwdCache.get(address) || '';
+    const sessionContext = cachedCwd
+      ? readSessionContextForCwd(cachedCwd, { terminalOutput: output })
+      : null;
+    context.body = { address, output, sessionContext };
   });
 
   router.post('/api/agent-commander/terminal/:address/send', async (context) => {
