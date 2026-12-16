@@ -2,19 +2,22 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   dispatchAgentTask,
   fetchAgentCommanderOverview,
-  fetchFlowkitFile,
   fetchFlowkitHandoff,
   fetchHerdrTerminalOutput,
   interruptHerdrTerminal,
   killHerdrTerminal,
   launchRequirementSteward,
   linkFlowkitTaskToRequirement,
+  openDirectoryInEditor,
   openInHerdrApp,
-  sendHerdrTerminalMessage
+  sendHerdrTerminalMessage,
+  setRequirementLifecycle
 } from '../api/client.js';
 import { usePendingActions } from '../utils/usePendingActions.js';
-import { FlowkitSelfTestCard } from './FlowkitSelfTestCard.jsx';
 import { DirectoryPicker } from './DirectoryPicker.jsx';
+import { FlowkitTaskDocViewer } from './FlowkitTaskDocViewer.jsx';
+import { RequirementWorktreeTab } from './RequirementWorktreeTab.jsx';
+import { RequirementTaskForm } from './RequirementTaskForm.jsx';
 
 async function copyText(textValue) {
   const text = String(textValue || '');
@@ -134,27 +137,35 @@ const DISPATCH_ACTION_META = {
 };
 
 /**
- * Agent 指挥台（方案 B）：
- * 顶部 KPI + 需求管家入口；左侧按待确认/预警优先排序的需求列表；
- * 右侧双栏：Herdr 通用 Agent 终端控制台 + flowkit 自测与交接视图。
+ * Agent 聚变工作台（方案 A）：
+ * 左侧需求状态筛选与需求列表；右侧单需求固定顶栏 + 3 个内联子 Tab
+ * （💻 Agent 终端 / 📄 需求文档与自测 / 🌿 Worktree 与依赖），并内置「🤖 需求管家」与表单建需求入口。
  */
-export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
+export function AgentCommanderPanel({
+  onNavigateTab,
+  initialBrowsePath,
+  workspaceDirectory,
+  workspaceLayoutEnabled,
+  requestedSelection,
+  onOverviewUpdate
+}) {
   const [overview, setOverview] = useState(null);
   const [overviewError, setOverviewError] = useState(null);
   const [lifecycleTab, setLifecycleTab] = useState('开发中');
   const [keyword, setKeyword] = useState('');
   const [selectedReqId, setSelectedReqId] = useState('');
+  // 单需求内联子 Tab：terminal | docs | worktrees
+  const [activeSubTab, setActiveSubTab] = useState('terminal');
   const [selectedTerminalAddress, setSelectedTerminalAddress] = useState('');
   const [terminalOutput, setTerminalOutput] = useState('');
   const [terminalOutputError, setTerminalOutputError] = useState(null);
   const [autoRefreshTerminal, setAutoRefreshTerminal] = useState(true);
-  const [flowkitPanelExpanded, setFlowkitPanelExpanded] = useState(false);
   const terminalOutputRef = useRef(null);
   const [quickSendText, setQuickSendText] = useState('');
-  const [selfTestRaw, setSelfTestRaw] = useState('');
   const [noticeText, setNoticeText] = useState('');
   const [actionError, setActionError] = useState('');
   const [manualLinkFlowkitId, setManualLinkFlowkitId] = useState('');
+  const [createFormModalOpen, setCreateFormModalOpen] = useState(false);
 
   // 派发弹窗状态
   const [dispatchDialog, setDispatchDialog] = useState(null);
@@ -202,6 +213,7 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
         const data = await fetchAgentCommanderOverview();
         setOverview(data);
         setOverviewError(null);
+        if (onOverviewUpdate) onOverviewUpdate(data);
         setSelectedReqId((currentId) => {
           if (currentId && (data.items || []).some((item) => item.id === currentId)) {
             return currentId;
@@ -272,27 +284,51 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
     [filteredItems, selectedReqId]
   );
 
-  // 选中需求变更时同步默认终端与自测卡片内容
+  // 响应来自 Ctrl+K 全局命令面板的跳转意图（定位指定需求、打开需求管家或表单建需求）
+  useEffect(() => {
+    if (!requestedSelection || !requestedSelection.nonce) return;
+    if (requestedSelection.mode === 'steward') {
+      setWorkspaceMode('steward');
+      return;
+    }
+    if (requestedSelection.mode === 'create-form') {
+      setWorkspaceMode('tasks');
+      setCreateFormModalOpen(true);
+      return;
+    }
+    setWorkspaceMode('tasks');
+    if (requestedSelection.subTab) {
+      setActiveSubTab(requestedSelection.subTab);
+    }
+    if (requestedSelection.reqId) {
+      const matched = (overview?.items || []).find((item) => item.id === requestedSelection.reqId);
+      if (matched) {
+        const stage = matched.lifecycle || matched.stageTag || '待开发';
+        if (lifecycleTab !== '全部' && lifecycleTab !== stage) {
+          setLifecycleTab(stage);
+        }
+      } else {
+        setLifecycleTab('全部');
+      }
+      setKeyword('');
+      setSelectedReqId(requestedSelection.reqId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedSelection?.nonce]);
+
+  // 选中需求变更时同步默认终端
   useEffect(() => {
     if (!selectedItem) {
       setSelectedTerminalAddress('');
       setTerminalOutput('');
-      setSelfTestRaw('');
       return;
     }
     const nextAddr = selectedItem.terminals.some((t) => t.address === selectedTerminalAddress)
       ? selectedTerminalAddress
       : selectedItem.terminals[0]?.address || '';
     setSelectedTerminalAddress(nextAddr);
-
-    if (selectedItem.flowkit?.selfTestRelativePath) {
-      fetchFlowkitFile(selectedItem.flowkit.selfTestRelativePath)
-        .then((res) => setSelfTestRaw(res.content || ''))
-        .catch(() => setSelfTestRaw(''));
-    } else {
-      setSelfTestRaw('');
-    }
-  }, [selectedItem?.id, selectedItem?.flowkit?.selfTestRelativePath]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedItem?.id]);
 
   const activeTerminal = useMemo(
     () => selectedItem?.terminals?.find((t) => t.address === selectedTerminalAddress) || selectedItem?.terminals?.[0] || null,
@@ -650,10 +686,11 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
     setActionError('');
     await pending.run('commander-focus-herdr', async () => {
       try {
-        await openInHerdrApp({
-          targetPath: selectedItem.workspaceRoot,
-          label: selectedItem.requirementName
-        });
+        await openInHerdrApp(
+          selectedItem.workspaceRoot,
+          selectedItem.requirementName,
+          selectedItem.id
+        );
       } catch (err) {
         setActionError(err.message);
       }
@@ -674,6 +711,47 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
         setActionError(err.message);
       }
     });
+  }
+
+  async function handleChangeLifecycle(nextStage) {
+    if (!selectedItem || !nextStage) return;
+    setActionError('');
+    setNoticeText('');
+    await pending.run(`commander-lifecycle:${selectedItem.id}`, async () => {
+      try {
+        await setRequirementLifecycle(selectedItem.id, nextStage);
+        setNoticeText(`需求状态已更新为「${nextStage}」`);
+        if (lifecycleTab !== '全部' && lifecycleTab !== nextStage) {
+          setLifecycleTab(nextStage);
+        }
+        await refreshOverview({ silent: true });
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  async function handleOpenWorkspaceInEditor() {
+    const targetPath =
+      selectedItem?.workspaceFilePath ||
+      selectedItem?.defaultFolder ||
+      selectedItem?.workspaceRoot;
+    if (!targetPath) return;
+    setActionError('');
+    await pending.run('commander-open-editor', async () => {
+      try {
+        await openDirectoryInEditor(targetPath);
+        setNoticeText('已在编辑器中打开当前需求工作区');
+      } catch (err) {
+        setActionError(err.message);
+      }
+    });
+  }
+
+  async function handleCopyBranchName() {
+    if (!selectedItem?.branchName) return;
+    const copied = await copyText(selectedItem.branchName);
+    if (copied) setNoticeText(`已复制分支名：${selectedItem.branchName}`);
   }
 
   async function handleCopyHandoff() {
@@ -697,12 +775,34 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
 
   return (
     <div className="agent-commander">
-      <header className="agent-commander-header">
-        <div>
+      <header className="agent-commander-header agent-commander-header-compact">
+        <div className="agent-header-left">
           <h2 className="page-title">Agent 工作台</h2>
-          <p className="form-hint">
-            基于 Herdr + hc + flowkit 的通用多 Agent 调度工作台（不绑定单一 CLI，可在设置页增删改 CLI 模板）。
-          </p>
+          {overview ? (
+            <div className="agent-commander-kpi agent-commander-kpi-inline">
+              <span className="agent-kpi-chip">
+                <span className={overview.environment?.herdrAppRunning ? 'agent-dot agent-dot-live' : 'agent-dot'} />
+                Herdr {overview.environment?.herdrAppRunning ? '运行中' : overview.environment?.herdrAppInstalled ? '未启动' : '未安装'}
+              </span>
+              <span className="agent-kpi-chip">
+                <strong>{overview.kpi?.runningTerminals || 0}</strong> 活跃终端
+              </span>
+              <span
+                className={
+                  (overview.kpi?.waitingGates || 0) > 0
+                    ? 'agent-kpi-chip agent-kpi-chip-warning'
+                    : 'agent-kpi-chip'
+                }
+              >
+                <strong>{overview.kpi?.waitingGates || 0}</strong> 待确认 Gate
+              </span>
+              {(overview.kpi?.highTurnTerminals || 0) > 0 ? (
+                <span className="agent-kpi-chip agent-kpi-chip-danger">
+                  <strong>{overview.kpi.highTurnTerminals}</strong> 高轮数
+                </span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         <div className="agent-commander-header-actions">
           <div className="agent-mode-switch" role="tablist" aria-label="工作台模式">
@@ -717,7 +817,7 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
               }
               onClick={() => setWorkspaceMode('tasks')}
             >
-              需求开发与修复
+              需求工作台
             </button>
             <button
               type="button"
@@ -730,12 +830,20 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
               }
               onClick={() => setWorkspaceMode('steward')}
             >
-              🤖 需求管家（AI 建需求）
+              🤖 需求管家
               {(overview?.stewardTerminals || []).length > 0 ? (
                 <span className="agent-dot agent-dot-live" />
               ) : null}
             </button>
           </div>
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={() => setCreateFormModalOpen(true)}
+            title="使用传统表单新建需求任务"
+          >
+            + 建需求
+          </button>
           <button
             type="button"
             className="button-secondary"
@@ -753,36 +861,6 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
           </button>
         </div>
       </header>
-
-      {overview ? (
-        <div className="agent-commander-kpi">
-          <span className="agent-kpi-chip">
-            <span className={overview.environment?.herdrAppRunning ? 'agent-dot agent-dot-live' : 'agent-dot'} />
-            Herdr {overview.environment?.herdrAppRunning ? '运行中' : overview.environment?.herdrAppInstalled ? '未启动' : '未安装'}
-          </span>
-          <span className="agent-kpi-chip">
-            <strong>{overview.kpi?.runningTerminals || 0}</strong> 个活跃终端
-          </span>
-          <span
-            className={
-              (overview.kpi?.waitingGates || 0) > 0
-                ? 'agent-kpi-chip agent-kpi-chip-warning'
-                : 'agent-kpi-chip'
-            }
-          >
-            <strong>{overview.kpi?.waitingGates || 0}</strong> 个待你确认 Gate
-          </span>
-          <span
-            className={
-              (overview.kpi?.highTurnTerminals || 0) > 0
-                ? 'agent-kpi-chip agent-kpi-chip-danger'
-                : 'agent-kpi-chip'
-            }
-          >
-            <strong>{overview.kpi?.highTurnTerminals || 0}</strong> 个高轮数（≥15 轮建议接力）
-          </span>
-        </div>
-      ) : null}
 
       {overviewError ? <div className="alert-error">{overviewError}</div> : null}
       {actionError ? <div className="alert-error">{actionError}</div> : null}
@@ -1178,26 +1256,147 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
 
         <section className="agent-commander-workspace">
           {!selectedItem ? (
-            <p className="form-hint">从左侧选择一个需求任务。</p>
+            <div className="agent-pane" style={{ flex: 1 }}>
+              <div className="agent-pane-body">
+                <div className="agent-empty-box">
+                  <p className="flowkit-selftest-empty-title">从左侧选择一个需求任务</p>
+                  <p className="form-hint">
+                    或点击右上角「🤖 需求管家」/「+ 建需求」新建需求，也可按 <code>Ctrl+K</code> 全局搜索直达。
+                  </p>
+                </div>
+              </div>
+            </div>
           ) : (
-            <div
-              className={
-                flowkitPanelExpanded
-                  ? 'agent-commander-split'
-                  : 'agent-commander-split agent-commander-split-collapsed'
-              }
-            >
-              {/* 右侧左栏：Herdr Agent 控制台 */}
-              <div className="agent-pane">
-                <div className="agent-pane-head">
-                  <div>
-                    <div className="agent-pane-title">Herdr Agent 控制台</div>
-                    <div className="agent-pane-sub">{selectedItem.branchName || selectedItem.workspaceRoot}</div>
+            <div className="fusion-req-shell">
+              {/* 方案 A 固定单需求顶栏：标题、分支、直接切状态、打开工作区、聚焦 Herdr */}
+              <div className="fusion-req-header">
+                <div className="fusion-req-title-group">
+                  <div className="fusion-req-title-row">
+                    <h3 className="fusion-req-title" title={selectedItem.requirementName}>
+                      {selectedItem.requirementName || selectedItem.id}
+                    </h3>
+                    {selectedItem.requirementUrl ? (
+                      <a
+                        className="fusion-ext-link"
+                        href={selectedItem.requirementUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={selectedItem.requirementUrl}
+                      >
+                        需求链接 ↗
+                      </a>
+                    ) : null}
                   </div>
+                  <div className="fusion-req-meta-row">
+                    {selectedItem.branchName ? (
+                      <button
+                        type="button"
+                        className="fusion-branch-chip"
+                        onClick={handleCopyBranchName}
+                        title="点击复制开发分支名"
+                      >
+                        <code>{selectedItem.branchName}</code>
+                        <span className="fusion-branch-copy">复制</span>
+                      </button>
+                    ) : null}
+                    <select
+                      className="fusion-lifecycle-select"
+                      aria-label="切换需求生命周期状态"
+                      value={selectedItem.lifecycle || selectedItem.stageTag || '待开发'}
+                      disabled={pending.isPending(`commander-lifecycle:${selectedItem.id}`)}
+                      onChange={(e) => handleChangeLifecycle(e.target.value)}
+                    >
+                      <option value="待开发">待开发</option>
+                      <option value="开发中">开发中</option>
+                      <option value="测试中">测试中</option>
+                      <option value="已发布">已发布</option>
+                    </select>
+                    {selectedItem.flowkit?.gateWaiting ? (
+                      <span className="agent-badge agent-badge-warning">
+                        🔔 {selectedItem.flowkit.gateLabel}
+                      </span>
+                    ) : selectedItem.flowkit ? (
+                      <span className="agent-badge agent-badge-accent">
+                        flowkit：{selectedItem.flowkit.phaseLabel}
+                      </span>
+                    ) : (
+                      <span className="agent-badge">未关联 flowkit</span>
+                    )}
+                  </div>
+                </div>
+                <div className="agent-pane-actions">
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    onClick={handleOpenWorkspaceInEditor}
+                    disabled={pending.isPending('commander-open-editor')}
+                  >
+                    打开工作区
+                  </button>
+                  <button type="button" className="button-secondary" onClick={handleFocusHerdr}>
+                    聚焦 Herdr ↗
+                  </button>
+                </div>
+              </div>
+
+              {/* 方案 A 内联 3 子 Tab：终端 / 需求文档与自测 / Worktree 与依赖 */}
+              <div className="fusion-subtabs" role="tablist" aria-label="单需求聚变视图">
+                <div className="fusion-subtab-list">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSubTab === 'terminal'}
+                    className={
+                      activeSubTab === 'terminal'
+                        ? 'fusion-subtab fusion-subtab-active'
+                        : 'fusion-subtab'
+                    }
+                    onClick={() => setActiveSubTab('terminal')}
+                  >
+                    <span>💻 Agent 终端</span>
+                    {selectedItem.terminals.length > 0 ? (
+                      <span className="fusion-subtab-count">{selectedItem.terminals.length}</span>
+                    ) : null}
+                    {selectedItem.flowkit?.gateWaiting ? (
+                      <span className="fusion-gate-dot" title={selectedItem.flowkit.gateLabel} />
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSubTab === 'docs'}
+                    className={
+                      activeSubTab === 'docs'
+                        ? 'fusion-subtab fusion-subtab-active'
+                        : 'fusion-subtab'
+                    }
+                    onClick={() => setActiveSubTab('docs')}
+                  >
+                    <span>📄 需求文档与自测</span>
+                    {selectedItem.flowkit?.hasSelfTest ? (
+                      <span className="agent-dot agent-dot-live" title="已有自测信息卡片" />
+                    ) : null}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSubTab === 'worktrees'}
+                    className={
+                      activeSubTab === 'worktrees'
+                        ? 'fusion-subtab fusion-subtab-active'
+                        : 'fusion-subtab'
+                    }
+                    onClick={() => setActiveSubTab('worktrees')}
+                  >
+                    <span>🌿 Worktree 与依赖</span>
+                    <span className="fusion-subtab-count">
+                      {(selectedItem.projectList || []).length}
+                    </span>
+                  </button>
+                </div>
+
+                {activeSubTab === 'terminal' ? (
                   <div className="agent-pane-actions">
-                    <button type="button" className="button-ghost" onClick={handleFocusHerdr}>
-                      聚焦 Herdr ↗
-                    </button>
                     <button type="button" className="button-primary" onClick={() => openDispatch('fix')}>
                       🐛 派发修 Bug
                     </button>
@@ -1209,23 +1408,38 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
                     </button>
                     <button
                       type="button"
-                      className={
-                        flowkitPanelExpanded
-                          ? 'button-secondary agent-flowkit-toggle agent-flowkit-toggle-active'
-                          : 'button-secondary agent-flowkit-toggle'
-                      }
-                      onClick={() => setFlowkitPanelExpanded((val) => !val)}
-                      title={flowkitPanelExpanded ? '收起右侧 flowkit 进度与自测面板' : '展开右侧 flowkit 进度与自测面板'}
+                      className="button-ghost"
+                      onClick={handleCopyHandoff}
+                      disabled={pending.isPending('commander-handoff-copy') || !selectedItem.flowkit}
+                      title="复制精简 Handoff 交接上下文"
                     >
-                      {selectedItem.flowkit?.hasSelfTest || selectedItem.flowkit?.gateWaiting ? (
-                        <span className="agent-dot agent-dot-live" />
-                      ) : null}
-                      <span>{flowkitPanelExpanded ? '收起自测 ▸' : '进度与自测'}</span>
+                      📋 复制 Handoff
                     </button>
                   </div>
-                </div>
+                ) : null}
+              </div>
 
-                <div className="agent-pane-body">
+              {/* 子 Tab 1：Herdr Agent 终端控制台 */}
+              {activeSubTab === 'terminal' ? (
+                <div className="fusion-subtab-body">
+                  {selectedItem.flowkit?.matchSource && selectedItem.flowkit.matchSource !== 'linked' ? (
+                    <div className="agent-link-banner">
+                      <span className="form-hint">
+                        当前 flowkit 任务（<code>{selectedItem.flowkit.taskId}</code>）通过
+                        {selectedItem.flowkit.matchSource === 'worktree' ? ' worktree 路径' : '标题'}
+                        自动识别，尚未写回 task.json
+                      </span>
+                      <button
+                        type="button"
+                        className="button-secondary flowkit-selftest-copy-mini"
+                        onClick={() => handleLinkFlowkit(selectedItem.flowkit.taskId)}
+                        disabled={pending.isPending('commander-link-flowkit')}
+                      >
+                        {pending.isPending('commander-link-flowkit') ? '写回中…' : '🔗 一键写回关联'}
+                      </button>
+                    </div>
+                  ) : null}
+
                   {selectedItem.terminals.length > 0 ? (
                     <>
                       <div className="agent-term-tabs">
@@ -1406,83 +1620,42 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
                     </div>
                   )}
                 </div>
-              </div>
+              ) : null}
 
-              {/* 右侧右栏：flowkit 状态、Handoff 与自测卡片（默认折叠不占空间，点顶部按钮展开） */}
-              {flowkitPanelExpanded ? (
-                <div className="agent-pane">
-                  <div className="agent-pane-head">
-                    <div>
-                      <div className="agent-pane-title">flowkit 进度与一键自测</div>
-                      <div className="agent-pane-sub">
-                        {selectedItem.flowkit
-                          ? `${selectedItem.flowkit.taskId} · ${selectedItem.flowkit.phaseLabel}`
-                          : '尚未关联 flowkit 任务'}
-                      </div>
-                    </div>
-                    <div className="agent-pane-actions">
-                      <button
-                        type="button"
-                        className="button-secondary"
-                        onClick={handleCopyHandoff}
-                        disabled={pending.isPending('commander-handoff-copy') || !selectedItem.flowkit}
-                      >
-                        📋 复制 Handoff
-                      </button>
-                      <button
-                        type="button"
-                        className="button-ghost"
-                        onClick={() => onNavigateTab && onNavigateTab('requirement-docs')}
-                      >
-                        完整文档 →
-                      </button>
-                      <button
-                        type="button"
-                        className="button-ghost"
-                        onClick={() => setFlowkitPanelExpanded(false)}
-                        title="收起 flowkit 面板"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </div>
-                  <div className="agent-pane-body">
-                    {selectedItem.flowkit ? (
-                      <>
-                        <div className="agent-flowkit-summary">
-                          <span className="agent-badge agent-badge-accent">
-                            阶段：{selectedItem.flowkit.phaseLabel}
+              {/* 子 Tab 2：需求文档与自测（全宽阅读当前需求的方案/接口/自测卡片/修复轮次） */}
+              {activeSubTab === 'docs' ? (
+                <div className="fusion-subtab-body">
+                  {selectedItem.flowkit ? (
+                    <>
+                      {selectedItem.flowkit.matchSource && selectedItem.flowkit.matchSource !== 'linked' ? (
+                        <div className="agent-link-banner">
+                          <span className="form-hint">
+                            当前通过{selectedItem.flowkit.matchSource === 'worktree' ? ' worktree 路径' : '标题'}自动识别，尚未写入 task.json
                           </span>
-                          <span className="agent-badge">
-                            G1 {selectedItem.flowkit.gates?.g1 ? '已确认' : '未确认'}
-                          </span>
-                          <span className="agent-badge">
-                            G2 {selectedItem.flowkit.gates?.g2 ? '已确认' : '未确认'}
-                          </span>
-                          {selectedItem.flowkit.roundCount > 1 ? (
-                            <span className="agent-badge">
-                              第 {selectedItem.flowkit.currentRound}/{selectedItem.flowkit.roundCount} 轮
-                            </span>
-                          ) : null}
+                          <button
+                            type="button"
+                            className="button-secondary flowkit-selftest-copy-mini"
+                            onClick={() => handleLinkFlowkit(selectedItem.flowkit.taskId)}
+                            disabled={pending.isPending('commander-link-flowkit')}
+                          >
+                            {pending.isPending('commander-link-flowkit') ? '写回中…' : '🔗 一键写回关联'}
+                          </button>
                         </div>
-                        {selectedItem.flowkit.matchSource && selectedItem.flowkit.matchSource !== 'linked' ? (
-                          <div className="agent-link-banner">
-                            <span className="form-hint">
-                              当前通过{selectedItem.flowkit.matchSource === 'worktree' ? ' worktree 路径' : '标题'}自动识别，尚未写入 task.json
-                            </span>
-                            <button
-                              type="button"
-                              className="button-secondary flowkit-selftest-copy-mini"
-                              onClick={() => handleLinkFlowkit(selectedItem.flowkit.taskId)}
-                              disabled={pending.isPending('commander-link-flowkit')}
-                            >
-                              {pending.isPending('commander-link-flowkit') ? '写回中…' : '🔗 一键写回关联'}
-                            </button>
-                          </div>
-                        ) : null}
-                      </>
-                    ) : (
-                      <div className="agent-link-banner">
+                      ) : null}
+                      <FlowkitTaskDocViewer
+                        taskId={selectedItem.flowkit.taskId}
+                        onCopyHandoff={handleCopyHandoff}
+                        handoffPending={pending.isPending('commander-handoff-copy')}
+                        onOpenFullDocs={() => onNavigateTab && onNavigateTab('requirement-docs')}
+                      />
+                    </>
+                  ) : (
+                    <div className="agent-empty-box">
+                      <p className="flowkit-selftest-empty-title">当前需求尚未关联 flowkit 任务</p>
+                      <p className="form-hint">
+                        如果在终端运行 <code>/fk-start</code> 会自动关联；如果此前是在 IDE 里单独建的 flowkit 任务，可在下方手动绑定：
+                      </p>
+                      <div className="agent-link-banner" style={{ marginTop: 12 }}>
                         <select
                           className="form-input"
                           value={manualLinkFlowkitId}
@@ -1497,29 +1670,41 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
                         </select>
                         <button
                           type="button"
-                          className="button-secondary"
+                          className="button-primary"
                           disabled={!manualLinkFlowkitId || pending.isPending('commander-link-flowkit')}
                           onClick={() => handleLinkFlowkit(manualLinkFlowkitId)}
                         >
-                          {pending.isPending('commander-link-flowkit') ? '关联中…' : '关联'}
+                          {pending.isPending('commander-link-flowkit') ? '关联中…' : '绑定关联'}
+                        </button>
+                        <button
+                          type="button"
+                          className="button-ghost"
+                          onClick={() => onNavigateTab && onNavigateTab('requirement-docs')}
+                        >
+                          知识库与全量文档 →
                         </button>
                       </div>
-                    )}
+                    </div>
+                  )}
+                </div>
+              ) : null}
 
-                    {selfTestRaw ? (
-                      <FlowkitSelfTestCard
-                        taskId={selectedItem.flowkit?.taskId || selectedItem.id}
-                        rawContent={selfTestRaw}
-                      />
-                    ) : (
-                      <div className="agent-empty-box">
-                        <p className="flowkit-selftest-empty-title">暂无自测信息卡片</p>
-                        <p className="form-hint">
-                          等 Agent 跑到 P2/P5 或完成缺陷验证生成 <code>self-test.json</code> 后，这里会自动出现一键打开自测地址与测试账号卡片。
-                        </p>
-                      </div>
-                    )}
-                  </div>
+              {/* 子 Tab 3：Worktree 与依赖（单需求全套仓库、分支、依赖安装、编辑与回收站操作） */}
+              {activeSubTab === 'worktrees' ? (
+                <div className="fusion-subtab-body">
+                  <RequirementWorktreeTab
+                    requirementItem={selectedItem}
+                    initialBrowsePath={initialBrowsePath}
+                    workspaceDirectory={workspaceDirectory}
+                    workspaceLayoutEnabled={workspaceLayoutEnabled}
+                    onRequirementChanged={() => refreshOverview({ silent: true })}
+                    onRequirementDeleted={async () => {
+                      setNoticeText('已移入回收站，可随时在「需求总表 → 已删除」中恢复');
+                      setSelectedReqId('');
+                      await refreshOverview({ silent: true });
+                    }}
+                    onOpenTablePage={() => onNavigateTab && onNavigateTab('requirements')}
+                  />
                 </div>
               ) : null}
             </div>
@@ -1527,6 +1712,53 @@ export function AgentCommanderPanel({ onNavigateTab, initialBrowsePath }) {
         </section>
       </div>
       )}
+
+      {/* 表单新建需求弹窗 */}
+      {createFormModalOpen ? (
+        <div
+          className="commander-modal-overlay"
+          role="presentation"
+          onClick={() => setCreateFormModalOpen(false)}
+        >
+          <div
+            className="commander-modal commander-modal-wide"
+            role="dialog"
+            aria-modal="true"
+            aria-label="新建需求任务"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="commander-modal-header">
+              <h3 className="commander-modal-title">新建需求任务</h3>
+              <button
+                type="button"
+                className="button-ghost commander-modal-close"
+                aria-label="关闭"
+                onClick={() => setCreateFormModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="commander-modal-scroll-body">
+              <RequirementTaskForm
+                initialBrowsePath={initialBrowsePath}
+                workspaceDirectory={workspaceDirectory}
+                workspaceLayoutEnabled={workspaceLayoutEnabled}
+                onCancel={() => setCreateFormModalOpen(false)}
+                onSaved={async (savedRecord) => {
+                  setCreateFormModalOpen(false);
+                  setNoticeText(`已创建需求任务「${savedRecord?.requirementName || ''}」`);
+                  if (savedRecord?.id) {
+                    const nextStage = savedRecord.lifecycle || savedRecord.stageTag || '待开发';
+                    setLifecycleTab(nextStage);
+                    setSelectedReqId(savedRecord.id);
+                  }
+                  await refreshOverview({ silent: true });
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 派发任务弹窗 */}
       {dispatchDialog ? (

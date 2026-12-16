@@ -9,141 +9,19 @@ import {
 import { usePendingActions } from '../utils/usePendingActions.js';
 import { formatDateTimeText } from '../utils/format-date-time.js';
 import { FlowkitSelfTestCard } from './FlowkitSelfTestCard.jsx';
-
-/** 阶段显示名：与服务端的状态脚本保持一致 */
-const FLOWKIT_PHASE_LABEL_MAP = {
-  'P0-intake': '登记输入',
-  'P1-research': '需求分析与调研',
-  'P2-plan': '方案',
-  'P3-implement': '开发',
-  'P4-selfcheck': '自检',
-  'P5-verify': '验收',
-  'P6-wrapup': '文档与经验沉淀',
-  done: '已完成'
-};
+import {
+  FLOWKIT_PHASE_LABEL_MAP,
+  buildFlowkitTaskTypeText as buildTaskTypeText,
+  transformFlowkitMarkdownHtml
+} from './FlowkitTaskDocViewer.jsx';
 
 const FLOWKIT_VIEW_TAB_LIST = [
   { key: 'tasks', label: '任务记录' },
   { key: 'knowledge', label: '知识库' }
 ];
 
-/** 任务类型显示名：缺陷任务带等级 */
-const FLOWKIT_TASK_TYPE_LABEL_MAP = {
-  requirement: '需求',
-  bug: '缺陷'
-};
-
-function buildTaskTypeText(taskItem) {
-  const typeLabel = FLOWKIT_TASK_TYPE_LABEL_MAP[taskItem.taskType] || FLOWKIT_TASK_TYPE_LABEL_MAP.requirement;
-  const roundText =
-    Number(taskItem.roundCount) > 1
-      ? ` · ${taskItem.roundCount} 轮${taskItem.bugRoundCount ? `（含 ${taskItem.bugRoundCount} 次缺陷修复）` : ''}`
-      : '';
-  const roundStatusText =
-    taskItem.currentRoundType === 'bug' &&
-    taskItem.currentRoundStatus &&
-    taskItem.currentRoundStatus !== 'done' &&
-    taskItem.currentRoundStatusLabel
-      ? ` · ${taskItem.currentRoundStatusLabel}`
-      : '';
-  if (taskItem.taskType === 'bug' && taskItem.bugSeverity) {
-    return `${typeLabel} · ${taskItem.bugSeverity}${roundText}${roundStatusText}`;
-  }
-  return `${typeLabel}${roundText}${roundStatusText}`;
-}
-
 const FLOWKIT_PHASE_FILTER_OPTION_LIST = ['全部', ...Object.keys(FLOWKIT_PHASE_LABEL_MAP)];
 const FLOWKIT_LEVEL_FILTER_OPTION_LIST = ['全部', 'L0', 'L1', 'L2'];
-
-/** 归一化相对路径，解析 ./ 与 ../，超出根基准则返回 null */
-function resolveRelativeAssetPath(baseDir, rawSrc) {
-  const cleanedSrc = rawSrc.trim().replace(/\\/g, '/');
-  const baseSegments = baseDir ? baseDir.split('/').filter(Boolean) : [];
-  const srcSegments = cleanedSrc.split('/').filter(Boolean);
-  const stack = [...baseSegments];
-  for (const segment of srcSegments) {
-    if (segment === '.') continue;
-    if (segment === '..') {
-      if (stack.length === 0) return null;
-      stack.pop();
-      continue;
-    }
-    stack.push(segment);
-  }
-  return stack.join('/');
-}
-
-/**
- * 处理 Markdown 渲染后的图片标签：
- * - 任务目录内的相对路径（如 assets/xxx.png）改写为 /api/flowkit/asset?path=...
- * - TAPD 站内相对路径（/tfl/...）转为可点击的 TAPD 外链提示，避免本地 404 裂图
- * - 本机磁盘绝对路径（C:\...）转为可读文本提示
- */
-function transformFlowkitMarkdownHtml(rawHtml, currentRelativePath) {
-  if (!rawHtml || typeof DOMParser === 'undefined') return rawHtml;
-  const parser = new DOMParser();
-  const parsedDoc = parser.parseFromString(rawHtml, 'text/html');
-  const normalizedDocPath = String(currentRelativePath || '').replace(/\\/g, '/');
-  const lastSlashIndex = normalizedDocPath.lastIndexOf('/');
-  const baseDir = lastSlashIndex >= 0 ? normalizedDocPath.slice(0, lastSlashIndex) : '';
-
-  for (const imgElement of Array.from(parsedDoc.querySelectorAll('img'))) {
-    const rawSrc = (imgElement.getAttribute('src') || '').trim();
-    if (!rawSrc) continue;
-
-    if (rawSrc.startsWith('/tfl/')) {
-      const linkElement = parsedDoc.createElement('a');
-      linkElement.className = 'flowkit-markdown-broken-img';
-      linkElement.href = `https://www.tapd.cn${rawSrc}`;
-      linkElement.target = '_blank';
-      linkElement.rel = 'noopener noreferrer';
-      linkElement.textContent = '🖼 TAPD 站内图片（需在 TAPD 登录态下查看）↗';
-      imgElement.replaceWith(linkElement);
-      continue;
-    }
-
-    if (/^[A-Za-z]:[\\/]/.test(rawSrc) || rawSrc.startsWith('file://')) {
-      const cleanLocalPath = rawSrc.replace(/^file:\/\/\/?/i, '');
-      if (/\.(png|jpe?g|gif|webp|svg)$/i.test(cleanLocalPath)) {
-        imgElement.setAttribute('src', `/api/flowkit/asset?localPath=${encodeURIComponent(cleanLocalPath)}`);
-        imgElement.setAttribute('loading', 'lazy');
-      } else {
-        const spanElement = parsedDoc.createElement('span');
-        spanElement.className = 'flowkit-markdown-broken-img';
-        spanElement.textContent = `🖼 本机路径图片（不支持的格式）：${rawSrc}`;
-        imgElement.replaceWith(spanElement);
-      }
-      continue;
-    }
-
-    if (!/^(https?:|data:|blob:|\/)/i.test(rawSrc)) {
-      const assetRelativePath = resolveRelativeAssetPath(baseDir, rawSrc);
-      if (assetRelativePath) {
-        imgElement.setAttribute('src', `/api/flowkit/asset?path=${encodeURIComponent(assetRelativePath)}`);
-        imgElement.setAttribute('loading', 'lazy');
-      }
-    }
-  }
-
-  // 兼容历史文档中以行内代码写入的本机截图路径（如 `D:\...\round4-before.png`），自动附带渲染预览图
-  for (const codeElement of Array.from(parsedDoc.querySelectorAll('code'))) {
-    if (codeElement.closest('pre')) continue;
-    const rawCodeText = (codeElement.textContent || '').trim();
-    if (!/^[A-Za-z]:[\\/].+\.(png|jpe?g|gif|webp)$/i.test(rawCodeText)) continue;
-    const previewWrapper = parsedDoc.createElement('div');
-    previewWrapper.className = 'flowkit-inline-shot-preview';
-    previewWrapper.style.marginTop = '6px';
-    const previewImg = parsedDoc.createElement('img');
-    previewImg.setAttribute('src', `/api/flowkit/asset?localPath=${encodeURIComponent(rawCodeText)}`);
-    previewImg.setAttribute('alt', rawCodeText);
-    previewImg.setAttribute('loading', 'lazy');
-    previewImg.setAttribute('data-inline-preview', '1');
-    previewWrapper.appendChild(previewImg);
-    codeElement.insertAdjacentElement('afterend', previewWrapper);
-  }
-
-  return parsedDoc.body.innerHTML;
-}
 
 /** 知识库条目：目录、项目画像、各类别经验，点击后按相对路径读取 */
 function buildKnowledgeEntryList(knowledgeSummary) {
