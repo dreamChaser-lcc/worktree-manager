@@ -879,7 +879,7 @@ export default class MultiRepo extends View {
 
     const renderRow = ({ kind, number, text }) => {
       if (kind === "@") {
-        return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.accent).child(text);
+        return div().w_full().px(12).h(height).flex_none().whitespace_nowrap().bg(t.raised).text_color(t.accent).child(text);
       }
       const isAdd = kind === "+";
       const isDel = kind === "-";
@@ -897,9 +897,10 @@ export default class MultiRepo extends View {
             .text_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim)
             .child(isAdd ? "+" : isDel ? "−" : " "),
         )
-        .child(div().flex_1().min_w(0).truncate().child(text));
+        .child(div().flex_1().min_w(0).whitespace_nowrap().child(text));
     };
 
+    const contentW = Math.max(300, Math.ceil(longest * size * 0.72 + gutterW + 90));
     const total = Math.max(1, rows.length);
     const rulerH = Math.max(80, this.rulerHeight || 400);
     const rulerMarks = hunks.map((h, i) => {
@@ -926,9 +927,9 @@ export default class MultiRepo extends View {
       .child(
         div().flex_1().min_w(0).h_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
           .child(
-            div().id(xId).size_full().overflow_x_scrollbar()
+            div().id(xId).size_full().overflow_x_scroll()
               .child(
-                div().w_full().min_w(Math.max(300, longest * charWidth(size) + gutterW + 44)).h_full()
+                div().w(contentW).min_w_full().h_full().pb(10)
                   .child(
                     v_virtual_list(
                       listId,
@@ -940,7 +941,8 @@ export default class MultiRepo extends View {
                   ),
               ),
           )
-          .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0()),
+          .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0())
+          .child(Scrollbar.horizontal(xId).mode("always").absolute().inset_0()),
       )
       .when(hunks.length > 0, (el) =>
         el.child(
