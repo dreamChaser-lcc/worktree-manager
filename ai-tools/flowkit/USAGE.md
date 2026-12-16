@@ -57,6 +57,88 @@ node ai-tools/install.mjs --deploy-flowkit-only
 
 ---
 
+## 依赖工具、MCP 与换机迁移清单
+
+`flowkit` 的核心状态机脚本（`flowkit.mjs`）零第三方依赖，但完整跑通「需求澄清 → 读 Figma / TAPD → 浏览器实测 → 多 Agent 调度」依赖以下生态工具。**换新电脑时照下表逐项安装即可 100% 还原环境：**
+
+### 1. 基础必须依赖
+
+| 工具 | 级别 | 用途 | 获取地址 / 安装方式 |
+| --- | --- | --- | --- |
+| **Node.js ≥ 18** | 必须 | 运行 `flowkit.mjs`、安装脚本与 `worktree-manager` 平台 | https://nodejs.org/ |
+| **Git** | 必须 | 仓库与 worktree 管理、`git diff` 审查 | https://git-scm.com/ |
+| **Agent CLI**（如 CodeBuddy CLI / Claude Code） | 必须 | 加载 Skill 与调度四个子角色 | 按对应官方 CLI 文档安装 |
+
+### 2. 推荐配套桌面/终端工具
+
+| 工具 | 级别 | 对应能力 | 获取地址 / 说明 |
+| --- | --- | --- | --- |
+| **worktree-manager** | 推荐 | 需求任务管理、多项目 worktree 创建、「Agent 工作台」与「需求文档 / 自测信息」可视化 | https://github.com/dreamChaser-lcc/worktree-manager |
+| **Herdr**（含 `hc` CLI） | 推荐 | 平台「Agent 工作台」多终端调度与一键接力 | 官网：https://herdr.dev ｜ GitHub：https://github.com/herdrdev/herdr |
+| **Ego Lite**（`ego-browser`） | 浏览器实测推荐 | 带持久化登录态与多 Profile 的协作浏览器（后台同根域免重复登录、H5 CDP 移动端模拟与 Cookie 注入） | 官网：https://lite.ego.app/ （Windows 下载安装并完成首次引导，自动注册 `ego-browser` 到 PATH；终端执行 `ego-browser skill` 验证就绪） |
+
+### 3. 按需配置的 MCP Server（`~/.codebuddy/mcp.json`）
+
+> 以下配置均已脱敏，换机时将 `<...>` 替换为你自己的个人 Token / API Key 即可；不需要某项能力时可省略或设 `"disabled": true` 以节省上下文 Token。
+
+| MCP 名称 | 用途 | 依赖前置 | 官方仓库 / 包地址 |
+| --- | --- | --- | --- |
+| **Playwright MCP** | 无痕/免登隔离浏览器实测（`ego-browser` 之外的备选） | Node.js (`npx`) | https://github.com/executeautomation/mcp-playwright （或微软官方：https://github.com/microsoft/playwright-mcp ） |
+| **Framelink Figma MCP** | P1 调研直接读取 Figma 节点尺寸/样式与导出素材 | Node.js + Figma Personal Access Token | https://github.com/GLips/Figma-Context-MCP （npm：`figma-developer-mcp`） |
+| **TAPD MCP** | 读取/回写 TAPD 需求与缺陷（受规则约束，默认不擅自调用） | Python **`uv` / `uvx`**（https://docs.astral.sh/uv/ ） | https://pypi.org/project/mcp-server-tapd/ （PyPI：`mcp-server-tapd`） |
+| **GitLab MCP**（可选） | 查仓库、看 Diff 或经确认后操作 MR | Node.js (`npx`) + GitLab PAT | npm：`gitlab-mcp` |
+
+脱敏 `mcp.json` 参考片段：
+
+```json
+{
+  "mcpServers": {
+    "Playwright MCP Server": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@executeautomation/playwright-mcp-server"]
+    },
+    "Framelink Figma MCP Server": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "figma-developer-mcp", "--figma-api-key=<YOUR_FIGMA_API_KEY>", "--stdio"]
+    },
+    "TAPD MCP Server": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["mcp-server-tapd"],
+      "env": {
+        "TAPD_ACCESS_TOKEN": "<YOUR_TAPD_ACCESS_TOKEN>",
+        "TAPD_API_BASE_URL": "https://api.tapd.cn",
+        "TAPD_BASE_URL": "https://www.tapd.cn"
+      }
+    },
+    "GitLab": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "gitlab-mcp@latest"],
+      "env": {
+        "GITLAB_API_URL": "https://<YOUR_GITLAB_HOST>/api/v4",
+        "GITLAB_PERSONAL_ACCESS_TOKEN": "<YOUR_GITLAB_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### 4. 配套 Skill 与私有配置换机 Checklist
+
+换新电脑时，除上述工具外按顺序核对以下 5 项：
+1. **一键部署本仓库 Skill 与 flowkit**：在 `worktree-manager` 根目录执行 `node ai-tools/install.mjs --global --deploy-flowkit`（同时装好 `worktree-manager` Skill + `flowkit` 8 个 Skill + 4 个角色）；
+2. **可选配套外部 Skill**：
+   - `ego-browser` Skill（配合 Ego Lite 使用，随 Ego 生态安装）；
+   - `grilling` Skill（P1 逐轮追问澄清；若新电脑未装，主 Agent 会自动按相同的 `❓ Q + ➡️` 格式兜底，不影响运行）；
+3. **拉取私有记录与知识库仓库**：克隆你的私有任务/知识库仓库（如 `flowkit-records/`，含 `knowledge/verify-env.md`、`knowledge/profiles/*.md` 与 `knowledge/lessons/*.md`），并用 `flowkit.mjs init --dir <路径>` 指向它；
+4. **还原系统 hosts 映射**：如本地开发需要同顶级域名共享 Cookie/Token（参见私有 `knowledge/verify-env.md`），记得在新电脑 `C:\Windows\System32\drivers\etc\hosts` 补齐本地开发域名映射；
+5. **（可选）设置四角色本机模型**：在平台「设置页 → flowkit 子角色模型覆盖」按需绑定各子角色模型（保存在新电脑 `~/.flowkit/config.json`）。
+
+---
+
 ## 第 2 步：初始化任务目录（每台机器只需一次）
 
 任务目录存放所有任务的方案、自检、自测卡片、缺陷轮次记录与共享知识库，**不放进任何业务代码仓库**。
