@@ -22,15 +22,16 @@
         ├── task.json       状态：类型、阶段、验收等级、缺陷等级、轮次、Gate、需求快照、项目路径、历史
         ├── self-test.json  自测信息（访问入口、环境与测试账号、安全约定、核心自测要点），平台渲染为「自测信息」交互卡片
         ├── input.md        原始输入（bug 任务由缺陷模板生成；缺陷轮次只留一行索引）
-        ├── plan.md         方案（需求轮）
-        ├── 测试用例与自测结果.md   测试用例、每条用例的结果、发现的问题（需求轮）
-        ├── verification.md 自检记录：诊断、代码审查问题、未验证项（需求轮）
-        ├── knowledge-draft.md     知识库候选，P6 逐条确认后入库（按需创建）
-        ├── assets/         任务截图与附件图片目录（按需创建，文档中用 ![说明](assets/xxx.png) 引用）
+        ├── plan.md         完整技术方案（需求轮 P2 产出，G1 确认）
+        ├── verification.md 静态代码审查与自检记录（需求轮 P4 产出）
+        ├── 测试用例与自测结果.md   测试用例与验收结论（按需生成：仅在启动 flowkit-tester / fk-test 时创建）
+        ├── knowledge-draft.md     知识库候选，P6 打包一次确认后入库
+        ├── handoff.md      跨会话接力临场笔记（/fk-handoff 按需生成）
+        ├── assets/         截图与附件图片目录（按需创建，文档中用 ![说明](assets/xxx.png) 引用）
         └── 修复-第N轮.md    缺陷轮次的唯一记录：快照、归属、根因、方案、改动、验证、TAPD 回写
 ```
 
-独立缺陷任务（`taskType: bug`，`--standalone` 创建）只有 `task.json`、`input.md`、`self-test.json`、`修复-第1轮.md`，不预置方案、用例、自检、知识库候选的空模板；需要时再加。
+独立缺陷任务（`taskType: bug`，`--standalone` 创建）初始只有 `task.json`、`input.md`、`self-test.json`、`修复-第1轮.md`。需求任务初始也不预置空白的 `测试用例与自测结果.md`，只有在代码完成后选择运行 `flowkit-tester`（或手动调用 `/fk-test`）时才按模板创建。
 
 两份记录的分工：`测试用例与自测结果.md` 回答“需求做对了没有”，`verification.md` 回答“代码本身有没有问题”。`status` 命令会返回这些文件的完整路径（`files`）和知识库的完整路径（`knowledgeDir`）。知识库目录不存在时，`init`、`create`、`status` 会自动建好骨架。
 

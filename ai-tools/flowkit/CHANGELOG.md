@@ -2,6 +2,19 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.0 - 2026-12-16
+
+### 新增
+
+- **独立测试角色 `agents/flowkit-tester.md` 与 `/fk-test`（`skills/fk-test/SKILL.md`）**：支持 `docs-only`（仅生成用例与 `self-test.json` 自测卡片，严禁开浏览器）与 `with-browser`（含已授权 `Playwright MCP` / `ego` 实测留证）双模式，同时服务需求任务（`requirement`）与缺陷修复轮次（`bug`），纳入 `install.mjs` 自动部署清单。
+
+### 变更
+
+- **解耦 P2 技术方案与测试用例生成**：`P2-plan` 仅聚焦完整技术方案 `plan.md`（G1 只确认技术方案）；`flowkit.mjs` 新建需求任务时不再预置空白 `测试用例与自测结果.md`，改由运行 `flowkit-tester` / `/fk-test` 时按模板按需生成；平台需求快照新增抄取 `requirementUrl`。
+- **统一开发/修复完成后的「测试三选一」分叉**：`P4-selfcheck` 静态审查通过后及 `/fk-fix` 静态验证完成后，均提供三选一（① 直接跳 `P6-wrapup` 收尾或 `fix-close`；② 派 `flowkit-tester` 跑 `docs-only`；③ 派 `flowkit-tester` 跑 `with-browser`）。
+- **四角色职责重划**：`flowkit-analyst`（单/多项目常规需求默认派出，专注代码调研与完整技术方案起草，不再写用例）、`flowkit-implementer`（实现与修阻断项）、`flowkit-reviewer`（剥离原 P5 验收，纯做 P4 只读静态审查）、`flowkit-tester`（独立测试与自测文档）。
+- **交互轮次瘦身与规则文件隔离**：唯一匹配平台需求时直接汇报推进；P1 开场强制确认项目画像（已有画像确认沿用，无画像当场起草确认）；移除 P1 尾声重复复述确认；P6 知识库候选改为单次编号清单打包确认；精简 `cross-cutting.md`、`phases.md`、`knowledge.md`、`platform-link.md`，并将 `verification.md`、`self-test.md`、`bug-fix.md` 标记为按角色/子命令隔离加载。
+
 ## 0.4.1 - 2026-12-14
 
 ### 变更

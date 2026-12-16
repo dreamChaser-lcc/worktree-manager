@@ -348,7 +348,7 @@ function buildDispatchPrompt({ action, requirementRecord, flowkitTask, userPromp
     const taskRef = flowkitTask ? `（已有 flowkit 任务：${flowkitTask.taskId}）` : '';
     return [
       `/fk-fix 针对需求「${requirementName}」${taskRef} 开启或继续缺陷修复轮次`,
-      extraText ? `缺陷信息：\n${extraText}` : '请读取任务已有资料与环境信息，开始复现与归属定位。'
+      extraText ? `缺陷信息：\n${extraText}` : '请读取任务已有资料与项目画像，开始静态定位与归属判定。'
     ].join('\n\n');
   }
 

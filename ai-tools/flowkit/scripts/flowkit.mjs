@@ -87,9 +87,9 @@ const BUG_ROUND_STATUS_LABEL_MAP = {
 const TASK_TEMPLATE_OVERRIDE_MAP = {
   bug: { input: 'input-bug.md' },
 };
-/** 独立缺陷任务只建输入文件与自测入口；方案、用例、自检、知识库候选都不预置空模板 */
+/** 独立缺陷任务只建输入文件与自测入口；需求任务不预置空白测试用例文件（仅在运行 flowkit-tester / fk-test 时按需生成） */
 const TASK_TEMPLATE_FILE_KEY_MAP = {
-  requirement: ['selfTest', 'input', 'plan', 'cases', 'verification', 'knowledgeDraft'],
+  requirement: ['selfTest', 'input', 'plan', 'verification', 'knowledgeDraft'],
   bug: ['input', 'selfTest'],
 };
 /** 缺陷轮次记录文件模板，生成时文件名替换成 修复-第N轮.md */
@@ -301,6 +301,7 @@ function buildRequirementSnapshot(platformTask) {
   return {
     taskId: platformTask.id,
     requirementName: platformTask.requirementName || '',
+    requirementUrl: platformTask.requirementUrl || '',
     branchName: platformTask.branchName || '',
     stageTag: platformTask.stageTag || '',
     projectList,
