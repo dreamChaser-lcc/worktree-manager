@@ -1,7 +1,7 @@
 # 架构与技术栈
 
 本文说明项目的整体架构、技术选型、运行时依赖，以及哪些是**必须的**、哪些只是**增强功能**。
-安装步骤见 [README](../README.md)，接口清单见 [API-MAP](./API-MAP.md)，桌面端见 [DESKTOP-DEV](./DESKTOP-DEV.md)。
+安装步骤见 [README](../README.md)，接口清单见 [API-MAP](./API-MAP.md)。
 
 ## 目录
 
@@ -30,8 +30,7 @@
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │  表现层                                                       │
-│  浏览器访问 / Electron 窗口 / Tauri 窗口                       │
-│  React 18 + Vite 5 构建产物（web/dist，由 Koa 静态托管）       │
+│  浏览器访问（React 18 + Vite 5 构建产物，web/dist 由 Koa 托管）│
 └──────────────────────────┬───────────────────────────────────┘
                            │  HTTP JSON + SSE（/api/*）
 ┌──────────────────────────▼───────────────────────────────────┐
@@ -60,7 +59,6 @@
 | 无外部服务 | 不需要 MySQL / Redis / Docker，数据在 `data/nedb/` 的 JSONL 里 |
 | 前后端同源 | 前端构建进 `web/dist`，由 Koa 直接托管，无跨域、无独立网关 |
 | 外部能力靠进程 | git、包管理器、herdr、CodeBuddy 都是 spawn 出来的子进程 |
-| 桌面端是壳 | Electron / Tauri 只负责窗口、托盘、开机自启，业务代码零改动 |
 
 ---
 
@@ -89,13 +87,6 @@
 | 状态管理 | **无**（`useState` + props 传递） | — |
 
 前端刻意不引组件库与状态管理：页面规模有限（21 个组件），全部由 `App.jsx` 用 `useState` 管理，避免额外抽象层。
-
-### 桌面端（二选一，都不影响主流程）
-
-| 方案 | 选型 | 说明 |
-| --- | --- | --- |
-| Electron | electron ^33 + electron-builder ^25 | 主进程即 Node，`dynamic import` 现有 Koa 服务；额外提供托盘、原生通知、开机自启、单实例锁、窗口记忆 |
-| Tauri | @tauri-apps/cli ^2.1 | 用 **Bun** 把后端编译成单文件 sidecar，体积远小于 Electron；需要 Rust 工具链 |
 
 ### AI 工具（`ai-tools/`，可选）
 
@@ -133,11 +124,9 @@ worktree-manager/
 │       ├── api/client.js    全部接口封装（39 个函数）
 │       ├── components/      21 个组件
 │       └── styles.css       全站样式（手写，无 UI 库）
-├── ai-tools/                AI 接入（MCP + Skill）
-├── desktop-electron/        Electron 壳（main.js 内嵌 Koa 服务）
-├── desktop-tauri/           Tauri 壳（Bun 编译 sidecar）
-├── scripts/                 dev.js（并行起服务）、图标生成
-├── docs/                    本文档、API-MAP、TUTORIAL、DESKTOP-DEV
+├── ai-tools/                AI 接入（MCP + Skill + flowkit）
+├── scripts/                 dev.js（并行起服务）、start-server.js
+├── docs/                    本文档、API-MAP、TUTORIAL、创建需求使用用例
 └── data/                    运行时数据（nedb + job-logs，可通过配置改位置）
 ```
 
@@ -206,9 +195,6 @@ worktree-manager/
 | 依赖 | 用途 | 本机验证版本 |
 | --- | --- | --- |
 | **Vite 5** | 前端构建（`npm run build:web`）；运行期不需要 | 5.4.x（随 `web/package.json` 安装）✅ |
-| **Electron 33 + electron-builder 25** | 打 Electron 桌面版 | 随 `desktop-electron/package.json` 安装，构建已验证 |
-| **Rust 工具链 + @tauri-apps/cli 2** | 打 Tauri 桌面版 | **本机未安装 Rust（cargo 不在 PATH）**，仅完成过 Bun 侧 sidecar 编译 |
-| **Bun** | Tauri 方案用它把后端编译成单文件 sidecar | **1.4.4** ✅ |
 | **vitest 2** | 跑服务端测试 | 2.1.9 ✅ |
 
 ### 操作系统
@@ -265,11 +251,9 @@ worktree-manager/
 | --- | --- | --- |
 | `WORKTREE_MANAGER_HOST` | `127.0.0.1` | 监听地址；`start.bat` 设为 `0.0.0.0` 以允许局域网访问 |
 | `WORKTREE_MANAGER_PORT` | `5210` | 服务端口 |
-| `WORKTREE_MANAGER_WEB_DIST` | `<根>/web/dist` | 前端产物目录（桌面壳打包后路径会变） |
-| `WORKTREE_MANAGER_APP_DATA` | `<根>/data` | 数据目录（桌面壳注入可写位置） |
-| `WORKTREE_MANAGER_API` | `http://127.0.0.1:5210` | **仅 ai-tools 使用**，MCP server 找平台的地址 |
-
-> 桌面壳（Electron/Tauri）会注入 `WEB_DIST` 与 `APP_DATA`，因为打包后 `import.meta.url` 相对推算会失效。
+| `WORKTREE_MANAGER_WEB_DIST` | `<根>/web/dist` | 自定义前端产物目录 |
+| `WORKTREE_MANAGER_APP_DATA` | `<根>/data` | 自定义便携数据目录 |
+| `WORKTREE_MANAGER_API` | `http://127.0.0.1:5210` | **仅 ai-tools 使用**，MCP server 与 Skill 找平台的地址 |
 
 ---
 
@@ -280,8 +264,7 @@ worktree-manager/
 | 新接口 | `server/src/routes/` 加模块 → `app.js` 注册 → `web/src/api/client.js` 加封装 → 同步 `docs/API-MAP.md` |
 | 新业务能力 | `server/src/core/` 加模块（保持无 HTTP 依赖，便于单测） |
 | 新页面/页签 | `web/src/App.jsx` 的 `APP_TAB_LIST` + 对应 Panel 组件 |
-| 新 AI 工具 | `ai-tools/mcp-server/index.js` 加 `mcpServer.tool(...)`；同步 `ai-tools/skill/worktree-manager/references/api-endpoints.md` |
-| 新桌面端能力 | `desktop-electron/main.js`（托盘/通知/开机自启等） |
+| 新 AI 工具 | `ai-tools/mcp-server/index.js` 加 `mcpServer.tool(...)`；同步 `ai-tools/skill/worktree-manager/SKILL.md` |
 
 ---
 

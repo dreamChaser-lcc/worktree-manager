@@ -54,7 +54,7 @@ export function createApp() {
   koaApplication.use(apiRouter.routes());
   koaApplication.use(apiRouter.allowedMethods());
 
-  // 前端构建产物存在时静态托管，否则提示先构建（桌面壳注入 WORKTREE_MANAGER_WEB_DIST 时打印实际路径便于排查）
+  // 前端构建产物存在时静态托管，否则提示先构建
   const webDistExists = fs.existsSync(serverConfig.webDistPath);
   console.log(
     `[worktree-manager] 前端静态目录: ${serverConfig.webDistPath} (存在: ${webDistExists})`
