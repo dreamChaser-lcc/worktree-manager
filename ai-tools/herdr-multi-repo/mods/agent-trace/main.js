@@ -109,6 +109,14 @@ function alphaBg(hex, suffix = "22") {
   return hex;
 }
 
+function categoryColor(t, category) {
+  if (category === "read") return t.accent;
+  if (category === "edit" || category === "write") return t.ansi2 || t.done || t.accent;
+  if (category === "run") return t.ansi3 || t.blocked || t.accent;
+  if (category === "search") return t.ansi6 || t.accent;
+  return t.muted;
+}
+
 export default class AgentTrace extends View {
   init(_props, cx) {
     const p = props();
@@ -120,7 +128,8 @@ export default class AgentTrace extends View {
       this.turnIndex = p.turnIndex;
       this.onlySpike = false;
       this.promptExpanded = false;
-      this.selectedStepId = this.pickInitialStepId(this.trace, this.turnIndex);
+      this.replExpanded = false;
+      this.selectedStepId = this.pickInitialStepId(this.trace, this.turnIndex, p.initialStepId || "");
       this.modalFocus = cx.focus_handle();
       this.modalFocus.focus();
       return;
@@ -143,6 +152,7 @@ export default class AgentTrace extends View {
     this.trace = null;
     this.lastUpdatedAt = "";
     this.maxTurns = 40;
+    this.expandedActTurns = new Map(); // turnIndex -> boolean 手动覆写展开态
 
     if (checking()) return;
 
@@ -160,9 +170,12 @@ export default class AgentTrace extends View {
     });
   }
 
-  pickInitialStepId(trace, turnIndex) {
+  pickInitialStepId(trace, turnIndex, preferredStepId = "") {
     const turn = (trace?.turns || []).find((t) => t.turnIndex === turnIndex);
     if (!turn || !Array.isArray(turn.steps) || turn.steps.length === 0) return "";
+    if (preferredStepId && turn.steps.some((s) => s.id === preferredStepId)) {
+      return preferredStepId;
+    }
     const spike = turn.steps.find(isStepSpike);
     return (spike || turn.steps[0]).id;
   }
@@ -225,7 +238,7 @@ export default class AgentTrace extends View {
     }
   }
 
-  openInspectorModal(turnIndex) {
+  openInspectorModal(turnIndex, initialStepId = "") {
     if (!this.trace) return;
     openOverlay({
       mod: "agent-trace",
@@ -235,7 +248,8 @@ export default class AgentTrace extends View {
       props: {
         modal: true,
         trace: this.trace,
-        turnIndex
+        turnIndex,
+        initialStepId
       }
     });
   }
@@ -244,7 +258,8 @@ export default class AgentTrace extends View {
     this.turnIndex = nextTurnIndex;
     this.onlySpike = false;
     this.promptExpanded = false;
-    this.selectedStepId = this.pickInitialStepId(this.trace, nextTurnIndex);
+    this.replExpanded = false;
+    this.selectedStepId = this.pickInitialStepId(this.trace, nextTurnIndex, "");
     cx.notify();
   }
 
@@ -593,14 +608,21 @@ export default class AgentTrace extends View {
                           const spike = isStepSpike(step);
                           const selected = activeStep && step.id === activeStep.id;
                           const primaryTool = step.toolCalls[0];
-                          const kindLabel = primaryTool
-                            ? `${primaryTool.name}${step.toolCalls.length > 1 ? ` +${step.toolCalls.length - 1}` : ""}`
-                            : step.assistantText
-                              ? "最终回复"
-                              : "纯思考";
-                          const sub = primaryTool
-                            ? primaryTool.summary
-                            : compactPreview(step.reasoning, 46);
+                          const kindLabel =
+                            step.headline ||
+                            (primaryTool
+                              ? `${primaryTool.name}${step.toolCalls.length > 1 ? ` +${step.toolCalls.length - 1}` : ""}`
+                              : step.assistantText
+                                ? "生成最终答复"
+                                : "思考分析");
+                          const sub =
+                            step.toolCalls.length > 1
+                              ? step.toolCalls
+                                  .map((tc) => `${tc.display?.verb || tc.name} ${tc.display?.target || ""}`.trim())
+                                  .join(" · ")
+                              : primaryTool
+                                ? primaryTool.summary
+                                : compactPreview(step.reasoning, 46);
 
                           return v_flex()
                             .id(`at-step-${step.id}`)
@@ -615,6 +637,7 @@ export default class AgentTrace extends View {
                             .hover((s) => s.bg(selected ? t.selected : t.hover))
                             .on_click((_e, cx) => {
                               this.selectedStepId = step.id;
+                              this.replExpanded = false;
                               cx.notify();
                             })
                             .child(
@@ -714,8 +737,11 @@ export default class AgentTrace extends View {
                           .child(`工具调用 (${activeStep.toolCalls.length})`)
                       )
                       .children(
-                        activeStep.toolCalls.map((tc) =>
-                          v_flex()
+                        activeStep.toolCalls.map((tc) => {
+                          const d = tc.display || {};
+                          const catColor = categoryColor(t, d.category);
+                          const delColor = t.ansi1 || warnColor;
+                          return v_flex()
                             .id(`at-tc-${tc.callId}`)
                             .flex_none()
                             .p(10)
@@ -726,27 +752,72 @@ export default class AgentTrace extends View {
                             .border_color(t.border)
                             .child(
                               h_flex()
-                                .gap(8)
+                                .gap(6)
                                 .items_center()
                                 .child(
                                   div()
                                     .flex_none()
-                                    .text_size(12)
+                                    .px(5)
+                                    .py(1)
+                                    .rounded(4)
+                                    .bg(alphaBg(catColor, "26"))
+                                    .text_size(10.5)
                                     .font_semibold()
-                                    .text_color(cyanColor)
-                                    .child(tc.name)
+                                    .text_color(catColor)
+                                    .child(d.verb || tc.name)
                                 )
                                 .child(
                                   div()
                                     .flex_1()
                                     .min_w(0)
                                     .truncate()
-                                    .text_size(11.5)
-                                    .text_color(t.muted)
-                                    .child(tc.summary || "")
+                                    .text_size(12)
+                                    .font_semibold()
+                                    .text_color(t.foreground)
+                                    .child(d.target || tc.summary || tc.name)
                                 )
-                                .when(Boolean(tc.resultTitle), (row) =>
-                                  row.child(div().flex_none().text_size(11).text_color(goodColor).child(tc.resultTitle))
+                                .when(Boolean(d.detail), (row) =>
+                                  row.child(div().flex_none().text_size(11).text_color(t.dim).child(d.detail))
+                                )
+                                .when(d.addedLines !== null && d.addedLines !== undefined, (row) =>
+                                  row.child(
+                                    h_flex()
+                                      .gap(4)
+                                      .flex_none()
+                                      .text_size(11)
+                                      .font_semibold()
+                                      .child(div().text_color(goodColor).child(`+${d.addedLines}`))
+                                      .when(d.removedLines !== null && d.removedLines !== undefined, (df) =>
+                                        df.child(div().text_color(delColor).child(`-${d.removedLines}`))
+                                      )
+                                  )
+                                )
+                                .when(Boolean(tc.isPtcChild), (row) =>
+                                  row.child(
+                                    div()
+                                      .flex_none()
+                                      .px(5)
+                                      .py(1)
+                                      .rounded(99)
+                                      .bg(alphaBg(t.accent, "22"))
+                                      .text_size(9.5)
+                                      .font_semibold()
+                                      .text_color(t.accent)
+                                      .child("PTC")
+                                  )
+                                )
+                                .when(Boolean(tc.durationMs || tc.resultTitle), (row) =>
+                                  row.child(
+                                    div()
+                                      .flex_none()
+                                      .text_size(10.5)
+                                      .text_color(t.dim)
+                                      .child(
+                                        [tc.durationMs ? fmtDur(tc.durationMs) : "", tc.resultTitle || ""]
+                                          .filter(Boolean)
+                                          .join(" · ")
+                                      )
+                                  )
                                 )
                             )
                             .when(Boolean(tc.argumentsText), (box) =>
@@ -801,7 +872,47 @@ export default class AgentTrace extends View {
                                       )
                                   )
                               )
-                            )
+                            );
+                        })
+                      )
+                  );
+                }
+
+                if (Array.isArray(activeStep.replContainers) && activeStep.replContainers.length > 0) {
+                  const totalChildren = activeStep.replContainers.reduce((n, r) => n + (r.childCount || 0), 0);
+                  detailChildren.push(
+                    v_flex()
+                      .flex_none()
+                      .gap(6)
+                      .child(
+                        div()
+                          .id("at-modal-repl-toggle")
+                          .cursor_pointer()
+                          .text_size(11.5)
+                          .text_color(t.muted)
+                          .hover((s) => s.text_color(t.foreground))
+                          .on_click((_e, cx) => {
+                            this.replExpanded = !this.replExpanded;
+                            cx.notify();
+                          })
+                          .child(
+                            `${this.replExpanded ? "▾" : "▸"} 原始 REPL 编排代码 (${activeStep.replContainers.length} 段 · ${totalChildren} 个子工具)`
+                          )
+                      )
+                      .when(this.replExpanded, (box) =>
+                        box.children(
+                          activeStep.replContainers.map((rc) =>
+                            v_flex()
+                              .id(`at-rc-${rc.callId}`)
+                              .p(10)
+                              .gap(4)
+                              .rounded(6)
+                              .bg(t.chrome)
+                              .border_1()
+                              .border_color(t.border)
+                              .child(div().text_size(11).text_color(t.dim).child(rc.description || "REPL"))
+                              .child(div().text_size(11).text_color(t.foreground).child(rc.code || ""))
+                          )
                         )
                       )
                   );
@@ -1241,6 +1352,15 @@ export default class AgentTrace extends View {
                     const m = turn.metrics || {};
                     const spikeCount = turn.steps.filter(isStepSpike).length;
                     const replyPreview = compactPreview(turn.assistantReply, 180);
+                    const activities = Array.isArray(turn.activities) ? turn.activities : [];
+                    const hasAct = activities.length > 0;
+                    const manualOpen = this.expandedActTurns.has(turn.turnIndex)
+                      ? this.expandedActTurns.get(turn.turnIndex)
+                      : null;
+                    const actOpen = manualOpen !== null ? manualOpen : turn.status === "running";
+                    const goodColor = t.ansi2 || t.done || t.accent;
+                    const delColor = t.ansi1 || warnColor;
+
                     return v_flex()
                       .id(`at-turn-card-${turn.turnIndex}`)
                       .flex_none()
@@ -1284,6 +1404,164 @@ export default class AgentTrace extends View {
                               .child(fmtClock(turn.startedAt))
                           )
                       )
+                      // Antigravity 风格轻折叠语义执行轨迹条
+                      .when(hasAct, (card) =>
+                        card.child(
+                          v_flex()
+                            .border_b(1)
+                            .border_color(t.border)
+                            .bg(t.background)
+                            .child(
+                              h_flex()
+                                .id(`at-act-toggle-${turn.turnIndex}`)
+                                .px(10)
+                                .py(6)
+                                .gap(6)
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover((s) => s.bg(t.hover))
+                                .on_click((_e, cx) => {
+                                  this.expandedActTurns.set(turn.turnIndex, !actOpen);
+                                  cx.notify();
+                                })
+                                .child(
+                                  h_flex()
+                                    .gap(5)
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .child(
+                                      div()
+                                        .flex_none()
+                                        .text_size(11)
+                                        .font_semibold()
+                                        .text_color(turn.status === "running" ? t.accent : goodColor)
+                                        .child(turn.status === "running" ? "●" : "✓")
+                                    )
+                                    .child(
+                                      div()
+                                        .flex_none()
+                                        .text_size(11)
+                                        .font_semibold()
+                                        .text_color(t.foreground)
+                                        .child(
+                                          turn.status === "running"
+                                            ? "正在执行"
+                                            : turn.durationMs > 0
+                                              ? `已执行 ${fmtDur(turn.durationMs)}`
+                                              : "执行完成"
+                                        )
+                                    )
+                                    .when(Boolean(turn.activitySummary), (r) =>
+                                      r.child(
+                                        div()
+                                          .flex_1()
+                                          .min_w(0)
+                                          .truncate()
+                                          .text_size(11)
+                                          .text_color(t.muted)
+                                          .child(`· ${turn.activitySummary}`)
+                                      )
+                                    )
+                                )
+                                .child(
+                                  div()
+                                    .flex_none()
+                                    .text_size(10.5)
+                                    .text_color(t.dim)
+                                    .child(actOpen ? "▴ 收起" : "▾ 轨迹")
+                                )
+                            )
+                            .when(actOpen, (sec) =>
+                              sec.child(
+                                v_flex()
+                                  .ml(12)
+                                  .pl(8)
+                                  .pr(8)
+                                  .pb(7)
+                                  .gap(2)
+                                  .border_l(2)
+                                  .border_color(t.border)
+                                  .children(
+                                    activities.map((act) => {
+                                      if (act.kind === "thought") {
+                                        return h_flex()
+                                          .id(`at-act-row-${turn.turnIndex}-${act.id}`)
+                                          .px(6)
+                                          .py(3)
+                                          .rounded(4)
+                                          .items_center()
+                                          .justify_between()
+                                          .cursor_pointer()
+                                          .hover((s) => s.bg(t.hover))
+                                          .on_click(() => this.openInspectorModal(turn.turnIndex, act.stepId))
+                                          .child(
+                                            div()
+                                              .text_size(11)
+                                              .text_color(t.dim)
+                                              .child(`思考${act.durationMs > 0 ? ` ${fmtDur(act.durationMs)}` : ""}`)
+                                          )
+                                          .child(div().text_size(11).text_color(t.dim).child("›"));
+                                      }
+                                      const catColor = categoryColor(t, act.category);
+                                      return h_flex()
+                                        .id(`at-act-row-${turn.turnIndex}-${act.id}`)
+                                        .px(6)
+                                        .py(3)
+                                        .gap(6)
+                                        .rounded(4)
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover((s) => s.bg(t.hover))
+                                        .on_click(() => this.openInspectorModal(turn.turnIndex, act.stepId))
+                                        .child(
+                                          div()
+                                            .flex_none()
+                                            .px(4)
+                                            .py(1)
+                                            .rounded(3)
+                                            .bg(alphaBg(catColor, "26"))
+                                            .text_size(10)
+                                            .font_semibold()
+                                            .text_color(catColor)
+                                            .child(act.verb)
+                                        )
+                                        .child(
+                                          div()
+                                            .flex_1()
+                                            .min_w(0)
+                                            .truncate()
+                                            .text_size(11)
+                                            .text_color(t.foreground)
+                                            .child(act.target)
+                                        )
+                                        .when(Boolean(act.detail), (r) =>
+                                          r.child(div().flex_none().text_size(10.5).text_color(t.dim).child(act.detail))
+                                        )
+                                        .when(act.addedLines !== null && act.addedLines !== undefined, (r) =>
+                                          r.child(
+                                            h_flex()
+                                              .gap(3)
+                                              .flex_none()
+                                              .text_size(10.5)
+                                              .font_semibold()
+                                              .child(div().text_color(goodColor).child(`+${act.addedLines}`))
+                                              .when(act.removedLines !== null && act.removedLines !== undefined, (df) =>
+                                                df.child(div().text_color(delColor).child(`-${act.removedLines}`))
+                                              )
+                                          )
+                                        )
+                                        .when(act.durationMs > 0, (r) =>
+                                          r.child(div().flex_none().text_size(10).text_color(t.dim).child(fmtDur(act.durationMs)))
+                                        )
+                                        .child(div().flex_none().text_size(11).text_color(t.dim).child("›"));
+                                    })
+                                  )
+                              )
+                            )
+                        )
+                      )
                       // 卡片回复预览
                       .child(
                         div()
@@ -1294,7 +1572,7 @@ export default class AgentTrace extends View {
                           .child(
                             replyPreview ||
                               (turn.status === "running"
-                                ? "Agent 正在思考或执行工具，点击下方查看实时步骤…"
+                                ? "Agent 正在思考或执行工具，上方实时显示执行轨迹…"
                                 : "（本轮无文本答复，点击下方查看工具步骤）")
                           )
                       )
@@ -1358,7 +1636,7 @@ export default class AgentTrace extends View {
                               .font_semibold()
                               .text_color(t.accent)
                               .hover((s) => s.bg(alphaBg(t.accent, "3c")))
-                              .on_click(() => this.openInspectorModal(turn.turnIndex))
+                              .on_click(() => this.openInspectorModal(turn.turnIndex, ""))
                               .child(`检视 (${turn.steps.length}步) ↗`)
                           )
                       );
