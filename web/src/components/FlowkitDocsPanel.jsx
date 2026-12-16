@@ -9,6 +9,12 @@ import {
 import { usePendingActions } from '../utils/usePendingActions.js';
 import { formatDateTimeText } from '../utils/format-date-time.js';
 import { toast } from '../utils/toast.js';
+import {
+  MARKDOWN_THEME_OPTIONS,
+  readMarkdownTheme,
+  setMarkdownTheme,
+  subscribeMarkdownTheme
+} from '../utils/markdown-theme.js';
 import { FlowkitSelfTestCard } from './FlowkitSelfTestCard.jsx';
 import {
   FLOWKIT_PHASE_LABEL_MAP,
@@ -67,7 +73,10 @@ export function FlowkitDocsPanel() {
   const [outlineItemList, setOutlineItemList] = useState([]);
   const [outlineVisible, setOutlineVisible] = useState(true);
   const [showRawSelfTest, setShowRawSelfTest] = useState(false);
+  const [mdTheme, setMdTheme] = useState(() => readMarkdownTheme());
   const pending = usePendingActions();
+
+  useEffect(() => subscribeMarkdownTheme(setMdTheme), []);
 
   async function refreshOverview() {
     await pending.run('flowkit-overview', async () => {
@@ -427,6 +436,21 @@ export function FlowkitDocsPanel() {
                         {showRawSelfTest ? '查看自测卡片' : '查看原始 JSON'}
                       </button>
                     ) : null}
+                    {!isSelfTestView ? (
+                      <select
+                        className="md-theme-select"
+                        aria-label="切换 Markdown 阅读主题"
+                        title="切换 Markdown 阅读主题"
+                        value={mdTheme}
+                        onChange={(e) => setMarkdownTheme(e.target.value)}
+                      >
+                        {MARKDOWN_THEME_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            主题：{opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
                     {!isSelfTestView && outlineItemList.length > 0 ? (
                       <button
                         type="button"
@@ -447,14 +471,14 @@ export function FlowkitDocsPanel() {
                     </button>
                   </div>
                 </div>
-                <div className="flowkit-docs-document-body">
+                <div className={`flowkit-docs-document-body flowkit-md-theme-${mdTheme}`}>
                   {isSelfTestView ? (
                     <FlowkitSelfTestCard taskId={selectedTaskId} rawContent={documentContent} />
                   ) : (
                     <>
                       <article
                         ref={articleElementRef}
-                        className="flowkit-markdown"
+                        className={`flowkit-markdown flowkit-markdown-${mdTheme}`}
                         dangerouslySetInnerHTML={{ __html: renderedDocumentHtml }}
                       />
                       {outlineVisible && outlineItemList.length > 0 ? (
