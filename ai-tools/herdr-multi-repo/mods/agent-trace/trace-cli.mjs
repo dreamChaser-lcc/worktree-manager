@@ -1,0 +1,249 @@
+#!/usr/bin/env node
+/**
+ * 独立运行的本地 JSONL 会话思考链路读取脚本（供 Herdr App agent-trace Mod 调用）。
+ *
+ * 特点：
+ * - 零第三方依赖，直接复用同目录的 session-trace-parser.js；
+ * - 完全不依赖 worktree-manager 平台后端运行；
+ * - 兼容 CodeBuddy CLI（~/.codebuddy/projects）与 Claude Code（~/.claude/projects）；
+ * - 支持多仓工作区父目录智能匹配（若当前 cwd 在需求根目录，可自动匹配旗下子仓库的活跃会话）。
+ *
+ * 用法：node trace-cli.mjs <cwd> [sessionId] [maxTurns]
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { parseSessionTraceJsonl } from './session-trace-parser.mjs';
+
+const HEAD_META_READ_BYTES = 24 * 1024;
+const MAX_TRACE_FILE_BYTES = 32 * 1024 * 1024;
+
+function normalizePathCompareKey(rawPath) {
+  return String(rawPath || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[a-z]:[\\/]+/, (match) => `${match[0]}-`)
+    .replace(/[:\\/_\s]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+function normalizeCompactTitle(rawText, maxLen = 48) {
+  const oneLine = String(rawText || '')
+    .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!oneLine) return '';
+  return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen)}…` : oneLine;
+}
+
+function readPreviewTitle(filePath, size) {
+  try {
+    const readLen = Math.min(size, HEAD_META_READ_BYTES);
+    const buffer = Buffer.alloc(readLen);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      fs.readSync(fd, buffer, 0, readLen, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buffer.toString('utf8').split(/\r?\n/);
+    let firstPrompt = '';
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (obj.type === 'ai-title' && typeof obj.title === 'string' && obj.title.trim()) {
+        return normalizeCompactTitle(obj.title);
+      }
+      if (!firstPrompt && obj.type === 'message' && obj.role === 'user') {
+        const content = obj.content;
+        if (typeof content === 'string') {
+          const cleaned = normalizeCompactTitle(content);
+          if (cleaned && !cleaned.startsWith('<')) firstPrompt = cleaned;
+        } else if (Array.isArray(content)) {
+          for (const item of content) {
+            const cleaned = normalizeCompactTitle(item?.text || item?.content || '');
+            if (cleaned && !cleaned.startsWith('<')) {
+              firstPrompt = cleaned;
+              break;
+            }
+          }
+        }
+      } else if (!firstPrompt && obj.type === 'user' && obj.message) {
+        const content = obj.message.content;
+        if (typeof content === 'string') {
+          const cleaned = normalizeCompactTitle(content);
+          if (cleaned && !cleaned.startsWith('<')) firstPrompt = cleaned;
+        } else if (Array.isArray(content)) {
+          for (const item of content) {
+            if (item?.type === 'text' && typeof item.text === 'string') {
+              const cleaned = normalizeCompactTitle(item.text);
+              if (cleaned && !cleaned.startsWith('<')) {
+                firstPrompt = cleaned;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    return firstPrompt;
+  } catch {
+    return '';
+  }
+}
+
+function collectSessionFiles(cwd, limit = 15) {
+  const targetNormKey = normalizePathCompareKey(cwd);
+  if (!targetNormKey) return [];
+
+  const roots = [
+    { provider: 'codebuddy', root: path.join(os.homedir(), '.codebuddy', 'projects') },
+    { provider: 'claude', root: path.join(os.homedir(), '.claude', 'projects') }
+  ];
+
+  const exactMatches = [];
+  const childMatches = [];
+
+  for (const { provider, root } of roots) {
+    if (!fs.existsSync(root)) continue;
+    let dirs;
+    try {
+      dirs = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const dirent of dirs) {
+      if (!dirent.isDirectory()) continue;
+      const dirNormKey = normalizePathCompareKey(dirent.name);
+      const isExact = dirNormKey === targetNormKey;
+      const isChild = !isExact && dirNormKey.startsWith(`${targetNormKey}-`);
+      if (!isExact && !isChild) continue;
+
+      const fullDir = path.join(root, dirent.name);
+      let files;
+      try {
+        files = fs.readdirSync(fullDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const fileEnt of files) {
+        if (!fileEnt.isFile() || !fileEnt.name.endsWith('.jsonl')) continue;
+        const fullFilePath = path.join(fullDir, fileEnt.name);
+        try {
+          const stat = fs.statSync(fullFilePath);
+          if (stat.size <= 0) continue;
+          const item = {
+            provider,
+            filePath: fullFilePath,
+            sessionId: fileEnt.name.replace(/\.jsonl$/i, ''),
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            updatedAt: new Date(stat.mtimeMs).toISOString()
+          };
+          if (isExact) exactMatches.push(item);
+          else childMatches.push(item);
+        } catch {
+          // 忽略单个文件异常
+        }
+      }
+    }
+  }
+
+  const chosen = exactMatches.length > 0 ? exactMatches : childMatches;
+  chosen.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return chosen.slice(0, limit).map((item) => ({
+    ...item,
+    title: readPreviewTitle(item.filePath, item.size) || item.sessionId.slice(0, 8)
+  }));
+}
+
+function main() {
+  const cwd = String(process.argv[2] || '').trim();
+  const requestedSessionId = String(process.argv[3] || '').trim();
+  const rawMaxTurns = process.argv[4];
+  const maxTurns =
+    rawMaxTurns !== undefined && rawMaxTurns !== '' && Number.isFinite(Number(rawMaxTurns))
+      ? Math.max(0, Math.min(200, Math.round(Number(rawMaxTurns))))
+      : 40;
+
+  if (!cwd) {
+    process.stdout.write(JSON.stringify({ available: false, reason: 'missing-cwd', sessions: [], trace: null }));
+    return;
+  }
+
+  const sessions = collectSessionFiles(cwd, 15);
+  if (sessions.length === 0) {
+    process.stdout.write(JSON.stringify({ available: false, reason: 'no-session-file', cwd, sessions: [], trace: null }));
+    return;
+  }
+
+  const target = requestedSessionId
+    ? sessions.find((s) => s.sessionId === requestedSessionId) || sessions[0]
+    : sessions[0];
+
+  const sessionsPublic = sessions.map((s) => ({
+    sessionId: s.sessionId,
+    provider: s.provider,
+    title: s.title,
+    updatedAt: s.updatedAt,
+    size: s.size,
+    isLatest: s.sessionId === sessions[0].sessionId
+  }));
+
+  if (target.size > MAX_TRACE_FILE_BYTES) {
+    process.stdout.write(
+      JSON.stringify({
+        available: false,
+        reason: 'file-too-large',
+        cwd,
+        sessionId: target.sessionId,
+        sessions: sessionsPublic,
+        trace: null
+      })
+    );
+    return;
+  }
+
+  try {
+    const rawContent = fs.readFileSync(target.filePath, 'utf8');
+    const parsed = parseSessionTraceJsonl(rawContent, {
+      provider: target.provider,
+      sessionId: target.sessionId,
+      maxTurns
+    });
+    process.stdout.write(
+      JSON.stringify({
+        available: true,
+        cwd,
+        sessionId: target.sessionId,
+        provider: target.provider,
+        updatedAt: target.updatedAt,
+        sessions: sessionsPublic,
+        trace: {
+          ...parsed,
+          title: normalizeCompactTitle(parsed.title || target.title, 72)
+        }
+      })
+    );
+  } catch (err) {
+    process.stdout.write(
+      JSON.stringify({
+        available: false,
+        reason: 'read-failed',
+        error: String(err?.message || err),
+        cwd,
+        sessions: sessionsPublic,
+        trace: null
+      })
+    );
+  }
+}
+
+main();

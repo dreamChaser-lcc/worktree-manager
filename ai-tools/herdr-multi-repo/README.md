@@ -21,6 +21,10 @@
 4. **内联 + 大屏 Review 预览、全文 Diff、右侧改动概览条与跳转源文件**
    - 点击文件在右侧面板内直接预览 Diff / 源码，顶部支持 **`← 返回`**、**`↑` / `↓` 改动块跳转**、**`全文` / `全文 ✓`**（一键切换 `-U99999` 全文对比与默认 `-U3` 精简对比）、**`源文件` / `← Diff`** 双向切换与 **`↗ 大屏`**（弹出宽屏模态窗口，`Esc` 关闭）。
    - Diff 增删行采用高对比度绿/红底色 + 左侧 3px 彩色竖条 + `+`/`−` 符号列；右侧带 IDE 风格**改动概览条（Overview Ruler）**，标示整份文件的所有新增（绿）/删除（红）/修改（黄）位置，点击任意色块直接居中跳转到对应改动。
+5. **`Trace` 思考链路与消耗检查器面板（独立运行，不依赖平台后端）**
+   - 自动跟随当前聚焦终端目录读取本地 `~/.codebuddy/projects/*.jsonl` 与 `~/.claude/projects/*.jsonl`（复用与 Web 端同源的零依赖 `session-trace-parser.mjs`），即使未启动 `worktree-manager` 服务也可独立工作。
+   - 顶栏展示整会话总积分、累计 Token、平均缓存命中率，支持「最新在前 / 时间正序」、自动刷新与同目录历史会话切换。
+   - 每轮问答卡片支持点击 **`检视 (N步) ↗`** 弹出 `1060×740` 原生大屏工程检查器弹窗（左列步骤导航目录 + 仅异常步筛选，右列完整思考正文、工具入参/输出与单步积分/缓存明细；支持 `←` / `→` 切轮与 `Esc` 秒关）。
 
 ---
 
@@ -37,7 +41,13 @@ ai-tools/herdr-multi-repo/
 │   │   ├── main.js
 │   │   ├── mod.json
 │   │   └── multi-repo.svg
-│   └── tabs-multirepo/                        顶部栏克隆 Mod（在 Files / Changes 旁加 Multi-Repo 按钮）
+│   ├── agent-trace/                           独立运行的 Agent 思考链路与消耗检查器 Mod
+│   │   ├── main.js
+│   │   ├── mod.json
+│   │   ├── trace.svg
+│   │   ├── trace-cli.mjs
+│   │   └── session-trace-parser.mjs
+│   └── tabs-multirepo/                        顶部栏克隆 Mod（在 Files / Changes 旁加 Multi-Repo 与 Trace 按钮）
 │       ├── main.js
 │       └── mod.json
 └── layouts/

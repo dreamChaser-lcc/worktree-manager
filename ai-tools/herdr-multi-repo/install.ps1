@@ -20,11 +20,18 @@ if (-not (Test-Path $herdrHome)) {
 
 $modsDst = Join-Path $herdrHome "mods"
 $layoutsDst = Join-Path $herdrHome "layouts"
-New-Item -ItemType Directory -Path (Join-Path $modsDst "multi-repo"), (Join-Path $modsDst "tabs-multirepo"), $layoutsDst -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $modsDst "multi-repo"), (Join-Path $modsDst "tabs-multirepo"), (Join-Path $modsDst "agent-trace"), $layoutsDst -Force | Out-Null
+
+# 0. 若仓库中存在后端共用解析引擎，先同步最新份到 agent-trace Mod（保持单一事实来源）
+$sharedParserSrc = Join-Path $srcRoot "..\..\server\src\core\session-trace-parser.js"
+if (Test-Path $sharedParserSrc) {
+  Copy-Item $sharedParserSrc (Join-Path $srcRoot "mods\agent-trace\session-trace-parser.mjs") -Force
+}
 
 # 1. 复制 Mods
 Copy-Item (Join-Path $srcRoot "mods\multi-repo\*") (Join-Path $modsDst "multi-repo\") -Force
 Copy-Item (Join-Path $srcRoot "mods\tabs-multirepo\*") (Join-Path $modsDst "tabs-multirepo\") -Force
+Copy-Item (Join-Path $srcRoot "mods\agent-trace\*") (Join-Path $modsDst "agent-trace\") -Force
 
 # 2. 复制 Layout（零第三方 Mod 依赖：Files/Changes 直接使用 Herdr App 官方内置面板）
 Copy-Item (Join-Path $srcRoot "layouts\workbench-multirepo.json") $layoutsDst -Force
@@ -47,6 +54,7 @@ if ($herdrBin) {
   Write-Host "[INFO] 使用 $herdrBin 校验 Mod..."
   & $herdrBin check (Join-Path $modsDst "multi-repo")
   & $herdrBin check (Join-Path $modsDst "tabs-multirepo")
+  & $herdrBin check (Join-Path $modsDst "agent-trace")
 
   if (-not $NoSwitch) {
     try {

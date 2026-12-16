@@ -115,7 +115,9 @@ export default class Tabs extends View {
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
     const baseEnabled = shared("workspace.panels") ?? ["files", "changes"];
-    const enabled = baseEnabled.includes("multi-repo") ? baseEnabled : [...baseEnabled, "multi-repo"];
+    const enabled = [...baseEnabled];
+    if (!enabled.includes("multi-repo")) enabled.push("multi-repo");
+    if (!enabled.includes("agent-trace")) enabled.push("agent-trace");
     this.syncPanel(space, panel, body, enabled);
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -137,6 +139,7 @@ export default class Tabs extends View {
       .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
       .child(panelButton("multi-repo", "Multi-Repo", "mods/multi-repo/multi-repo.svg"))
+      .child(panelButton("agent-trace", "Trace", "mods/agent-trace/trace.svg"))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

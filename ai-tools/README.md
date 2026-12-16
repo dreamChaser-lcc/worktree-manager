@@ -7,7 +7,8 @@
 ```
 ai-tools/
 ├── install.mjs                     一键部署脚本
-├── herdr-multi-repo/               Herdr App 多仓库 Review Mod（见 [herdr-multi-repo/README.md](./herdr-multi-repo/README.md)）
+├── herdr-codebuddy/                Herdr App CodeBuddy CLI 识别与状态上报套件（见 [herdr-codebuddy/README.md](./herdr-codebuddy/README.md)）
+├── herdr-multi-repo/               Herdr App 多仓库 Review + Trace 思考链路 Mod（见 [herdr-multi-repo/README.md](./herdr-multi-repo/README.md)）
 ├── mcp-server/                     MCP server（stdio）
 │   ├── package.json
 │   └── index.js                    6 个工具

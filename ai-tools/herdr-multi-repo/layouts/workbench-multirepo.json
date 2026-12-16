@@ -167,6 +167,13 @@
                       "content": {
                         "mod": "multi-repo"
                       }
+                    },
+                    {
+                      "id": "agent-trace",
+                      "type": "block",
+                      "content": {
+                        "mod": "agent-trace"
+                      }
                     }
                   ]
                 }

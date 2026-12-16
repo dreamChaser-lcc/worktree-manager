@@ -1,0 +1,1371 @@
+// Agent Trace Mod for Herdr App
+// Standalone native GPUI panel & inspector modal for viewing CodeBuddy / Claude
+// thinking chains, tool calls, credits, tokens, and cache hit rates without
+// depending on any external web server.
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import {
+  spaces,
+  panes,
+  focused,
+  exec,
+  appHome,
+  checking,
+  theme,
+  props,
+  openOverlay,
+  closeOverlay
+} from "herdr";
+
+const normPath = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+const baseName = (p) => normPath(p).split("/").pop() || p || "";
+
+function fmtTok(count) {
+  const n = Number(count || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) {
+    const v = n / 1_000_000;
+    return `${v >= 100 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (n >= 1_000) {
+    const v = n / 1_000;
+    return `${v >= 100 ? Math.round(v) : v.toFixed(1).replace(/\.0$/, "")}K`;
+  }
+  return String(Math.round(n));
+}
+
+function fmtCredit(val) {
+  const n = Number(val || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 100) return n.toFixed(1).replace(/\.0$/, "");
+  return n.toFixed(2).replace(/\.?0+$/, "");
+}
+
+function fmtDur(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  const sec = n / 1000;
+  if (sec < 60) return `${sec.toFixed(1).replace(/\.0$/, "")}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
+function fmtClock(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+function fmtSessionTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function isStepSpike(step) {
+  const u = step?.usage;
+  if (!u) return false;
+  return Boolean(
+    (u.cacheHitRate !== null && u.cacheHitRate < 50 && u.inputTokens >= 10_000) ||
+      (u.hasCredit && u.credit >= 5)
+  );
+}
+
+function compactPreview(rawText, maxChars = 190) {
+  const cleaned = String(rawText || "")
+    .replace(/```[\s\S]*?```/g, "[代码块]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
+}
+
+function currentLocation() {
+  const space = spaces().find((s) => s.active);
+  const f = focused();
+  const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
+  const on =
+    f?.pane === null
+      ? f.terminal?.includes("/")
+        ? f.terminal.split("/")[0]
+        : null
+      : space?.machine ?? null;
+  return { cwd: pane?.cwd || f?.cwd || space?.folder || "", on };
+}
+
+function cacheColor(t, rate) {
+  if (rate === null || rate === undefined) return t.muted;
+  if (rate >= 70) return t.ansi2 || t.done || t.accent;
+  if (rate < 50) return t.ansi3 || t.blocked || t.accent;
+  return t.foreground;
+}
+
+function alphaBg(hex, suffix = "22") {
+  if (typeof hex === "string" && /^#[0-9a-fA-F]{6}$/.test(hex)) return hex + suffix;
+  return hex;
+}
+
+export default class AgentTrace extends View {
+  init(_props, cx) {
+    const p = props();
+
+    // 1) 大屏工程检查器弹窗模式
+    if (p?.modal && p?.trace) {
+      this.modal = true;
+      this.trace = p.trace;
+      this.turnIndex = p.turnIndex;
+      this.onlySpike = false;
+      this.promptExpanded = false;
+      this.selectedStepId = this.pickInitialStepId(this.trace, this.turnIndex);
+      this.modalFocus = cx.focus_handle();
+      this.modalFocus.focus();
+      return;
+    }
+
+    // 2) 右侧边栏面板模式
+    this.modal = false;
+    this.cwd = "";
+    this.remoteOn = null;
+    this.selectedSessionId = "";
+    this.showSessionPicker = false;
+    this.newestFirst = true;
+    this.autoRefresh = true;
+    this.loading = false;
+    this.inFlight = false;
+    this.error = "";
+    this.available = false;
+    this.reason = "";
+    this.sessions = [];
+    this.trace = null;
+    this.lastUpdatedAt = "";
+    this.maxTurns = 40;
+
+    if (checking()) return;
+
+    this.syncLocationAndLoad(cx, { force: true });
+    cx.timer.every(3000, (tickCx) => {
+      const loc = currentLocation();
+      const locChanged = loc.cwd !== this.cwd || loc.on !== this.remoteOn;
+      if (locChanged) {
+        this.selectedSessionId = "";
+        this.showSessionPicker = false;
+        this.syncLocationAndLoad(tickCx, { force: true });
+      } else if (this.autoRefresh) {
+        this.syncLocationAndLoad(tickCx, { silent: true });
+      }
+    });
+  }
+
+  pickInitialStepId(trace, turnIndex) {
+    const turn = (trace?.turns || []).find((t) => t.turnIndex === turnIndex);
+    if (!turn || !Array.isArray(turn.steps) || turn.steps.length === 0) return "";
+    const spike = turn.steps.find(isStepSpike);
+    return (spike || turn.steps[0]).id;
+  }
+
+  async syncLocationAndLoad(cx, { force = false, silent = false } = {}) {
+    if (this.inFlight) return;
+    const loc = currentLocation();
+    this.cwd = loc.cwd;
+    this.remoteOn = loc.on;
+
+    if (!loc.cwd) {
+      this.available = false;
+      this.reason = "missing-cwd";
+      this.trace = null;
+      this.sessions = [];
+      cx.notify();
+      return;
+    }
+
+    if (loc.on) {
+      this.available = false;
+      this.reason = "remote-not-supported";
+      this.trace = null;
+      this.sessions = [];
+      cx.notify();
+      return;
+    }
+
+    this.inFlight = true;
+    if (!silent) {
+      this.loading = true;
+      this.error = "";
+      cx.notify();
+    }
+
+    try {
+      const scriptPath = `${normPath(appHome())}/mods/agent-trace/trace-cli.mjs`;
+      const args = [scriptPath, loc.cwd, this.selectedSessionId || "", String(this.maxTurns)];
+      const res = await exec("node", args, { timeout: 12000 });
+      if (res.code !== 0) {
+        this.error = (res.stderr || res.stdout || "解析脚本执行失败").trim().slice(0, 240);
+        this.available = false;
+      } else {
+        const parsed = JSON.parse((res.stdout || "{}").trim() || "{}");
+        this.error = "";
+        this.available = Boolean(parsed.available && parsed.trace);
+        this.reason = parsed.reason || "";
+        this.sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+        if (force || parsed.updatedAt !== this.lastUpdatedAt || !this.trace || this.selectedSessionId) {
+          this.trace = parsed.trace || null;
+          this.lastUpdatedAt = parsed.updatedAt || "";
+        }
+      }
+    } catch (err) {
+      this.error = String(err?.message || err || "读取本地会话失败").slice(0, 240);
+    } finally {
+      this.inFlight = false;
+      this.loading = false;
+      cx.notify();
+    }
+  }
+
+  openInspectorModal(turnIndex) {
+    if (!this.trace) return;
+    openOverlay({
+      mod: "agent-trace",
+      kind: "dialog",
+      width: 1060,
+      height: 740,
+      props: {
+        modal: true,
+        trace: this.trace,
+        turnIndex
+      }
+    });
+  }
+
+  selectModalTurn(nextTurnIndex, cx) {
+    this.turnIndex = nextTurnIndex;
+    this.onlySpike = false;
+    this.promptExpanded = false;
+    this.selectedStepId = this.pickInitialStepId(this.trace, nextTurnIndex);
+    cx.notify();
+  }
+
+  renderModal(t) {
+    const close = () => closeOverlay(props().overlay);
+    const turns = this.trace?.turns || [];
+    const currentIdx = turns.findIndex((item) => item.turnIndex === this.turnIndex);
+    const turn = currentIdx >= 0 ? turns[currentIdx] : turns[turns.length - 1] || null;
+    if (!turn) {
+      return v_flex()
+        .id("at-modal-empty")
+        .size_full()
+        .items_center()
+        .justify_center()
+        .rounded(10)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .text_color(t.muted)
+        .child("暂无可检视的轮次数据");
+    }
+
+    const m = turn.metrics || {};
+    const spikeCount = turn.steps.filter(isStepSpike).length;
+    const visibleSteps = this.onlySpike ? turn.steps.filter(isStepSpike) : turn.steps;
+    const activeStep = visibleSteps.find((s) => s.id === this.selectedStepId) || visibleSteps[0] || null;
+    const au = activeStep?.usage || null;
+    const warnColor = t.ansi3 || t.blocked || t.accent;
+    const goodColor = t.ansi2 || t.done || t.accent;
+    const cyanColor = t.ansi6 || t.accent;
+
+    const btn = (id, label, onClick, { active = false, disabled = false, tone = null } = {}) =>
+      div()
+        .id(id)
+        .h(24)
+        .px(8)
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(5)
+        .text_size(11)
+        .bg(active ? (tone ? alphaBg(tone, "2a") : t.selected) : t.raised)
+        .text_color(disabled ? t.dim : tone && active ? tone : active ? t.accent : t.foreground)
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick))
+        .child(label);
+
+    return v_flex()
+      .id("at-modal")
+      .size_full()
+      .min_h(0)
+      .overflow_hidden()
+      .rounded(10)
+      .bg(t.background)
+      .border_1()
+      .border_color(t.border)
+      .text_color(t.foreground)
+      .text_size(12.5)
+      .track_focus(this.modalFocus)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          close();
+          cx.stop_propagation();
+        } else if (e.key === "left" && currentIdx > 0) {
+          this.selectModalTurn(turns[currentIdx - 1].turnIndex, cx);
+          cx.stop_propagation();
+        } else if (e.key === "right" && currentIdx < turns.length - 1) {
+          this.selectModalTurn(turns[currentIdx + 1].turnIndex, cx);
+          cx.stop_propagation();
+        }
+      })
+      // 1) 顶栏：轮次号 + 标题 + 上/下一轮翻页 + 关闭
+      .child(
+        h_flex()
+          .h(44)
+          .flex_none()
+          .px(16)
+          .gap(10)
+          .items_center()
+          .border_b(1)
+          .border_color(t.border)
+          .bg(t.chrome)
+          .child(
+            div()
+              .px(8)
+              .py(2)
+              .rounded(99)
+              .bg(alphaBg(t.accent, "26"))
+              .text_color(t.accent)
+              .text_size(11.5)
+              .font_semibold()
+              .child(`T${turn.turnIndex}`)
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(1)
+              .child(div().font_semibold().text_size(13).child("轮次思考链路与消耗检查器"))
+              .child(
+                div()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .truncate()
+                  .child(
+                    `${m.model || this.trace.model || "Agent"} · ${fmtClock(turn.startedAt)}${
+                      turn.durationMs ? ` · 总耗时 ${fmtDur(turn.durationMs)}` : ""
+                    }${m.modelCallCount ? ` · ${m.modelCallCount} 次模型请求` : ""}`
+                  )
+              )
+          )
+          .child(
+            h_flex()
+              .gap(4)
+              .items_center()
+              .flex_none()
+              .child(
+                btn(
+                  "at-modal-prev",
+                  "← 上一轮",
+                  (_e, cx) => currentIdx > 0 && this.selectModalTurn(turns[currentIdx - 1].turnIndex, cx),
+                  { disabled: currentIdx <= 0 }
+                )
+              )
+              .child(div().px(4).text_size(11).text_color(t.dim).child(`${currentIdx + 1}/${turns.length}`))
+              .child(
+                btn(
+                  "at-modal-next",
+                  "下一轮 →",
+                  (_e, cx) =>
+                    currentIdx < turns.length - 1 &&
+                    this.selectModalTurn(turns[currentIdx + 1].turnIndex, cx),
+                  { disabled: currentIdx >= turns.length - 1 }
+                )
+              )
+          )
+          .child(
+            div()
+              .id("at-modal-close")
+              .size(26)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .cursor_pointer()
+              .text_size(16)
+              .text_color(t.muted)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => close())
+              .child("×")
+          )
+      )
+      // 2) 3 格本轮账单条
+      .child(
+        h_flex()
+          .flex_none()
+          .px(16)
+          .py(10)
+          .gap(14)
+          .border_b(1)
+          .border_color(t.border)
+          .bg(t.raised)
+          .child(
+            v_flex()
+              .w(170)
+              .gap(2)
+              .child(div().text_size(10.5).text_color(t.dim).child("本轮总积分"))
+              .child(
+                div()
+                  .text_size(15)
+                  .font_semibold()
+                  .text_color(m.credit >= 20 ? warnColor : t.foreground)
+                  .child(m.hasCredit ? `${fmtCredit(m.credit)} 积分` : "—")
+              )
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(2)
+              .child(div().text_size(10.5).text_color(t.dim).child("本轮缓存命中"))
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(
+                    div()
+                      .text_size(15)
+                      .font_semibold()
+                      .text_color(cacheColor(t, m.cacheHitRate))
+                      .child(
+                        m.cacheHitRate !== null && m.cacheHitRate !== undefined
+                          ? `${m.cacheHitRate}%`
+                          : "—"
+                      )
+                  )
+                  .child(
+                    div()
+                      .text_size(11)
+                      .text_color(t.dim)
+                      .truncate()
+                      .child(`命中 ${fmtTok(m.cacheHitTokens)} / 未命中 ${fmtTok(m.cacheMissTokens)}`)
+                  )
+              )
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .gap(2)
+              .child(div().text_size(10.5).text_color(t.dim).child("本轮累计 Token"))
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(div().text_size(15).font_semibold().child(fmtTok(m.totalTokens)))
+                  .child(
+                    div()
+                      .text_size(11)
+                      .text_color(t.dim)
+                      .truncate()
+                      .child(
+                        `入 ${fmtTok(m.inputTokens)} · 出 ${fmtTok(m.outputTokens)}${
+                          m.thinkingTokens > 0 ? ` · 思 ${fmtTok(m.thinkingTokens)}` : ""
+                        }`
+                      )
+                  )
+              )
+          )
+      )
+      // 3) 完整用户指令折叠行
+      .when(Boolean(turn.userPrompt), (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .px(16)
+            .py(7)
+            .gap(8)
+            .items_start()
+            .border_b(1)
+            .border_color(t.border)
+            .bg(t.background)
+            .child(
+              div()
+                .px(6)
+                .py(1)
+                .rounded(4)
+                .bg(t.raised)
+                .text_size(10.5)
+                .text_color(t.muted)
+                .flex_none()
+                .child("指令")
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .text_size(11.5)
+                .text_color(t.muted)
+                .when(!this.promptExpanded, (p) => p.truncate())
+                .child(turn.userPrompt)
+            )
+            .when(turn.userPrompt.length > 80 || turn.userPrompt.includes("\n"), (row) =>
+              row.child(
+                div()
+                  .id("at-modal-prompt-toggle")
+                  .flex_none()
+                  .cursor_pointer()
+                  .text_size(11)
+                  .text_color(t.accent)
+                  .on_click((_e, cx) => {
+                    this.promptExpanded = !this.promptExpanded;
+                    cx.notify();
+                  })
+                  .child(this.promptExpanded ? "收起" : "展开")
+              )
+            )
+        )
+      )
+      // 4) 主体左右双栏：左列步骤导航目录 + 右列选中步骤详情
+      .child(
+        h_flex()
+          .flex_1()
+          .min_h(0)
+          .overflow_hidden()
+          // 左列步骤导航目录
+          .child(
+            v_flex()
+              .w(290)
+              .flex_none()
+              .h_full()
+              .min_h(0)
+              .border_r(1)
+              .border_color(t.border)
+              .bg(t.chrome)
+              .child(
+                h_flex()
+                  .h(34)
+                  .flex_none()
+                  .px(10)
+                  .items_center()
+                  .justify_between()
+                  .border_b(1)
+                  .border_color(t.border)
+                  .child(
+                    div()
+                      .text_size(11.5)
+                      .font_semibold()
+                      .text_color(t.muted)
+                      .child(`执行步骤 (${visibleSteps.length})`)
+                  )
+                  .when(spikeCount > 0, (hdr) =>
+                    hdr.child(
+                      btn(
+                        "at-modal-spike-filter",
+                        this.onlySpike ? "显示全部" : `仅异常 (${spikeCount})`,
+                        (_e, cx) => {
+                          this.onlySpike = !this.onlySpike;
+                          const nextList = this.onlySpike ? turn.steps.filter(isStepSpike) : turn.steps;
+                          if (nextList.length > 0 && !nextList.some((s) => s.id === this.selectedStepId)) {
+                            this.selectedStepId = nextList[0].id;
+                          }
+                          cx.notify();
+                        },
+                        { active: this.onlySpike, tone: warnColor }
+                      )
+                    )
+                  )
+              )
+              .child(
+                div()
+                  .relative()
+                  .flex_1()
+                  .min_h(0)
+                  .overflow_hidden()
+                  .child(
+                    v_flex()
+                      .id("at-modal-nav-scroll")
+                      .absolute()
+                      .inset_0()
+                      .overflow_y_scroll()
+                      .p(8)
+                      .gap(5)
+                      .children(
+                        visibleSteps.map((step) => {
+                          const u = step.usage;
+                          const spike = isStepSpike(step);
+                          const selected = activeStep && step.id === activeStep.id;
+                          const primaryTool = step.toolCalls[0];
+                          const kindLabel = primaryTool
+                            ? `${primaryTool.name}${step.toolCalls.length > 1 ? ` +${step.toolCalls.length - 1}` : ""}`
+                            : step.assistantText
+                              ? "最终回复"
+                              : "纯思考";
+                          const sub = primaryTool
+                            ? primaryTool.summary
+                            : compactPreview(step.reasoning, 46);
+
+                          return v_flex()
+                            .id(`at-step-${step.id}`)
+                            .flex_none()
+                            .p(8)
+                            .gap(3)
+                            .rounded(6)
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(selected ? t.accent : spike ? warnColor : t.border)
+                            .bg(selected ? t.selected : t.background)
+                            .hover((s) => s.bg(selected ? t.selected : t.hover))
+                            .on_click((_e, cx) => {
+                              this.selectedStepId = step.id;
+                              cx.notify();
+                            })
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .child(div().text_size(11).font_semibold().text_color(t.dim).child(`S${step.stepIndex}`))
+                                .child(
+                                  div()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .truncate()
+                                    .text_size(11.5)
+                                    .font_semibold()
+                                    .text_color(primaryTool ? cyanColor : t.foreground)
+                                    .child(kindLabel)
+                                )
+                                .when(Boolean(u?.hasCredit), (r) =>
+                                  r.child(
+                                    div()
+                                      .flex_none()
+                                      .text_size(11)
+                                      .font_semibold()
+                                      .text_color(spike ? warnColor : t.foreground)
+                                      .child(`${fmtCredit(u.credit)} 积分`)
+                                  )
+                                )
+                            )
+                            .when(Boolean(sub), (card) =>
+                              card.child(div().text_size(10.5).text_color(t.muted).truncate().child(sub))
+                            )
+                            .when(Boolean(u), (card) =>
+                              card.child(
+                                h_flex()
+                                  .gap(8)
+                                  .text_size(10.5)
+                                  .child(
+                                    div()
+                                      .text_color(cacheColor(t, u.cacheHitRate))
+                                      .child(`缓存 ${u.cacheHitRate ?? "-"}%`)
+                                  )
+                                  .child(div().text_color(t.dim).child(`入 ${fmtTok(u.inputTokens)}`))
+                                  .when(Boolean(u.durationMs), (f) =>
+                                    f.child(div().text_color(t.dim).child(fmtDur(u.durationMs)))
+                                  )
+                              )
+                            );
+                        })
+                      )
+                  )
+              )
+          )
+          // 右列：选中步骤详情
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .h_full()
+              .min_h(0)
+              .bg(t.background)
+              .when(!activeStep, (col) =>
+                col.child(div().p(24).text_color(t.dim).child("本轮暂无可检视步骤"))
+              )
+              .when(Boolean(activeStep), (col) => {
+                const detailChildren = [];
+
+                if (activeStep.reasoning) {
+                  detailChildren.push(
+                    v_flex()
+                      .flex_none()
+                      .gap(6)
+                      .child(div().text_size(11).font_semibold().text_color(t.dim).child("思考过程（Reasoning）"))
+                      .child(
+                        div()
+                          .p(12)
+                          .rounded(6)
+                          .bg(t.raised)
+                          .border_l(3)
+                          .border_color(t.accent)
+                          .text_size(12.5)
+                          .text_color(t.foreground)
+                          .child(activeStep.reasoning)
+                      )
+                  );
+                }
+
+                if (activeStep.toolCalls.length > 0) {
+                  detailChildren.push(
+                    v_flex()
+                      .flex_none()
+                      .gap(8)
+                      .child(
+                        div()
+                          .text_size(11)
+                          .font_semibold()
+                          .text_color(t.dim)
+                          .child(`工具调用 (${activeStep.toolCalls.length})`)
+                      )
+                      .children(
+                        activeStep.toolCalls.map((tc) =>
+                          v_flex()
+                            .id(`at-tc-${tc.callId}`)
+                            .flex_none()
+                            .p(10)
+                            .gap(6)
+                            .rounded(6)
+                            .bg(t.raised)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                              h_flex()
+                                .gap(8)
+                                .items_center()
+                                .child(
+                                  div()
+                                    .flex_none()
+                                    .text_size(12)
+                                    .font_semibold()
+                                    .text_color(cyanColor)
+                                    .child(tc.name)
+                                )
+                                .child(
+                                  div()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .truncate()
+                                    .text_size(11.5)
+                                    .text_color(t.muted)
+                                    .child(tc.summary || "")
+                                )
+                                .when(Boolean(tc.resultTitle), (row) =>
+                                  row.child(div().flex_none().text_size(11).text_color(goodColor).child(tc.resultTitle))
+                                )
+                            )
+                            .when(Boolean(tc.argumentsText), (box) =>
+                              box.child(
+                                v_flex()
+                                  .gap(3)
+                                  .child(div().text_size(10.5).text_color(t.dim).child("入参"))
+                                  .child(
+                                    div()
+                                      .p(8)
+                                      .rounded(5)
+                                      .bg(t.chrome)
+                                      .border_1()
+                                      .border_color(t.border)
+                                      .text_size(11)
+                                      .text_color(t.foreground)
+                                      .child(
+                                        tc.argumentsText.length > 3500
+                                          ? `${tc.argumentsText.slice(0, 3500)}\n… (已截断)`
+                                          : tc.argumentsText
+                                      )
+                                  )
+                              )
+                            )
+                            .when(Boolean(tc.resultOutput), (box) =>
+                              box.child(
+                                v_flex()
+                                  .gap(3)
+                                  .child(
+                                    div()
+                                      .text_size(10.5)
+                                      .text_color(t.dim)
+                                      .child(
+                                        tc.resultTruncated
+                                          ? `返回输出（已截断，完整共 ${tc.resultTotalChars} 字符）`
+                                          : "返回输出"
+                                      )
+                                  )
+                                  .child(
+                                    div()
+                                      .p(8)
+                                      .rounded(5)
+                                      .bg(t.chrome)
+                                      .border_1()
+                                      .border_color(t.border)
+                                      .text_size(11)
+                                      .text_color(t.muted)
+                                      .child(
+                                        tc.resultOutput.length > 5000
+                                          ? `${tc.resultOutput.slice(0, 5000)}\n… (已截断)`
+                                          : tc.resultOutput
+                                      )
+                                  )
+                              )
+                            )
+                        )
+                      )
+                  );
+                }
+
+                if (activeStep.assistantText) {
+                  detailChildren.push(
+                    v_flex()
+                      .flex_none()
+                      .gap(6)
+                      .child(div().text_size(11).font_semibold().text_color(t.dim).child("本步产出答复"))
+                      .child(
+                        div()
+                          .p(12)
+                          .rounded(6)
+                          .bg(t.raised)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(12.5)
+                          .text_color(t.foreground)
+                          .child(activeStep.assistantText)
+                      )
+                  );
+                }
+
+                if (detailChildren.length === 0) {
+                  detailChildren.push(div().p(16).text_color(t.dim).child("本步骤无正文或工具详情"));
+                }
+
+                return col
+                  .child(
+                    h_flex()
+                      .flex_none()
+                      .px(16)
+                      .py(9)
+                      .gap(8)
+                      .items_center()
+                      .justify_between()
+                      .border_b(1)
+                      .border_color(t.border)
+                      .child(
+                        div()
+                          .text_size(12.5)
+                          .font_semibold()
+                          .child(
+                            `Step ${activeStep.stepIndex} 详情${
+                              activeStep.timestamp ? ` · ${fmtClock(activeStep.timestamp)}` : ""
+                            }`
+                          )
+                      )
+                      .when(Boolean(au), (hdr) =>
+                        hdr.child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .flex_wrap()
+                            .when(Boolean(au.hasCredit), (b) =>
+                              b.child(
+                                div()
+                                  .px(7)
+                                  .py(2)
+                                  .rounded(99)
+                                  .bg(isStepSpike(activeStep) ? alphaBg(warnColor, "28") : t.raised)
+                                  .text_size(11)
+                                  .font_semibold()
+                                  .text_color(isStepSpike(activeStep) ? warnColor : t.foreground)
+                                  .child(`积分 ${fmtCredit(au.credit)}`)
+                              )
+                            )
+                            .when(au.cacheHitRate !== null, (b) =>
+                              b.child(
+                                div()
+                                  .px(7)
+                                  .py(2)
+                                  .rounded(99)
+                                  .bg(alphaBg(cacheColor(t, au.cacheHitRate), "24"))
+                                  .text_size(11)
+                                  .font_semibold()
+                                  .text_color(cacheColor(t, au.cacheHitRate))
+                                  .child(
+                                    `缓存 ${au.cacheHitRate}% (${fmtTok(au.cacheHitTokens)}/${fmtTok(au.inputTokens)})`
+                                  )
+                              )
+                            )
+                            .child(
+                              div()
+                                .px(7)
+                                .py(2)
+                                .rounded(99)
+                                .bg(t.raised)
+                                .text_size(11)
+                                .text_color(t.muted)
+                                .child(
+                                  `入 ${fmtTok(au.inputTokens)} / 出 ${fmtTok(au.outputTokens)}${
+                                    au.thinkingTokens > 0 ? ` / 思 ${fmtTok(au.thinkingTokens)}` : ""
+                                  }`
+                                )
+                            )
+                            .when(Boolean(au.durationMs), (b) =>
+                              b.child(div().text_size(11).text_color(t.dim).child(fmtDur(au.durationMs)))
+                            )
+                        )
+                      )
+                  )
+                  .child(
+                    div()
+                      .relative()
+                      .flex_1()
+                      .min_h(0)
+                      .overflow_hidden()
+                      .child(
+                        v_flex()
+                          .id("at-modal-detail-scroll")
+                          .absolute()
+                          .inset_0()
+                          .overflow_y_scroll()
+                          .p(16)
+                          .gap(14)
+                          .children(detailChildren)
+                      )
+                  );
+              })
+          )
+      );
+  }
+
+  render() {
+    const t = theme();
+    if (this.modal) return this.renderModal(t);
+
+    const warnColor = t.ansi3 || t.blocked || t.accent;
+    const summary = this.trace?.summary || null;
+    const rawTurns = this.trace?.turns || [];
+    const displayTurns = this.newestFirst ? [...rawTurns].reverse() : rawTurns;
+
+    const smallBtn = (id, label, onClick, active = false) =>
+      div()
+        .id(id)
+        .h(22)
+        .px(7)
+        .flex_none()
+        .flex()
+        .items_center()
+        .rounded(5)
+        .cursor_pointer()
+        .text_size(11)
+        .bg(active ? t.selected : t.raised)
+        .text_color(active ? t.accent : t.muted)
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click(onClick)
+        .child(label);
+
+    return v_flex()
+      .id("agent-trace-panel")
+      .size_full()
+      .min_h(0)
+      .overflow_hidden()
+      .rounded(10)
+      .bg(t.background)
+      .border_1()
+      .border_color(t.border)
+      .text_color(t.foreground)
+      .text_size(12.5)
+      // 1) 顶部栏：目录标题 + 排序/自动刷新/手动刷新
+      .child(
+        h_flex()
+          .h(36)
+          .flex_none()
+          .px(10)
+          .gap(6)
+          .items_center()
+          .border_b(1)
+          .border_color(t.border)
+          .bg(t.chrome)
+          .child(svg("mods/agent-trace/trace.svg").size(14).flex_none().text_color(t.accent))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .font_semibold()
+              .text_size(12)
+              .child(this.cwd ? `Trace · ${baseName(this.cwd)}` : "Agent Trace")
+          )
+          .child(
+            smallBtn(
+              "at-order-btn",
+              this.newestFirst ? "最新在前" : "时间正序",
+              (_e, cx) => {
+                this.newestFirst = !this.newestFirst;
+                cx.notify();
+              }
+            )
+          )
+          .child(
+            smallBtn(
+              "at-auto-btn",
+              this.autoRefresh ? "自动:开" : "自动:关",
+              (_e, cx) => {
+                this.autoRefresh = !this.autoRefresh;
+                cx.notify();
+              },
+              this.autoRefresh
+            )
+          )
+          .child(
+            smallBtn("at-refresh-btn", this.loading ? "…" : "刷新", (_e, cx) =>
+              this.syncLocationAndLoad(cx, { force: true })
+            )
+          )
+      )
+      // 2) 会话总计消耗条（第一层统计） + 历史会话切换
+      .when(Boolean(summary), (panel) =>
+        panel.child(
+          v_flex()
+            .flex_none()
+            .px(10)
+            .py(8)
+            .gap(6)
+            .border_b(1)
+            .border_color(t.border)
+            .bg(t.raised)
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .flex_wrap()
+                .when(Boolean(summary.hasCredit), (row) =>
+                  row.child(
+                    div()
+                      .px(7)
+                      .py(2)
+                      .rounded(99)
+                      .bg(alphaBg(t.accent, "24"))
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(t.accent)
+                      .child(`总积分 ${fmtCredit(summary.credit)}`)
+                  )
+                )
+                .child(
+                  div()
+                    .px(7)
+                    .py(2)
+                    .rounded(99)
+                    .bg(t.background)
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .child(`累计 ${fmtTok(summary.totalTokens)} tok`)
+                )
+                .when(summary.cacheHitRate !== null && summary.cacheHitRate !== undefined, (row) =>
+                  row.child(
+                    div()
+                      .px(7)
+                      .py(2)
+                      .rounded(99)
+                      .bg(alphaBg(cacheColor(t, summary.cacheHitRate), "22"))
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(cacheColor(t, summary.cacheHitRate))
+                      .child(`均缓存 ${summary.cacheHitRate}%`)
+                  )
+                )
+                .child(
+                  div()
+                    .text_size(10.5)
+                    .text_color(t.dim)
+                    .child(`${summary.turns} 轮 · ${summary.modelCalls} 次请求`)
+                )
+            )
+            .when(this.sessions.length > 1, (bar) =>
+              bar.child(
+                v_flex()
+                  .gap(4)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .justify_between()
+                      .child(
+                        div()
+                          .flex_1()
+                          .min_w(0)
+                          .truncate()
+                          .text_size(11)
+                          .text_color(t.dim)
+                          .child(
+                            this.selectedSessionId
+                              ? `当前会话：${this.trace?.title || this.selectedSessionId.slice(0, 8)}`
+                              : `自动追踪最新：${this.trace?.title || this.sessions[0]?.title || ""}`
+                          )
+                      )
+                      .child(
+                        div()
+                          .id("at-session-toggle")
+                          .flex_none()
+                          .cursor_pointer()
+                          .text_size(11)
+                          .text_color(t.accent)
+                          .on_click((_e, cx) => {
+                            this.showSessionPicker = !this.showSessionPicker;
+                            cx.notify();
+                          })
+                          .child(this.showSessionPicker ? "收起 ▴" : `切换会话 (${this.sessions.length}) ▾`)
+                      )
+                  )
+                  .when(this.showSessionPicker, (picker) =>
+                    picker.child(
+                      v_flex()
+                        .gap(3)
+                        .pt(2)
+                        .child(
+                          div()
+                            .id("at-sess-auto")
+                            .px(8)
+                            .py(4)
+                            .rounded(5)
+                            .cursor_pointer()
+                            .text_size(11)
+                            .bg(!this.selectedSessionId ? t.selected : t.background)
+                            .text_color(!this.selectedSessionId ? t.accent : t.muted)
+                            .hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => {
+                              this.selectedSessionId = "";
+                              this.showSessionPicker = false;
+                              this.syncLocationAndLoad(cx, { force: true });
+                            })
+                            .child("● 自动追踪当前目录最新活跃会话")
+                        )
+                        .children(
+                          this.sessions.slice(0, 8).map((sItem) => {
+                            const active = this.selectedSessionId === sItem.sessionId;
+                            return div()
+                              .id(`at-sess-${sItem.sessionId}`)
+                              .px(8)
+                              .py(4)
+                              .rounded(5)
+                              .cursor_pointer()
+                              .text_size(11)
+                              .truncate()
+                              .bg(active ? t.selected : t.background)
+                              .text_color(active ? t.accent : t.foreground)
+                              .hover((s) => s.bg(t.hover))
+                              .on_click((_e, cx) => {
+                                this.selectedSessionId = sItem.sessionId;
+                                this.showSessionPicker = false;
+                                this.syncLocationAndLoad(cx, { force: true });
+                              })
+                              .child(`${fmtSessionTime(sItem.updatedAt)} · ${sItem.title}`);
+                          })
+                        )
+                    )
+                  )
+              )
+            )
+        )
+      )
+      // 3) 主内容滚动区：方案 C 清爽问答卡片列表（点击「检视链路 ↗」弹原生大屏检查器）
+      .child(
+        div()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .overflow_hidden()
+          .when(Boolean(this.error), (body) =>
+            body.child(div().p(14).text_size(12).text_color(t.ansi1 || warnColor).child(`读取失败：${this.error}`))
+          )
+          .when(!this.error && !this.available, (body) =>
+            body.child(
+              v_flex()
+                .p(16)
+                .gap(6)
+                .child(
+                  div()
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(
+                      this.loading
+                        ? "正在读取本地会话思考链路…"
+                        : this.reason === "remote-not-supported"
+                          ? "当前聚焦终端位于远程机器"
+                          : "当前目录暂无本地 Agent 会话日志"
+                    )
+                )
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .text_color(t.dim)
+                    .child(
+                      this.reason === "remote-not-supported"
+                        ? "Trace 面板目前直接读取本机 ~/.codebuddy 与 ~/.claude 会话 JSONL。"
+                        : `检测目录：${this.cwd || "(未聚焦终端)"}\n在当前终端运行 CodeBuddy / Claude Code 并产生对话后，这里会自动展示每轮思考链路、积分与缓存命中率。`
+                    )
+                )
+            )
+          )
+          .when(!this.error && this.available, (body) =>
+            body.child(
+              v_flex()
+                .id("at-turns-scroll")
+                .absolute()
+                .inset_0()
+                .overflow_y_scroll()
+                .p(10)
+                .gap(8)
+                .when(Boolean(this.trace?.omittedTurns), (list) =>
+                  list.child(
+                    h_flex()
+                      .flex_none()
+                      .px(10)
+                      .py(6)
+                      .rounded(6)
+                      .bg(t.raised)
+                      .items_center()
+                      .justify_between()
+                      .child(
+                        div()
+                          .text_size(11)
+                          .text_color(t.dim)
+                          .child(`已折叠更早的 ${this.trace.omittedTurns} 轮`)
+                      )
+                      .child(
+                        div()
+                          .id("at-load-all")
+                          .cursor_pointer()
+                          .text_size(11)
+                          .text_color(t.accent)
+                          .on_click((_e, cx) => {
+                            this.maxTurns = 0;
+                            this.syncLocationAndLoad(cx, { force: true });
+                          })
+                          .child(`加载全部 ${this.trace.totalTurns} 轮`)
+                      )
+                  )
+                )
+                .children(
+                  displayTurns.map((turn) => {
+                    const m = turn.metrics || {};
+                    const spikeCount = turn.steps.filter(isStepSpike).length;
+                    const replyPreview = compactPreview(turn.assistantReply, 180);
+                    return v_flex()
+                      .id(`at-turn-card-${turn.turnIndex}`)
+                      .flex_none()
+                      .rounded(8)
+                      .border_1()
+                      .border_color(turn.status === "running" ? t.accent : t.border)
+                      .bg(t.chrome)
+                      .overflow_hidden()
+                      // 卡片头
+                      .child(
+                        h_flex()
+                          .px(10)
+                          .py(7)
+                          .gap(6)
+                          .items_center()
+                          .bg(t.raised)
+                          .border_b(1)
+                          .border_color(t.border)
+                          .child(
+                            div()
+                              .flex_none()
+                              .text_size(11)
+                              .font_semibold()
+                              .text_color(t.dim)
+                              .child(`#${turn.turnIndex}`)
+                          )
+                          .child(
+                            div()
+                              .flex_1()
+                              .min_w(0)
+                              .truncate()
+                              .text_size(12)
+                              .font_semibold()
+                              .child(turn.userPrompt || "（会话延续）")
+                          )
+                          .child(
+                            div()
+                              .flex_none()
+                              .text_size(10.5)
+                              .text_color(t.dim)
+                              .child(fmtClock(turn.startedAt))
+                          )
+                      )
+                      // 卡片回复预览
+                      .child(
+                        div()
+                          .px(10)
+                          .py(8)
+                          .text_size(11.5)
+                          .text_color(replyPreview ? t.muted : t.dim)
+                          .child(
+                            replyPreview ||
+                              (turn.status === "running"
+                                ? "Agent 正在思考或执行工具，点击下方查看实时步骤…"
+                                : "（本轮无文本答复，点击下方查看工具步骤）")
+                          )
+                      )
+                      // 卡片底栏：消耗指标 + 检视链路大弹窗入口
+                      .child(
+                        h_flex()
+                          .px(10)
+                          .py(7)
+                          .gap(6)
+                          .items_center()
+                          .justify_between()
+                          .border_t(1)
+                          .border_color(t.border)
+                          .bg(t.raised)
+                          .child(
+                            h_flex()
+                              .gap(8)
+                              .items_center()
+                              .flex_wrap()
+                              .flex_1()
+                              .min_w(0)
+                              .when(Boolean(m.hasCredit), (r) =>
+                                r.child(
+                                  div()
+                                    .text_size(11)
+                                    .font_semibold()
+                                    .text_color(m.credit >= 20 ? warnColor : t.foreground)
+                                    .child(`${fmtCredit(m.credit)} 积分`)
+                                )
+                              )
+                              .when(m.totalTokens > 0, (r) =>
+                                r.child(div().text_size(11).text_color(t.muted).child(`${fmtTok(m.totalTokens)} tok`))
+                              )
+                              .when(m.cacheHitRate !== null && m.cacheHitRate !== undefined, (r) =>
+                                r.child(
+                                  div()
+                                    .text_size(11)
+                                    .font_semibold()
+                                    .text_color(cacheColor(t, m.cacheHitRate))
+                                    .child(`缓存 ${m.cacheHitRate}%`)
+                                )
+                              )
+                              .when(Boolean(turn.durationMs), (r) =>
+                                r.child(div().text_size(10.5).text_color(t.dim).child(fmtDur(turn.durationMs)))
+                              )
+                          )
+                          .child(
+                            h_flex()
+                              .id(`at-open-modal-${turn.turnIndex}`)
+                              .flex_none()
+                              .h(24)
+                              .px(8)
+                              .gap(5)
+                              .items_center()
+                              .rounded(5)
+                              .cursor_pointer()
+                              .border_1()
+                              .border_color(spikeCount > 0 ? warnColor : t.accent)
+                              .bg(alphaBg(t.accent, "22"))
+                              .text_size(11)
+                              .font_semibold()
+                              .text_color(t.accent)
+                              .hover((s) => s.bg(alphaBg(t.accent, "3c")))
+                              .on_click(() => this.openInspectorModal(turn.turnIndex))
+                              .child(`检视 (${turn.steps.length}步) ↗`)
+                          )
+                      );
+                  })
+                )
+            )
+          )
+      );
+  }
+}
