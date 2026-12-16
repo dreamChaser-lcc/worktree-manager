@@ -103,10 +103,16 @@ function transformFlowkitMarkdownHtml(rawHtml, currentRelativePath) {
     }
 
     if (/^[A-Za-z]:[\\/]/.test(rawSrc) || rawSrc.startsWith('file://')) {
-      const spanElement = parsedDoc.createElement('span');
-      spanElement.className = 'flowkit-markdown-broken-img';
-      spanElement.textContent = `🖼 本机路径图片（浏览器无法直接加载）：${rawSrc}`;
-      imgElement.replaceWith(spanElement);
+      const cleanLocalPath = rawSrc.replace(/^file:\/\/\/?/i, '');
+      if (/\.(png|jpe?g|gif|webp|svg)$/i.test(cleanLocalPath)) {
+        imgElement.setAttribute('src', `/api/flowkit/asset?localPath=${encodeURIComponent(cleanLocalPath)}`);
+        imgElement.setAttribute('loading', 'lazy');
+      } else {
+        const spanElement = parsedDoc.createElement('span');
+        spanElement.className = 'flowkit-markdown-broken-img';
+        spanElement.textContent = `🖼 本机路径图片（不支持的格式）：${rawSrc}`;
+        imgElement.replaceWith(spanElement);
+      }
       continue;
     }
 
@@ -118,6 +124,24 @@ function transformFlowkitMarkdownHtml(rawHtml, currentRelativePath) {
       }
     }
   }
+
+  // 兼容历史文档中以行内代码写入的本机截图路径（如 `D:\...\round4-before.png`），自动附带渲染预览图
+  for (const codeElement of Array.from(parsedDoc.querySelectorAll('code'))) {
+    if (codeElement.closest('pre')) continue;
+    const rawCodeText = (codeElement.textContent || '').trim();
+    if (!/^[A-Za-z]:[\\/].+\.(png|jpe?g|gif|webp)$/i.test(rawCodeText)) continue;
+    const previewWrapper = parsedDoc.createElement('div');
+    previewWrapper.className = 'flowkit-inline-shot-preview';
+    previewWrapper.style.marginTop = '6px';
+    const previewImg = parsedDoc.createElement('img');
+    previewImg.setAttribute('src', `/api/flowkit/asset?localPath=${encodeURIComponent(rawCodeText)}`);
+    previewImg.setAttribute('alt', rawCodeText);
+    previewImg.setAttribute('loading', 'lazy');
+    previewImg.setAttribute('data-inline-preview', '1');
+    previewWrapper.appendChild(previewImg);
+    codeElement.insertAdjacentElement('afterend', previewWrapper);
+  }
+
   return parsedDoc.body.innerHTML;
 }
 
@@ -231,6 +255,12 @@ export function FlowkitDocsPanel() {
     const imageElementList = Array.from(articleElement.querySelectorAll('img'));
     const cleanupList = imageElementList.map((imgElement) => {
       const handleImageError = () => {
+        if (imgElement.getAttribute('data-inline-preview') === '1') {
+          const wrapper = imgElement.closest('.flowkit-inline-shot-preview');
+          if (wrapper) wrapper.remove();
+          else imgElement.remove();
+          return;
+        }
         const failedSrc = imgElement.getAttribute('src') || '';
         const spanElement = document.createElement('span');
         spanElement.className = 'flowkit-markdown-broken-img';

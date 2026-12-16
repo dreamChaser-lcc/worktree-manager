@@ -338,33 +338,120 @@ export function registerFlowkitDocsRoutes(router) {
     };
   });
 
-  router.get('/api/flowkit/asset', async (context) => {
-    const workspaceDirectory = ensureFlowkitWorkspaceDirectory();
-    const targetPath = resolveWorkspacePath(workspaceDirectory, context.query.path);
+  /** 判断真实文件路径是否落在受控白名单目录内（Windows 忽略大小写） */
+  function isRealPathWithinDirectory(realTargetPath, allowedDirectoryPath) {
+    if (!allowedDirectoryPath || typeof allowedDirectoryPath !== 'string') return false;
+    let realAllowedDir;
     try {
-      fs.lstatSync(targetPath);
+      realAllowedDir = fs.realpathSync(allowedDirectoryPath);
     } catch {
-      throw new NotFoundError('图片文件不存在', {
-        details: { code: 'FLOWKIT_ASSET_NOT_FOUND', path: context.query.path }
+      return false;
+    }
+    const normalizedTarget = process.platform === 'win32' ? realTargetPath.toLowerCase() : realTargetPath;
+    const normalizedAllowed = process.platform === 'win32' ? realAllowedDir.toLowerCase() : realAllowedDir;
+    const prefix = normalizedAllowed.endsWith(path.sep) ? normalizedAllowed : `${normalizedAllowed}${path.sep}`;
+    return normalizedTarget.startsWith(prefix);
+  }
+
+  /**
+   * 解析受控本机图片路径（仅允许读取图片文件，且真实路径必须落在以下白名单目录之一）：
+   * 1. 平台设置的工作区根目录（<workspaces>/<需求名>/.wtm-screenshots/ 等）
+   * 2. 任意已登记需求任务关联的项目 worktreePath 及其父目录
+   * 3. flowkit 任务目录
+   * 4. 历史遗留的用户目录下 ego-shots/（兼容旧轮次记录里的历史截图）
+   */
+  async function resolveAllowedLocalImagePath(rawLocalPath, flowkitWorkspaceDirectory) {
+    if (typeof rawLocalPath !== 'string' || !rawLocalPath.trim()) {
+      throw new ValidationError('缺少图片路径参数', { details: { code: 'FLOWKIT_ASSET_PATH_REQUIRED' } });
+    }
+    let normalizedInput = rawLocalPath.trim();
+    if (normalizedInput.startsWith('file:///')) {
+      normalizedInput = decodeURIComponent(normalizedInput.slice('file:///'.length));
+    }
+    if (!path.isAbsolute(normalizedInput)) {
+      throw new ValidationError('localPath 必须是绝对路径', {
+        details: { code: 'FLOWKIT_ASSET_NOT_ABSOLUTE', path: rawLocalPath }
       });
     }
-    const realTargetPath = resolveRealWorkspacePath(workspaceDirectory, targetPath);
+    const resolvedCandidate = path.resolve(normalizedInput);
+    if (!fs.existsSync(resolvedCandidate)) {
+      throw new NotFoundError('图片文件不存在', {
+        details: { code: 'FLOWKIT_ASSET_NOT_FOUND', path: rawLocalPath }
+      });
+    }
+    let realTargetPath;
+    try {
+      realTargetPath = fs.realpathSync(resolvedCandidate);
+    } catch {
+      throw new ValidationError('目标图片路径解析失败', {
+        details: { code: 'FLOWKIT_PATH_UNRESOLVABLE', path: rawLocalPath }
+      });
+    }
+
+    const allowedRoots = [];
+    const configuredWorkspaceDir = persistenceManager.getWorkspaceDirectoryPath();
+    if (configuredWorkspaceDir) allowedRoots.push(configuredWorkspaceDir);
+    if (flowkitWorkspaceDirectory) allowedRoots.push(flowkitWorkspaceDirectory);
+    allowedRoots.push(path.join(os.homedir(), 'ego-shots'));
+
+    try {
+      const taskList = await persistenceManager.listRequirementTasks({ status: 'all' });
+      for (const reqTask of taskList || []) {
+        for (const proj of reqTask.projectList || []) {
+          if (proj?.worktreePath) {
+            allowedRoots.push(proj.worktreePath);
+            allowedRoots.push(path.dirname(proj.worktreePath));
+          }
+        }
+      }
+    } catch {
+      // 需求列表查询失败不阻塞已配置的工作区白名单校验
+    }
+
+    const isAllowed = allowedRoots.some((rootDir) => isRealPathWithinDirectory(realTargetPath, rootDir));
+    if (!isAllowed) {
+      throw new ValidationError('该本机图片不在允许访问的需求工作区或截图白名单目录内', {
+        details: { code: 'FLOWKIT_ASSET_OUT_OF_ALLOWLIST', path: rawLocalPath }
+      });
+    }
+    return realTargetPath;
+  }
+
+  router.get('/api/flowkit/asset', async (context) => {
+    const workspaceDirectory = ensureFlowkitWorkspaceDirectory();
+    const rawLocalPath = typeof context.query.localPath === 'string' ? context.query.localPath.trim() : '';
+    let realTargetPath;
+
+    if (rawLocalPath) {
+      realTargetPath = await resolveAllowedLocalImagePath(rawLocalPath, workspaceDirectory);
+    } else {
+      const targetPath = resolveWorkspacePath(workspaceDirectory, context.query.path);
+      try {
+        fs.lstatSync(targetPath);
+      } catch {
+        throw new NotFoundError('图片文件不存在', {
+          details: { code: 'FLOWKIT_ASSET_NOT_FOUND', path: context.query.path }
+        });
+      }
+      realTargetPath = resolveRealWorkspacePath(workspaceDirectory, targetPath);
+    }
+
     const realFileStat = fs.statSync(realTargetPath);
     if (!realFileStat.isFile()) {
       throw new ValidationError('只能读取文件，不能读取目录', {
-        details: { code: 'FLOWKIT_PATH_IS_DIRECTORY', path: context.query.path }
+        details: { code: 'FLOWKIT_PATH_IS_DIRECTORY', path: rawLocalPath || context.query.path }
       });
     }
     const ext = path.extname(realTargetPath).toLowerCase();
     const mimeType = FLOWKIT_ASSET_MIME_MAP[ext];
     if (!mimeType) {
       throw new ValidationError('不支持的图片格式', {
-        details: { code: 'FLOWKIT_ASSET_UNSUPPORTED_TYPE', path: context.query.path, ext }
+        details: { code: 'FLOWKIT_ASSET_UNSUPPORTED_TYPE', path: rawLocalPath || context.query.path, ext }
       });
     }
     if (realFileStat.size > FLOWKIT_ASSET_MAX_BYTE_COUNT) {
       throw new ValidationError('图片超过 10 MB，不在页面里展示', {
-        details: { code: 'FLOWKIT_ASSET_TOO_LARGE', path: context.query.path, sizeByteCount: realFileStat.size }
+        details: { code: 'FLOWKIT_ASSET_TOO_LARGE', path: rawLocalPath || context.query.path, sizeByteCount: realFileStat.size }
       });
     }
     context.type = mimeType;
