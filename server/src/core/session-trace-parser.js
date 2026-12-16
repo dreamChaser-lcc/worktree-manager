@@ -3,9 +3,10 @@
  *
  * 设计约束：
  * - 纯 ECMAScript，不依赖 Node.js 内置模块（fs/path/os），可同时被 Web 后端与 Herdr App Mod 直接导入使用。
- * - 支持 CodeBuddy CLI（~/.codebuddy/projects/*.jsonl）与 Claude Code（~/.claude/projects/*.jsonl）。
+ * - 支持 CodeBuddy CLI（含新版 PTC / REPL `ptc-execution` 子工具透视展开）与 Claude Code。
  * - 精准按 messageId 去重统计每步（Step）、每轮（Turn）与整段会话（Summary）的积分（credit）、
  *   Token（输入/输出/思考）、缓存命中率（hit/miss/write）与耗时。
+ * - 自动生成中文语义动作轨迹（读文件+行号、改文件+增删行数、运行命令描述、思考耗时）与每轮执行摘要。
  */
 
 const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
@@ -44,6 +45,14 @@ function truncateText(rawText, maxChars) {
   };
 }
 
+/** 跨平台提取路径 basename（不依赖 node:path） */
+function getPathBasename(rawPath) {
+  const cleaned = String(rawPath || '').trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
 /** 计算缓存命中率（0 ~ 100 的一位小数；无输入时返回 null） */
 export function computeCacheHitRate(cacheHitTokens, inputTokens) {
   const hit = toSafeNumber(cacheHitTokens);
@@ -51,6 +60,50 @@ export function computeCacheHitRate(cacheHitTokens, inputTokens) {
   if (totalIn <= 0) return null;
   const clamped = Math.min(totalIn, hit);
   return roundDecimal((clamped / totalIn) * 100, 1);
+}
+
+/** 估算两段文本之间的净增删行数（通过剥离相同前后缀行，贴近 git diff 口径） */
+function computeLineDiffCounts(oldStr, newStr) {
+  const oldText = String(oldStr ?? '');
+  const newText = String(newStr ?? '');
+  if (!oldText && !newText) return { added: 0, removed: 0 };
+  const oldLines = oldText ? oldText.split(/\r?\n/) : [];
+  const newLines = newText ? newText.split(/\r?\n/) : [];
+
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  return {
+    added: Math.max(0, newLines.length - prefix - suffix),
+    removed: Math.max(0, oldLines.length - prefix - suffix)
+  };
+}
+
+/** 尝试解析 JSON 字符串参数，失败返回 null */
+function tryParseObject(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return raw;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 /** 从多样化的 content 结构（字符串/对象/数组）中提取纯文本 */
@@ -90,6 +143,20 @@ function stripEmbeddedSystemBlocks(rawText) {
     .trim();
 }
 
+/** 判断是否为 CLI 自动注入的系统/命令伪 user 消息（不应作为用户对话轮次展示） */
+function isSyntheticUserPrompt(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return true;
+  if (
+    /^<(?:system-reminder|command-name|command-message|local-command-stdout|local-command-caveat|task-notification|ide_opened_file|ide_selection)\b/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** 专门从 user content 中提取真实用户指令（剔除数组里夹带的系统提醒块） */
 function extractUserPromptText(content) {
   if (!content) return '';
@@ -126,20 +193,6 @@ function extractUserPromptText(content) {
     return cleaned && !isSyntheticUserPrompt(cleaned) ? cleaned : '';
   }
   return '';
-}
-
-/** 判断是否为 CLI 自动注入的系统/命令伪 user 消息（不应作为用户对话轮次展示） */
-function isSyntheticUserPrompt(text) {
-  const trimmed = String(text || '').trim();
-  if (!trimmed) return true;
-  if (
-    /^<(?:system-reminder|command-name|command-message|local-command-stdout|local-command-caveat|task-notification|ide_opened_file|ide_selection)\b/i.test(
-      trimmed
-    )
-  ) {
-    return true;
-  }
-  return false;
 }
 
 /** 从 baggage 字符串中提取 codebuddy.conversation_request_id */
@@ -217,11 +270,9 @@ function extractStepUsage(record) {
     outputTokens = toSafeNumber(msgUsage.output_tokens);
     const explicitTotal = toSafeNumber(msgUsage.total_tokens);
     if (explicitTotal > 0) {
-      // CodeBuddy 风格：input_tokens 已包含 cache_read
       inputTokens = rawIn;
       totalTokens = explicitTotal;
     } else {
-      // Claude Code 风格：input_tokens 为未命中部分，总输入 = rawIn + cacheRead + cacheCreate
       inputTokens = rawIn + cacheRead + cacheCreate;
       totalTokens = inputTokens + outputTokens;
     }
@@ -279,30 +330,26 @@ function buildToolArgumentsSummary(toolName, rawArgs, displayArgs) {
   if (cleanedDisplay) {
     return cleanedDisplay.length > 160 ? `${cleanedDisplay.slice(0, 160)}…` : cleanedDisplay;
   }
-  if (!rawArgs) return '';
-  let parsedObj = null;
-  if (typeof rawArgs === 'object') {
-    parsedObj = rawArgs;
-  } else if (typeof rawArgs === 'string') {
-    try {
-      parsedObj = JSON.parse(rawArgs);
-    } catch {
+  const parsedObj = tryParseObject(rawArgs);
+  if (!parsedObj) {
+    if (typeof rawArgs === 'string') {
       const compact = rawArgs.replace(/\s+/g, ' ').trim();
       return compact.length > 140 ? `${compact.slice(0, 140)}…` : compact;
     }
+    return '';
   }
-  if (!parsedObj || typeof parsedObj !== 'object') return '';
   const priorityKeys = [
+    'description',
     'file_path',
     'path',
     'command',
     'pattern',
     'query',
     'url',
-    'description',
     'taskId',
     'target_file',
-    'glob'
+    'glob',
+    'skill'
   ];
   for (const key of priorityKeys) {
     if (typeof parsedObj[key] === 'string' && parsedObj[key].trim()) {
@@ -331,7 +378,7 @@ function formatToolArgumentsDetail(rawArgs) {
   }
 }
 
-/** 从工具返回记录提取标题与正文 */
+/** 从普通工具返回记录提取标题、正文与文件行号元数据 */
 function extractToolResultContent(record) {
   const toolResult = record?.providerData?.toolResult;
   const title = stripAnsiCodes(toolResult?.title || '').trim();
@@ -345,12 +392,338 @@ function extractToolResultContent(record) {
   }
   const cleaned = stripAnsiCodes(rawText);
   const truncated = truncateText(cleaned, MAX_TOOL_OUTPUT_CHARS);
+  const fileMeta = toolResult?.rawResponse?.file || null;
   return {
     title,
     output: truncated.text,
     outputTruncated: truncated.truncated,
     outputTotalChars: truncated.totalChars,
-    status: String(record?.status || 'completed')
+    status: String(record?.status || 'completed'),
+    fileMeta
+  };
+}
+
+/** 从 ptc-execution tool/result 提取标题与正文 */
+function extractPtcResultContent(data, toolName) {
+  const rawVal = data?.output?.value !== undefined ? data.output.value : data?.output;
+  let rawText = '';
+  let title = '';
+  let fileMeta = null;
+
+  if (typeof rawVal === 'string') {
+    rawText = rawVal;
+  } else if (rawVal && typeof rawVal === 'object') {
+    if (typeof rawVal.content === 'string') {
+      rawText = rawVal.content;
+    } else if (typeof rawVal.stdout === 'string' || typeof rawVal.stderr === 'string') {
+      rawText = [rawVal.stdout, rawVal.stderr].filter(Boolean).join('\n');
+    } else if (typeof rawVal.output === 'string') {
+      rawText = rawVal.output;
+    } else if (typeof rawVal.text === 'string') {
+      rawText = rawVal.text;
+    } else {
+      try {
+        rawText = JSON.stringify(rawVal, null, 2);
+      } catch {
+        rawText = String(rawVal);
+      }
+    }
+    if (rawVal.file && typeof rawVal.file === 'object') {
+      fileMeta = rawVal.file;
+    }
+    if (typeof rawVal.title === 'string') {
+      title = stripAnsiCodes(rawVal.title).trim();
+    }
+  }
+
+  const cleaned = stripAnsiCodes(rawText);
+  if (!title && cleaned) {
+    const lowerName = String(toolName || '').toLowerCase();
+    if (lowerName === 'read' || lowerName === 'read_file') {
+      const lineCount = cleaned.split(/\r?\n/).length;
+      title = `Read ${lineCount} lines`;
+    }
+  }
+  const truncated = truncateText(cleaned, MAX_TOOL_OUTPUT_CHARS);
+  const rawStatus = String(data?.status || 'completed').toLowerCase();
+  const status = rawStatus === 'failed' || rawStatus === 'error' ? 'failed' : 'completed';
+
+  return {
+    title,
+    output: truncated.text,
+    outputTruncated: truncated.truncated,
+    outputTotalChars: truncated.totalChars,
+    status,
+    fileMeta
+  };
+}
+
+/** 为单条工具调用构建 Antigravity 风格中文语义元数据（动词 + 目标 + 行号/增删数） */
+function buildToolDisplayMeta(toolCall) {
+  const name = String(toolCall.name || 'Tool');
+  const lower = name.toLowerCase();
+  const input = toolCall._rawInput || tryParseObject(toolCall.argumentsText) || {};
+  const fileMeta = toolCall._fileMeta || null;
+  const rawFilePath =
+    input.file_path || input.path || input.target_file || input.TargetFile || input.AbsolutePath || '';
+  const fileName = getPathBasename(rawFilePath);
+
+  // 1. 读文件
+  if (['read', 'read_file', 'view_file', 'readfile'].includes(lower)) {
+    let detail = '';
+    if (fileMeta?.startLine && fileMeta?.endLine) {
+      detail = `#L${fileMeta.startLine}-${fileMeta.endLine}`;
+    } else if (input.offset && input.limit) {
+      detail = `#L${input.offset}-${Number(input.offset) + Number(input.limit) - 1}`;
+    } else if (input.StartLine && input.EndLine) {
+      detail = `#L${input.StartLine}-${input.EndLine}`;
+    } else if (toolCall.resultTitle) {
+      const lineMatch = toolCall.resultTitle.match(/(\d+)\s*lines?/i);
+      if (lineMatch) detail = `${lineMatch[1]} 行`;
+    }
+    return {
+      category: 'read',
+      verb: '读取',
+      target: fileName || getPathBasename(toolCall.summary) || toolCall.summary || '文件',
+      fileKey: String(rawFilePath || fileName || '').toLowerCase(),
+      detail,
+      addedLines: null,
+      removedLines: null
+    };
+  }
+
+  // 2. 编辑文件
+  if (
+    ['edit', 'edit_file', 'multiedit', 'multi_edit', 'replace_file_content', 'multi_replace_file_content', 'str_replace'].includes(
+      lower
+    )
+  ) {
+    let added = 0;
+    let removed = 0;
+    let hasDiff = false;
+    if (Array.isArray(input.edits) && input.edits.length > 0) {
+      for (const ed of input.edits) {
+        const diff = computeLineDiffCounts(ed?.old_string ?? ed?.Target ?? '', ed?.new_string ?? ed?.Replacement ?? '');
+        added += diff.added;
+        removed += diff.removed;
+        hasDiff = true;
+      }
+    } else if (
+      input.old_string !== undefined ||
+      input.new_string !== undefined ||
+      input.Target !== undefined ||
+      input.Replacement !== undefined
+    ) {
+      const diff = computeLineDiffCounts(
+        input.old_string ?? input.Target ?? '',
+        input.new_string ?? input.Replacement ?? ''
+      );
+      added = diff.added;
+      removed = diff.removed;
+      hasDiff = true;
+    }
+    return {
+      category: 'edit',
+      verb: '修改',
+      target: fileName || getPathBasename(toolCall.summary) || toolCall.summary || '文件',
+      fileKey: String(rawFilePath || fileName || '').toLowerCase(),
+      detail: '',
+      addedLines: hasDiff ? added : null,
+      removedLines: hasDiff ? removed : null
+    };
+  }
+
+  // 3. 新建 / 覆写文件
+  if (['write', 'write_file', 'write_to_file', 'create_file'].includes(lower)) {
+    const content = typeof input.content === 'string' ? input.content : typeof input.Content === 'string' ? input.Content : '';
+    const lineCount = content ? content.split(/\r?\n/).length : null;
+    return {
+      category: 'write',
+      verb: '写入',
+      target: fileName || getPathBasename(toolCall.summary) || toolCall.summary || '文件',
+      fileKey: String(rawFilePath || fileName || '').toLowerCase(),
+      detail: '',
+      addedLines: lineCount,
+      removedLines: lineCount !== null ? 0 : null
+    };
+  }
+
+  // 4. 命令执行
+  if (['bash', 'run_command', 'execute_command', 'shell', 'terminal'].includes(lower)) {
+    const desc =
+      (typeof input.description === 'string' && input.description.trim()) ||
+      (typeof input.toolSummary === 'string' && input.toolSummary.trim()) ||
+      '';
+    const cmd = (typeof input.command === 'string' && input.command.replace(/\s+/g, ' ').trim()) || '';
+    const rawTarget = desc || cmd || toolCall.summary || '终端命令';
+    return {
+      category: 'run',
+      verb: '运行',
+      target: rawTarget.length > 72 ? `${rawTarget.slice(0, 72)}…` : rawTarget,
+      fileKey: '',
+      detail: '',
+      addedLines: null,
+      removedLines: null
+    };
+  }
+
+  // 5. 检索 / 搜索
+  if (['grep', 'glob', 'grep_search', 'find_by_name', 'search', 'websearch', 'search_web', 'list_dir', 'ls'].includes(lower)) {
+    const q =
+      (typeof input.pattern === 'string' && input.pattern.trim()) ||
+      (typeof input.query === 'string' && input.query.trim()) ||
+      (typeof input.glob === 'string' && input.glob.trim()) ||
+      (fileName ? fileName : '') ||
+      toolCall.summary ||
+      name;
+    return {
+      category: 'search',
+      verb: '搜索',
+      target: q.length > 64 ? `${q.slice(0, 64)}…` : q,
+      fileKey: '',
+      detail: '',
+      addedLines: null,
+      removedLines: null
+    };
+  }
+
+  // 6. 交互提问 / Skill / 纯 JS REPL
+  if (lower === 'askuserquestion' || lower === 'ask_question') {
+    return {
+      category: 'ask',
+      verb: '询问',
+      target: toolCall.summary || '向用户确认',
+      fileKey: '',
+      detail: '',
+      addedLines: null,
+      removedLines: null
+    };
+  }
+  if (lower === 'skill') {
+    const sk = (typeof input.skill === 'string' && input.skill.trim()) || toolCall.summary || 'Skill';
+    return {
+      category: 'skill',
+      verb: '加载技能',
+      target: sk,
+      fileKey: '',
+      detail: '',
+      addedLines: null,
+      removedLines: null
+    };
+  }
+  if (lower === 'repl') {
+    const desc = (typeof input.description === 'string' && input.description.trim()) || '执行 REPL 脚本';
+    return {
+      category: 'run',
+      verb: '执行',
+      target: desc.length > 72 ? `${desc.slice(0, 72)}…` : desc,
+      fileKey: '',
+      detail: '',
+      addedLines: null,
+      removedLines: null
+    };
+  }
+
+  // 7. 兜底（MCP 或其他自定义工具）
+  const fallbackTarget = toolCall.summary || '';
+  return {
+    category: 'other',
+    verb: name,
+    target: fallbackTarget.length > 64 ? `${fallbackTarget.slice(0, 64)}…` : fallbackTarget,
+    fileKey: '',
+    detail: '',
+    addedLines: null,
+    removedLines: null
+  };
+}
+
+/** 生成步骤语义标题（用于大弹窗左列步骤导航） */
+function buildStepHeadline(step) {
+  if (step.toolCalls.length > 0) {
+    const first = step.toolCalls[0];
+    const d = first.display || {};
+    const extra = step.toolCalls.length > 1 ? ` 等 ${step.toolCalls.length} 项` : '';
+    const diffSuffix =
+      d.addedLines !== null && d.addedLines !== undefined
+        ? ` +${d.addedLines}${d.removedLines !== null && d.removedLines !== undefined ? ` -${d.removedLines}` : ''}`
+        : '';
+    return `${d.verb || first.name} ${d.target || ''}${diffSuffix}${extra}`.trim();
+  }
+  if (step.assistantText) return '生成最终答复';
+  if (step.reasoning) return '思考分析';
+  return `Step ${step.stepIndex}`;
+}
+
+/** 汇总一轮的 Antigravity 风格语义摘要（如「读 4 文件 · 改 2 文件 · 跑 3 命令」）与平铺动作流 */
+function buildTurnActivities(finalizedSteps) {
+  const readSet = new Set();
+  const editSet = new Set();
+  const writeSet = new Set();
+  let runCount = 0;
+  let searchCount = 0;
+  let otherCount = 0;
+  let thoughtCount = 0;
+
+  const activities = [];
+
+  for (const step of finalizedSteps) {
+    if (step.reasoning) {
+      thoughtCount += 1;
+      activities.push({
+        id: `act-thought-${step.id}`,
+        kind: 'thought',
+        stepId: step.id,
+        stepIndex: step.stepIndex,
+        verb: '思考',
+        target: '',
+        detail: '',
+        durationMs: step.usage?.durationMs || 0,
+        status: 'completed'
+      });
+    }
+
+    for (const tc of step.toolCalls) {
+      const d = tc.display || {};
+      const key = d.fileKey || d.target || tc.callId;
+      if (d.category === 'read') readSet.add(key);
+      else if (d.category === 'edit') editSet.add(key);
+      else if (d.category === 'write') writeSet.add(key);
+      else if (d.category === 'run') runCount += 1;
+      else if (d.category === 'search') searchCount += 1;
+      else otherCount += 1;
+
+      activities.push({
+        id: `act-tool-${tc.callId}`,
+        kind: 'tool',
+        stepId: step.id,
+        stepIndex: step.stepIndex,
+        callId: tc.callId,
+        category: d.category || 'other',
+        verb: d.verb || tc.name,
+        target: d.target || tc.summary || tc.name,
+        detail: d.detail || '',
+        addedLines: d.addedLines ?? null,
+        removedLines: d.removedLines ?? null,
+        durationMs: tc.durationMs || 0,
+        status: tc.status || 'completed'
+      });
+    }
+  }
+
+  const summaryParts = [];
+  if (readSet.size > 0) summaryParts.push(`读 ${readSet.size} 文件`);
+  const modifiedCount = new Set([...editSet, ...writeSet]).size;
+  if (modifiedCount > 0) summaryParts.push(`改 ${modifiedCount} 文件`);
+  if (runCount > 0) summaryParts.push(`跑 ${runCount} 命令`);
+  if (searchCount > 0) summaryParts.push(`搜 ${searchCount} 次`);
+  if (otherCount > 0) summaryParts.push(`调 ${otherCount} 工具`);
+  if (summaryParts.length === 0 && thoughtCount > 0) {
+    summaryParts.push(`思考 ${thoughtCount} 段`);
+  }
+
+  return {
+    activitySummary: summaryParts.join(' · '),
+    activities
   };
 }
 
@@ -466,7 +839,7 @@ function ensureStepInTurn(turn, stepKey, meta = {}) {
 }
 
 /**
- * 解析整段会话 JSONL 文本，返回结构化的思考链路与三层消耗统计。
+ * 解析整段会话 JSONL 文本，返回结构化的思考链路、语义动作轨迹与三层消耗统计。
  *
  * @param {string} jsonlText - 会话 JSONL 原始文本
  * @param {object} [options]
@@ -486,6 +859,8 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
   const turns = [];
   const turnByRequestId = new Map();
   const toolCallById = new Map();
+  const ptcCallById = new Map();
+  const ptcChildrenByContainerId = new Map();
   let currentTurn = null;
 
   const startNewTurn = (timestamp, userPrompt = '') => {
@@ -515,7 +890,6 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
         currentTurn.requestId = requestId;
         turnByRequestId.set(requestId, currentTurn);
       } else if (currentTurn.requestId !== requestId) {
-        // 同一轮未出现新 user 消息但出现了新 requestId：若上一轮已结束则开新轮
         if (currentTurn.assistantReply || currentTurn._hasTurnMetrics) {
           const nextTurn = startNewTurn(timestamp, '');
           nextTurn.requestId = requestId;
@@ -561,6 +935,61 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
           ? Date.parse(record.timestamp) || 0
           : 0;
 
+    // 0. 解析 CodeBuddy PTC / REPL 内部真实子工具事件（ptc-execution）
+    if (record.type === 'ptc-execution') {
+      if (!detectedProvider) detectedProvider = 'codebuddy';
+      const data = record.data && typeof record.data === 'object' ? record.data : null;
+      if (!data) continue;
+      const containerId = record.replOrigin?.containerToolCallId || '';
+      const subCallId = data.callId || record.id;
+      const toolName = String(data.name || 'Tool');
+
+      if (record.event === 'tool/call') {
+        const rawInputVal = data.input?.value !== undefined ? data.input.value : data.input;
+        const parsedInput = tryParseObject(rawInputVal);
+        const subTool = {
+          callId: subCallId,
+          name: toolName,
+          summary: buildToolArgumentsSummary(toolName, parsedInput || rawInputVal, ''),
+          argumentsText: formatToolArgumentsDetail(parsedInput || rawInputVal),
+          status: 'running',
+          resultTitle: '',
+          resultOutput: '',
+          resultTruncated: false,
+          resultTotalChars: 0,
+          durationMs: 0,
+          isPtcChild: true,
+          _requestedAt: toSafeNumber(data.requestedAt) || ts,
+          _rawInput: parsedInput,
+          _fileMeta: null
+        };
+        ptcCallById.set(subCallId, subTool);
+        if (containerId) {
+          if (!ptcChildrenByContainerId.has(containerId)) {
+            ptcChildrenByContainerId.set(containerId, []);
+          }
+          ptcChildrenByContainerId.get(containerId).push(subTool);
+        }
+        if (currentTurn && ts > currentTurn.endedAt) currentTurn.endedAt = ts;
+      } else if (record.event === 'tool/result') {
+        const matchedSub = ptcCallById.get(subCallId);
+        if (matchedSub) {
+          const resInfo = extractPtcResultContent(data, matchedSub.name);
+          matchedSub.status = resInfo.status;
+          matchedSub.resultTitle = resInfo.title;
+          matchedSub.resultOutput = resInfo.output;
+          matchedSub.resultTruncated = resInfo.outputTruncated;
+          matchedSub.resultTotalChars = resInfo.outputTotalChars;
+          matchedSub._fileMeta = resInfo.fileMeta;
+          if (ts > 0 && matchedSub._requestedAt > 0 && ts >= matchedSub._requestedAt) {
+            matchedSub.durationMs = ts - matchedSub._requestedAt;
+          }
+        }
+        if (currentTurn && ts > currentTurn.endedAt) currentTurn.endedAt = ts;
+      }
+      continue;
+    }
+
     // 1. 识别 CodeBuddy 事件格式
     if (
       record.type === 'reasoning' ||
@@ -578,7 +1007,6 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
         if (!promptText) {
           continue;
         }
-        // 若上一轮标记为 running 且已有回复或步骤，关闭为 completed
         if (currentTurn && currentTurn.status === 'running' && (currentTurn.steps.length > 0 || currentTurn.assistantReply)) {
           currentTurn.status = 'completed';
         }
@@ -629,16 +1057,21 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
         if (!step.reasoning && typeof pd.reasoning === 'string' && pd.reasoning.trim()) {
           step.reasoning = pd.reasoning.trim();
         }
+        const parsedInput = tryParseObject(record.arguments);
         const toolCall = {
           callId: record.callId || record.id || `call-${step.toolCalls.length + 1}`,
           name: String(record.name || 'Tool'),
-          summary: buildToolArgumentsSummary(record.name, record.arguments, pd.argumentsDisplayText),
+          summary: buildToolArgumentsSummary(record.name, parsedInput || record.arguments, pd.argumentsDisplayText),
           argumentsText: formatToolArgumentsDetail(record.arguments),
           status: 'running',
           resultTitle: '',
           resultOutput: '',
           resultTruncated: false,
-          resultTotalChars: 0
+          resultTotalChars: 0,
+          durationMs: 0,
+          _requestedAt: ts,
+          _rawInput: parsedInput,
+          _fileMeta: null
         };
         step.toolCalls.push(toolCall);
         if (toolCall.callId) {
@@ -657,6 +1090,10 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
           matchedCall.resultOutput = resultInfo.output;
           matchedCall.resultTruncated = resultInfo.outputTruncated;
           matchedCall.resultTotalChars = resultInfo.outputTotalChars;
+          matchedCall._fileMeta = resultInfo.fileMeta;
+          if (ts > 0 && matchedCall._requestedAt > 0 && ts >= matchedCall._requestedAt) {
+            matchedCall.durationMs = ts - matchedCall._requestedAt;
+          }
         }
         if (currentTurn && ts > currentTurn.endedAt) currentTurn.endedAt = ts;
         continue;
@@ -696,7 +1133,6 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
       const contentList = Array.isArray(msg.content) ? msg.content : null;
 
       if (record.type === 'user') {
-        // 先匹配其中的 tool_result
         let hasToolResult = false;
         const userTextParts = [];
         if (contentList) {
@@ -711,6 +1147,9 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
                 matched.resultOutput = trunc.text;
                 matched.resultTruncated = trunc.truncated;
                 matched.resultTotalChars = trunc.totalChars;
+                if (ts > 0 && matched._requestedAt > 0 && ts >= matched._requestedAt) {
+                  matched.durationMs = ts - matched._requestedAt;
+                }
               }
             } else if (block?.type === 'text' && typeof block.text === 'string') {
               userTextParts.push(block.text);
@@ -745,16 +1184,21 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
             if (block?.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
               step.reasoning = step.reasoning ? `${step.reasoning}\n${block.thinking.trim()}` : block.thinking.trim();
             } else if (block?.type === 'tool_use') {
+              const parsedInput = tryParseObject(block.input);
               const tc = {
                 callId: block.id || `call-${step.toolCalls.length + 1}`,
                 name: String(block.name || 'Tool'),
-                summary: buildToolArgumentsSummary(block.name, block.input, ''),
+                summary: buildToolArgumentsSummary(block.name, parsedInput || block.input, ''),
                 argumentsText: formatToolArgumentsDetail(block.input),
                 status: 'running',
                 resultTitle: '',
                 resultOutput: '',
                 resultTruncated: false,
-                resultTotalChars: 0
+                resultTotalChars: 0,
+                durationMs: 0,
+                _requestedAt: ts,
+                _rawInput: parsedInput,
+                _fileMeta: null
               };
               step.toolCalls.push(tc);
               if (tc.callId) toolCallById.set(tc.callId, tc);
@@ -777,7 +1221,26 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     }
   }
 
-  // 过滤没有任何实质内容的空轮次，并计算每轮和全会话汇总指标
+  /** 将原始工具对象清理并附加语义 display 元数据 */
+  const finalizeToolCall = (rawTc) => {
+    const display = buildToolDisplayMeta(rawTc);
+    return {
+      callId: rawTc.callId,
+      name: rawTc.name,
+      summary: rawTc.summary,
+      argumentsText: rawTc.argumentsText,
+      status: rawTc.status,
+      resultTitle: rawTc.resultTitle,
+      resultOutput: rawTc.resultOutput,
+      resultTruncated: rawTc.resultTruncated,
+      resultTotalChars: rawTc.resultTotalChars,
+      durationMs: rawTc.durationMs || 0,
+      isPtcChild: Boolean(rawTc.isPtcChild),
+      display
+    };
+  };
+
+  // 过滤空轮次、透视展开 PTC 子工具、计算每轮与全会话指标及语义活动流
   const finalizedTurns = [];
   let sessionInputTokens = 0;
   let sessionOutputTokens = 0;
@@ -798,7 +1261,52 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     if (!rawTurn.userPrompt && rawTurn.steps.length === 0 && !rawTurn.assistantReply) {
       continue;
     }
-    const turnMetrics = aggregateMetricsFromSteps(rawTurn.steps);
+
+    const finalizedSteps = rawTurn.steps.map((step, idx) => {
+      const liftedTools = [];
+      const replContainers = [];
+
+      for (const tc of step.toolCalls) {
+        const ptcChildren = tc.callId ? ptcChildrenByContainerId.get(tc.callId) : null;
+        if (tc.name.toLowerCase() === 'repl' && Array.isArray(ptcChildren) && ptcChildren.length > 0) {
+          const desc =
+            (typeof tc._rawInput?.description === 'string' && tc._rawInput.description.trim()) ||
+            tc.summary ||
+            'REPL 批量执行';
+          const code = typeof tc._rawInput?.code === 'string' ? tc._rawInput.code : tc.argumentsText;
+          replContainers.push({
+            callId: tc.callId,
+            description: desc,
+            code: truncateText(code, MAX_TOOL_ARGS_CHARS).text,
+            output: tc.resultOutput || '',
+            childCount: ptcChildren.length
+          });
+          for (const sub of ptcChildren) {
+            liftedTools.push(finalizeToolCall(sub));
+          }
+        } else {
+          liftedTools.push(finalizeToolCall(tc));
+        }
+      }
+
+      const stepObj = {
+        id: step.id,
+        dedupKey: step.dedupKey,
+        stepIndex: idx + 1,
+        stepSeq: step.stepSeq || idx + 1,
+        timestamp: step.timestamp ? new Date(step.timestamp).toISOString() : null,
+        model: step.usage?.model || step.model || '',
+        reasoning: step.reasoning,
+        toolCalls: liftedTools,
+        replContainers,
+        assistantText: step.assistantText,
+        usage: step.usage
+      };
+      stepObj.headline = buildStepHeadline(stepObj);
+      return stepObj;
+    });
+
+    const turnMetrics = aggregateMetricsFromSteps(finalizedSteps);
     const effectiveDurationMs =
       rawTurn.durationMs > 0
         ? rawTurn.durationMs
@@ -806,8 +1314,9 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
           ? rawTurn.endedAt - rawTurn.startedAt
           : turnMetrics.modelDurationMs;
 
-    const reasoningCount = rawTurn.steps.filter((s) => Boolean(s.reasoning)).length;
-    const toolCallCount = rawTurn.steps.reduce((acc, s) => acc + s.toolCalls.length, 0);
+    const reasoningCount = finalizedSteps.filter((s) => Boolean(s.reasoning)).length;
+    const toolCallCount = finalizedSteps.reduce((acc, s) => acc + s.toolCalls.length, 0);
+    const { activitySummary, activities } = buildTurnActivities(finalizedSteps);
 
     sessionInputTokens += turnMetrics.inputTokens;
     sessionOutputTokens += turnMetrics.outputTokens;
@@ -828,9 +1337,8 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     if (turnMetrics.model) latestModel = turnMetrics.model;
     if (turnMetrics.modelId) latestModelId = turnMetrics.modelId;
 
-    // 最后一轮如果还没有 assistantReply 且没有 turn-metrics，则视为 running；其余归为 completed
     const isLastRaw = rawTurn === turns[turns.length - 1];
-    const hasPendingTool = rawTurn.steps.some((s) => s.toolCalls.some((tc) => tc.status === 'running'));
+    const hasPendingTool = finalizedSteps.some((s) => s.toolCalls.some((tc) => tc.status === 'running'));
     const status =
       isLastRaw && (rawTurn.status === 'running' || hasPendingTool) && !rawTurn._hasTurnMetrics && !rawTurn.assistantReply
         ? 'running'
@@ -848,6 +1356,8 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
       reasoningCount,
       toolCallCount,
       durationMs: effectiveDurationMs,
+      activitySummary,
+      activities,
       metrics: {
         inputTokens: turnMetrics.inputTokens,
         outputTokens: turnMetrics.outputTokens,
@@ -864,17 +1374,7 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
         model: turnMetrics.model,
         modelId: turnMetrics.modelId
       },
-      steps: rawTurn.steps.map((step, idx) => ({
-        id: step.id,
-        stepIndex: idx + 1,
-        stepSeq: step.stepSeq || idx + 1,
-        timestamp: step.timestamp ? new Date(step.timestamp).toISOString() : null,
-        model: step.usage?.model || step.model || '',
-        reasoning: step.reasoning,
-        toolCalls: step.toolCalls,
-        assistantText: step.assistantText,
-        usage: step.usage
-      }))
+      steps: finalizedSteps.map(({ dedupKey: _ignored, ...rest }) => rest)
     });
   }
 

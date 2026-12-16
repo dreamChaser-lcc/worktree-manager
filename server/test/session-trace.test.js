@@ -221,6 +221,145 @@ describe('session-trace-parser 纯解析引擎', () => {
     expect(parsed.summary.credit).toBe(6.35);
     expect(parsed.summary.latestContextTokens).toBe(102300);
     expect(parsed.summary.turns).toBe(2);
+    expect(turn1.activitySummary).toBe('读 2 文件');
+    expect(turn1.activities.some((a) => a.kind === 'tool' && a.verb === '读取' && a.target === 'a.js')).toBe(true);
+  });
+
+  it('能透视展开 CodeBuddy PTC/REPL 子工具（ptc-execution）并精准计算 Edit 增删行数与语义动作摘要', () => {
+    const ptcJsonl = toJsonl([
+      {
+        id: 'u1',
+        type: 'message',
+        role: 'user',
+        timestamp: 1700000100000,
+        content: [{ type: 'input_text', text: '读取配置并修改一行' }]
+      },
+      {
+        id: 'r1',
+        type: 'reasoning',
+        timestamp: 1700000101000,
+        providerData: { conversationRequestId: 'req-ptc', messageId: 'm-ptc-1', stepSeq: 1 },
+        rawContent: [{ type: 'reasoning_text', text: '先通过 PTC 并行读文件并修改配置。' }]
+      },
+      {
+        id: 'fc-repl',
+        type: 'function_call',
+        callId: 'call_repl_1',
+        name: 'REPL',
+        arguments: JSON.stringify({
+          description: '并行读取并更新规则',
+          code: 'await Read({ file_path: "a/flowkit-tester.md" }); await Edit(...);'
+        }),
+        timestamp: 1700000102000,
+        providerData: {
+          conversationRequestId: 'req-ptc',
+          messageId: 'm-ptc-1',
+          stepSeq: 1,
+          rawUsage: { prompt_tokens: 50000, completion_tokens: 100, total_tokens: 50100, credit: 0.45, model_calls: [{ duration_ms: 2500 }] }
+        }
+      },
+      {
+        type: 'ptc-execution',
+        event: 'tool/call',
+        timestamp: 1700000102100,
+        replOrigin: { containerToolCallId: 'call_repl_1', sequence: 0, codeMode: 'ptc' },
+        data: {
+          callId: 'sub_read_1',
+          name: 'Read',
+          requestedAt: 1700000102100,
+          input: { state: 'available', value: { file_path: 'D:/repo/ai-tools/flowkit-tester.md', offset: 20, limit: 56 } }
+        }
+      },
+      {
+        type: 'ptc-execution',
+        event: 'tool/result',
+        timestamp: 1700000102600,
+        replOrigin: { containerToolCallId: 'call_repl_1', sequence: 0, codeMode: 'ptc' },
+        data: {
+          callId: 'sub_read_1',
+          name: 'Read',
+          status: 'succeeded',
+          output: { state: 'available', value: { content: 'line1\nline2\nline3' } }
+        }
+      },
+      {
+        type: 'ptc-execution',
+        event: 'tool/call',
+        timestamp: 1700000102700,
+        replOrigin: { containerToolCallId: 'call_repl_1', sequence: 1, codeMode: 'ptc' },
+        data: {
+          callId: 'sub_edit_1',
+          name: 'Edit',
+          requestedAt: 1700000102700,
+          input: {
+            state: 'available',
+            value: {
+              file_path: 'D:/repo/ai-tools/verification.md',
+              old_string: 'lineA\nlineB',
+              new_string: 'lineA\nlineB\nlineC'
+            }
+          }
+        }
+      },
+      {
+        type: 'ptc-execution',
+        event: 'tool/result',
+        timestamp: 1700000103000,
+        replOrigin: { containerToolCallId: 'call_repl_1', sequence: 1, codeMode: 'ptc' },
+        data: {
+          callId: 'sub_edit_1',
+          name: 'Edit',
+          status: 'succeeded',
+          output: { state: 'available', value: { content: 'OK' } }
+        }
+      },
+      {
+        id: 'fcr-repl',
+        type: 'function_call_result',
+        callId: 'call_repl_1',
+        name: 'REPL',
+        status: 'completed',
+        output: 'done'
+      },
+      {
+        id: 'a-ptc',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        timestamp: 1700000105000,
+        content: [{ type: 'output_text', text: '已更新完成。' }],
+        providerData: { conversationRequestId: 'req-ptc', messageId: 'm-ptc-2', stepSeq: 2 }
+      }
+    ]);
+
+    const parsed = parseSessionTraceJsonl(ptcJsonl);
+    expect(parsed.turns).toHaveLength(1);
+    const turn = parsed.turns[0];
+    // REPL 内部 2 个子工具应被透视提升为真实 toolCalls，同时原 REPL 编排代码保存在 replContainers
+    expect(turn.steps[0].toolCalls).toHaveLength(2);
+    expect(turn.steps[0].replContainers).toHaveLength(1);
+    expect(turn.steps[0].replContainers[0].description).toBe('并行读取并更新规则');
+
+    const readTc = turn.steps[0].toolCalls[0];
+    expect(readTc.name).toBe('Read');
+    expect(readTc.isPtcChild).toBe(true);
+    expect(readTc.durationMs).toBe(500);
+    expect(readTc.display.verb).toBe('读取');
+    expect(readTc.display.target).toBe('flowkit-tester.md');
+    expect(readTc.display.detail).toBe('#L20-75');
+
+    const editTc = turn.steps[0].toolCalls[1];
+    expect(editTc.display.verb).toBe('修改');
+    expect(editTc.display.target).toBe('verification.md');
+    expect(editTc.display.addedLines).toBe(1);
+    expect(editTc.display.removedLines).toBe(0);
+
+    expect(turn.activitySummary).toBe('读 1 文件 · 改 1 文件');
+    expect(turn.activities.map((a) => `${a.verb}:${a.target}`)).toEqual([
+      '思考:',
+      '读取:flowkit-tester.md',
+      '修改:verification.md'
+    ]);
   });
 
   it('兼容 Claude Code JSONL 格式（thinking + tool_use + tool_result + cache usage）', () => {
