@@ -2,6 +2,35 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.2 - 2026-12-16
+
+### 新增
+
+- **通用模板 `templates/verify-env.md`**：定义私有知识库 `knowledge/verify-env.md` 的标准结构（集群映射、Prod→Pre 改写、后台同根域复用、H5 根域 Cookie 注入与默认自测参数）。
+
+### 变更
+
+- **`references/verification.md`、`skills/fk-test/SKILL.md` 与 `agents/flowkit-tester.md`**：
+  - 接入 `<knowledgeDir>/verify-env.md` 前置读取，支持 TAPD 缺陷链接模式与本地代码路由模式双路自动推导目标 URL；
+  - 明确后台同根域共享登录（未登录打开跳板页人工完成验证码接力）与 H5 根域 Cookie 零人工自动注入（四级 UserID/租户取值优先级）两套标准登录引擎。
+- **H5 强制 CDP 移动端模拟、默认不截图省 Token 与需求工作区截图规范**：在 `references/verification.md`、`skills/fk-test/SKILL.md`、`agents/flowkit-tester.md`、`references/bug-fix.md` 与 `USAGE.md` 中新增 H5 强制 `page.cdp()` 移动端模拟代码模板；将浏览器实测默认改为不截图（纯文本 DOM 快照 + 接口 + 控制台零报错取证，Pre-flight 确认时可选开启截图，遇报错或接口返回异常需定责留证时选择性截 1~2 张关键图存 `<需求工作区根目录>/.wtm-screenshots/`，禁用 `ego-shots`）；平台 `/api/flowkit/asset` 与 `FlowkitDocsPanel.jsx` 同步支持工作区白名单图片渲染及历史截图兼容预览。
+- **重构 `templates/修复轮次.md`**：最顶部新增「一、本轮修复总览」表与「未解决/遗留问题」，正文保留来源现象、归属与根因、改动文件表、验证与回归，禁止照抄大段 TAPD 原始 HTML 及多节重复描写。
+- **同步文档与增量沉淀**：`profiles/_template.md` 新增项目类型、本地端口与常用验证路由表；`flowkit-tester` 自动将未登记的新项目端口/路由与新集群域名纳入收尾候选；同步更新 `references/knowledge.md`、`references/task-layout.md` 与 `USAGE.md`。
+
+## 0.5.1 - 2026-12-16
+
+### 变更
+
+- **优化 `skills/fk-test/SKILL.md` 与 `references/verification.md`**：
+  - 新增主 Agent 前置 Pre-flight 就绪检查流程：访问本地开发地址时探测端口监听与进程归属 worktree 目录（未起二选一、占错目录强制告警拦截），并将工具推荐、本地服务状态、测试账号打包为一次确认后再派发 `flowkit-tester`；
+  - 调整浏览器工具默认策略：需登录态业务站优先推荐 `ego-browser`（先执行 `ego-browser skill`），纯免登/隔离场景推荐 `Playwright MCP`；
+  - 规范登录态失效挂起接管流程（`LOGIN_REQUIRED`，保持窗口打开、三选一人机接管、禁止乱填密码与死循环重试）。
+- **增强 `agents/flowkit-tester.md` 取证与汇报闭环**：
+  - 明确用例文档全量覆盖、可测项全走浏览器实测、难造数异常走代码走查/标待验证；
+  - 浏览器实测写 `✅ 通过` 强制核对“页面截图 + 真实接口请求响应 + 控制台无新增 JS 报错”三件套；
+  - 中途遇到 `❌ 未通过` 不中断剩余独立用例，全部跑完一次性汇总交由用户决定是否打回修复。
+- **同步模板与使用文档**：修复 `templates/测试用例与自测结果.md` 过期头部注释，在 `profiles/_template.md` 补充 `ego` Profile 字段，并同步更新 `USAGE.md`（含浏览器验证完整流程图）。
+
 ## 0.5.0 - 2026-12-16
 
 ### 新增

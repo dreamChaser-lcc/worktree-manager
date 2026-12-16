@@ -22,7 +22,7 @@ description: flowkit 命令：把任务推进到下一阶段。当用户输入 /
   - 用统一提问格式向用户提供**测试三选一**：
     1. **直接开发收尾（跳过测试与用例生成）**：用户选此项后运行 `node <脚本> gate <任务ID> g2 --confirm`，再运行 `node <脚本> advance <任务ID> --to P6-wrapup` 直接跳到收尾；
     2. **派独立 `flowkit-tester` 仅生成测试用例 + 自测卡片 `self-test.json`（不开浏览器）**：运行 `node <脚本> advance <任务ID>` 进入 `P5-verify`，派出 `flowkit-tester`（`docs-only`）；
-    3. **派独立 `flowkit-tester` 生成测试用例 + 自测卡片 + 开浏览器实测**：确认浏览器工具与环境后运行 `node <脚本> advance <任务ID>` 进入 `P5-verify`，派出 `flowkit-tester`（`with-browser`）。
+    3. **派独立 `flowkit-tester` 生成测试用例 + 自测卡片 + 开浏览器实测**：按 `/fk-test` 第 3 步先由主 Agent 完成一次打包 Pre-flight 就绪检查（含本地 dev server 端口归属探测与默认工具推荐），确认就绪后运行 `node <脚本> advance <任务ID>` 进入 `P5-verify`，派出 `flowkit-tester`（`with-browser`）。
 - **处于 `P5-verify`（测试角色已执行完，待确认 G2）**：
   - 逐条列出所有待验证用例、未通过用例与遗留问题，用统一提问格式请用户确认是否接受；
   - 用户接受后运行 `node <脚本> gate <任务ID> g2 --confirm` → `node <脚本> advance <任务ID>` 进入 `P6-wrapup`；

@@ -15,6 +15,7 @@
 ├── workspace.json          最近操作的任务
 ├── knowledge/              统一知识库，所有任务共用（见 references/knowledge.md）
 │   ├── INDEX.md
+│   ├── verify-env.md       可选：私有集群域名、本地 hosts 与登录态注入规则（按需创建，不入公开仓）
 │   ├── profiles/<项目名>.md
 │   └── lessons/<类别>.md
 └── tasks/

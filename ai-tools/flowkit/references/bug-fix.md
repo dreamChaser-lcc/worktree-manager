@@ -32,14 +32,16 @@
 
 ## 4. 修复、静态自检与「测试三选一」（`fixing` → `verifying` → `awaiting-confirm`）
 
-1. **改代码与静态自检**：转 `fixing` 实施最小修复 → 转 `verifying` 跑 lint/诊断与代码走查（留 `文件:行号` 证据，检查无防御性吞异常与调试残留），将根因、改动点、静态证据、影响范围写进 `修复-第N轮.md`。
+1. **改代码与静态自检**：转 `fixing` 实施最小修复 → 转 `verifying` 跑 lint/诊断与代码走查（留 `文件:行号` 证据，检查无防御性吞异常与调试残留），按 `templates/修复轮次.md` 精简写入 `修复-第N轮.md`：
+   - **必写顶部「一、本轮修复总览」表与「未解决 / 遗留问题」**，让用户第一屏 3 秒看清哪些已修复、哪些属后端/未修复、还存在什么问题；
+   - **省 Token 写作纪律**：正文保留「来源与现象 / 归属与根因 / 改动文件表 / 验证与回归」，**禁止照抄大段 TAPD 原始 HTML**（保留链接 + 一两句核心现象即可），禁止把同一改动在多个小节重复抄写。
 2. **与需求开发一致的「测试三选一」确认**：
    静态自检完成后转 `awaiting-confirm`，向用户一次汇总根因与改动摘要，并用统一提问格式提供**三选一**：
    - **选项 ①：接受修复并直接关闭本轮**（不跑测试角色，直接 `fix-close <任务ID> --confirm`）；
    - **选项 ②：派独立 `flowkit-tester`（`docs-only`）更新本轮核心自测要点与 `self-test.json`（不开浏览器）**；
    - **选项 ③：派独立 `flowkit-tester`（`with-browser`）更新自测卡片并打开浏览器（`Playwright MCP` / `ego`）实测本轮修复**（选此项时顺带确认浏览器工具与环境/账号）。
 3. **执行测试角色（选 ② 或 ③ 时）**：
-   - 派出 `flowkit-tester` 子 agent（场景 `bug`，指定当前第 N 轮），在独立上下文中合并更新 `self-test.json`（去重入口与账号、追加第 N 轮 `checklists`）并在 `mode=with-browser` 下执行浏览器回归留图（存 `assets/roundN-xxx.png`）；
+   - 派出 `flowkit-tester` 子 agent（场景 `bug`，指定当前第 N 轮），在独立上下文中合并更新 `self-test.json`（去重入口与账号、追加第 N 轮 `checklists`）并在 `mode=with-browser` 下执行浏览器回归（H5 须开启 CDP 移动端模拟；**默认不生成截图省 Token**，仅当用户确认开启或遇报错/接口返回异常需定责留证时才选择性截 1~2 张关键图存需求工作区 `.wtm-screenshots/roundN-xxx.png` 并用 `![说明](路径)` 嵌入文档，严禁存到 `C:/Users/.../ego-shots/`）；
    - 测试完成后汇报结果，用户确认接受后执行 `fix-close <任务ID> --confirm`。用户不接受则回 `fixing` 返工。
 
 ## 5. 收尾沉淀与 TAPD

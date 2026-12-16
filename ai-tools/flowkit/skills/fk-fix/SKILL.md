@@ -36,7 +36,7 @@ description: flowkit 命令：开始缺陷修复轮次。当用户输入 /fk-fix
 运行 `fix-status <任务ID> awaiting-confirm`，向用户一次汇总根因、改动文件与静态自检结论，并用统一提问格式提供**与需求开发一致的三选一**：
 - **选项 ①：接受修复并直接关闭本轮**（不跑测试角色）；
 - **选项 ②：派独立 `flowkit-tester`（`docs-only`）更新本轮核心自测要点与 `self-test.json`（不开浏览器）**；
-- **选项 ③：派独立 `flowkit-tester`（`with-browser`）更新自测卡片并开浏览器（`Playwright MCP` / `ego`）实测验证**（选此项时顺带确认浏览器工具与环境/账号）。
+- **选项 ③：派独立 `flowkit-tester`（`with-browser`）更新自测卡片并开浏览器实测验证**（选此项后按 `/fk-test` 第 3 步先由主 Agent 完成一次打包 Pre-flight 检查：按场景默认推荐 `ego-browser` 或 `Playwright MCP`、探测本地端口与归属目录、确认账号后再派出）。
 
 按用户回复执行：
 - 选 **①**：直接运行 `node <脚本> fix-close <任务ID> --confirm`；

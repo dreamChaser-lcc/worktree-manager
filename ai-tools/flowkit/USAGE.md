@@ -1,4 +1,4 @@
-# flowkit 使用指南（v0.5.0）
+# flowkit 使用指南（v0.5.2）
 
 > [!IMPORTANT]
 > **文档同步维护约定**：每次修改或升级 `flowkit` 的阶段流程、命令、角色分工、门控或参考规则时，**必须同步更新本 `USAGE.md`**（以及 `README.md`、`VERSION.md`、`CHANGELOG.md`），并重新执行部署脚本同步全局副本。
@@ -143,6 +143,7 @@ sequenceDiagram
 ├── workspace.json                最近操作的任务指针
 ├── knowledge/                    所有任务共用的知识库
 │   ├── INDEX.md
+│   ├── verify-env.md             可选：私有集群域名映射、本地 hosts 与登录态注入规则（不入公开仓）
 │   ├── profiles/<项目名>.md       项目画像（规范/目录/启动方式 + 验收环境与测试账号）
 │   └── lessons/<类别>.md         跨项目通用经验与避坑指南
 └── tasks/<任务ID>/
@@ -157,6 +158,77 @@ sequenceDiagram
     ├── knowledge-draft.md        任务进行中收集的知识库候选（收尾打包一次确认）
     └── 修复-第N轮.md              每次 /fk-fix 缺陷修复轮次的独立闭环记录
 ```
+
+---
+
+## `/fk-test` 与浏览器验证怎么走（v0.5.2）
+
+不论是在需求开发 P4 静态审查通过后、`/fk-fix` 静态验证通过后选了 ② / ③，还是事后单独输入 `/fk-test`，都由独立测试角色 **`flowkit-tester`** 在干净上下文中完成，且浏览器模式前置了完整的 **Pre-flight 就绪检查**，避免子 Agent 跑一半因端口没起或测错分支反复折返：
+
+```mermaid
+flowchart TD
+    Start(["选 ② / ③ 或手动输入 /fk-test"]) --> Mode{"选择执行模式"}
+    Mode -->|"模式 A：docs-only（不开浏览器）"| TesterDocs["派独立 flowkit-tester<br/>全量用例 + 代码走查 + 更新 self-test.json"]
+    Mode -->|"模式 B：with-browser（含浏览器实测）"| Preflight["主 Agent 前置 Pre-flight 检查<br/>读 knowledge/verify-env.md + profiles/项目画像<br/>自动推导目标 URL、集群与登录策略"]
+    Preflight --> PortCheck{"访问本地地址？<br/>探测端口与监听进程目录"}
+    PortCheck -->|"远端测试环境 / 已起且属当前 worktree"| PackConfirm["一次打包确认（5 项测试信息）：<br/>① 推荐工具（需登录优先 ego-browser / 免登 Playwright）<br/>② 目标 URL（含 prod→pre 映射）与本地服务状态<br/>③ 登录策略（后台同根域复用 / H5 Cookie 键名与 UserID）<br/>④ 是否生成验证截图（默认：否，省 Token；遇报错/接口异常可选择性留证）<br/>⑤ 安全约定与凭据授权"]
+    PortCheck -->|"端口未启动"| StartOpt["二选一：你自行启动 / 授权 AI 临时后台启动（测完自动关）"] --> PackConfirm
+    PortCheck -->|"端口被主仓库或旧 worktree 占用"| WarnBlock["强制告警拦截（列出 PID 与目录，防止测错代码）"] --> PackConfirm
+    PackConfirm -->|"你确认继续"| TesterBrowser["派独立 flowkit-tester 启动浏览器<br/>（ego-browser 先跑 ego-browser skill）"]
+    TesterBrowser --> LoginBranch{"项目登录策略"}
+    LoginBranch -->|"H5：根域 Cookie 注入"| CookieInject["打开同根域 hosts/远端页面<br/>先通过 CDP 开启移动端模式（390x844/mobile/touch/UA）<br/>按 verify-env.md 写入根域 UserID Cookie 并刷新"] --> RunCases
+    LoginBranch -->|"后台：同根域登录态复用"| LoginProbe{"一次探测登录态与租户"}
+    LoginProbe -->|"未登录 / 过期 / 租户不对"| LoginHold["打开同根域线上跳板登录页并挂起（严禁 AI 滑滑块/乱填密码）<br/>三选一：① 你手动滑块登录后回「继续」（切回本地刷新）<br/>② 换已有 ego Profile  ③ 降级 docs-only"]
+    LoginHold -->|"登录完成继续"| RunCases
+    LoginProbe -->|"已登录（Profile 持久化复用）"| RunCases["逐条实测可测项（省 Token 三件套取证：<br/>① DOM 快照/关键数值验证 ② 真实接口参数与响应 ③ 控制台零新增报错；<br/>默认不截图，仅用户开启或遇报错/接口异常需定责留证时才截关键图存 .wtm-screenshots/）<br/>难造数异常走代码走查；遇 ❌ 未通过不中断剩余独立用例"]
+    RunCases --> UpdateCard["补全 测试用例与自测结果.md + self-test.json<br/>（若 AI 临时起过 dev server 则自动关闭）"]
+    TesterDocs --> Summary(["一次性汇总通过 / 未通过 / 待验证清单<br/>有 ❌ 未通过时由你拍板：打回 implementer 修复复测 或 记录遗留"])
+    UpdateCard --> Summary
+```
+
+### 环境 URL 推导与新项目/新路由增量回写知识库闭环
+
+```mermaid
+flowchart LR
+    subgraph Input["两种触发来源"]
+        I1["TAPD 缺陷模式<br/>提取 URL / 集群标识 / zbid / H5 UserID<br/>命中 prod 自动映射改写为 pre"]
+        I2["日常本地自测模式<br/>读项目类型（后台/H5）+ worktree 实际端口<br/>+ git diff 改动路由 → 拼同根域 hosts 地址"]
+    end
+
+    subgraph KB["私有知识库（不进公开仓库）"]
+        K1["knowledge/verify-env.md<br/>集群域名映射 · 本地 hosts · Cookie 键名 · 默认自测 ID"]
+        K2["knowledge/profiles/项目名.md<br/>项目类型 · 本地端口 · 常用验证路由表 · ego Profile"]
+    end
+
+    K1 --> Engine["Pre-flight 自动推导与登录引擎"]
+    K2 --> Engine
+    I1 --> Engine
+    I2 --> Engine
+
+    Engine --> Run["flowkit-tester 执行验证并对比已有知识库"]
+    Run --> Diff{"发现未登记的新项目端口、<br/>新验证路由或新集群域名？"}
+    Diff -->|"否"| End(["直接收尾"])
+    Diff -->|"是"| Draft["自动写入本任务 knowledge-draft.md 候选"]
+    Draft --> Confirm{"P6 / 收尾打包一次确认"}
+    Confirm -->|"你回「是」"| WriteBack["自动回写对应知识库文件：<br/>新项目类型/端口/新路由 → profiles/项目名.md<br/>新集群/新域名/Cookie 规则 → verify-env.md"]
+    WriteBack -.->|"下次验证直接复用"| K1
+    WriteBack -.->|"下次验证直接复用"| K2
+```
+
+- **私有环境规则自动驱动（`knowledge/verify-env.md`）**：
+  - 将团队私有的集群域名映射、本地 hosts 规律、Prod→Pre 映射规则、后台登录跳板页、H5 根域 Cookie 键名与默认自测参数写入私有 `<knowledgeDir>/verify-env.md`（不进公开插件仓库，格式见 `templates/verify-env.md`）；
+  - **TAPD 缺陷模式**：自动从 TAPD 提取 URL、集群标识、租户 ID 与 H5 `UserID`（命中 `prod` 自动改写到 `pre`）；
+  - **本地开发自测模式**：按项目类型（后台/H5）+ 运行端口 + `git diff` 改动路由，自动拼接同根域本地 hosts 地址；后台优先依托 `ego-browser` 持久化 Profile 与同顶级域名共享免登（过期时跳板页人工滑块接力），H5 按四级优先级取值并自动向根域写入 Cookie 后刷新（零手动干预）；
+  - **新项目与新路由自动增量沉淀**：`flowkit-tester` 测完会自动对比已有画像，把尚未登记的新项目类型/本地端口、新验证过的页面路由（写入 `profiles/<项目名>.md`）及新发现的集群域名（写入 `verify-env.md`）列入 `knowledge-draft.md` 候选，收尾打包一次确认后自动同步入库，越用越全。
+- **浏览器工具自动推荐**：需登录态的管理后台/业务站**默认优先推荐 `ego-browser`**（直接复用本机已有登录态与多 Profile）；纯免登 URL 或需无痕隔离时推荐 **`Playwright MCP`**，启动前在 Pre-flight 清单里亮出推荐项供确认或改选。
+- **H5 强制移动端模拟（等价 `Ctrl+Shift+M`）**：用 `ego-browser` 测 H5 项目时，强制通过 `page.cdp()` 开启移动端设备视口（`390×844`、`mobile: true`）、触摸模拟与 iPhone UA 后刷新再测，严禁用 PC 宽屏测 H5。
+- **默认不生成验证截图（极致省 Token）+ 异常选择性留证**：
+  - 浏览器实测默认用纯文本的「DOM 快照/关键数值 + 真实接口参数与响应 + 控制台零新增报错」作证据，正常通过用例**默认不截图**，省去大量多模态视觉 Token；
+  - Pre-flight 打包确认清单会显式列出「是否生成验证截图（默认：否）」，需要视觉留图时可一键开启；即使默认不开，遇到明确 **❌ 未通过、报错或接口返回参数异常需定责留证** 时，仍可选择性截 1~2 张关键现场图；
+  - 凡留存截图均统一保存到 `<需求工作区根目录>/.wtm-screenshots/`（与各项目 worktree 同级、不污染业务 git；严禁再存到 `C:/Users/.../ego-shots/`），文档里用 `![说明](路径)` 嵌入；平台 `/api/flowkit/asset` 已按白名单安全支持直接渲染工作区截图及兼容历史截图。
+- **修复轮次顶部总览一屏速览**：`修复-第N轮.md` 顶部必写「一、本轮修复总览」表（编号 / 缺陷摘要 / 归属 / 修复状态 / 验证状态 / 结论与存在的问题）与「未解决/遗留问题」，正文精简保留来源现象、归属与根因、改动文件表和验证结论，禁止照抄大段 TAPD 原始 HTML 或多节重复写废话。
+- **防测错分支（Pre-flight 端口归属检查）**：访问 `localhost` / 本地 dev 域名时，主 Agent 会先查端口占用进程的目录是否属于当前 worktree，若被主仓库或其他旧 worktree 占着会直接告警拦截。
+- **用例全量写、实测按可行性分流**：《测试用例与自测结果.md》全量覆盖正向、边界、异常与反向操作；真实环境能点通的全部浏览器实测并核对三件套（截图 + 接口 + 控制台零错），极难造数的异常分支（如接口 500/特殊灰度）走代码走查附行号或标 `⏳ 待验证`，绝不改业务代码强行造数。
 
 ---
 
