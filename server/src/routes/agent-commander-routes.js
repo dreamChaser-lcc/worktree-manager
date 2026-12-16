@@ -24,7 +24,7 @@ import {
   sendTextToHerdrTerminal
 } from '../core/herdr-agent-runner.js';
 import { NotFoundError, ValidationError } from '../core/errors.js';
-import { readSessionContextForCwd } from '../core/agent-session-context.js';
+import { readSessionContextForCwd, readSessionTraceForCwd } from '../core/agent-session-context.js';
 
 // 缓存终端地址 -> cwd，方便每 2.5 秒拉取终端输出时零开销同步读取会话真实上下文 token
 const terminalCwdCache = new Map();
@@ -1126,6 +1126,42 @@ export function registerAgentCommanderRoutes(router) {
       ? readSessionContextForCwd(cachedCwd, { terminalOutput: output })
       : null;
     context.body = { address, output, sessionContext };
+  });
+
+  router.get('/api/agent-commander/terminal/:address/trace', async (context) => {
+    const address = String(context.params.address || '').trim();
+    let targetCwd =
+      (typeof context.query.cwd === 'string' && context.query.cwd.trim()) ||
+      terminalCwdCache.get(address) ||
+      '';
+
+    if (!targetCwd && address) {
+      try {
+        const envSnapshot = await inspectHerdrEnvironmentAsync();
+        for (const term of envSnapshot.terminals || []) {
+          if (term.address && term.cwd) {
+            terminalCwdCache.set(term.address, term.cwd);
+          }
+        }
+        targetCwd = terminalCwdCache.get(address) || '';
+      } catch {
+        // 容错降级
+      }
+    }
+
+    const sessionId = typeof context.query.sessionId === 'string' ? context.query.sessionId.trim() : '';
+    const rawMaxTurns = context.query.maxTurns;
+    const maxTurns =
+      rawMaxTurns !== undefined && rawMaxTurns !== '' && Number.isFinite(Number(rawMaxTurns))
+        ? Math.max(0, Math.min(200, Math.round(Number(rawMaxTurns))))
+        : 50;
+
+    const result = readSessionTraceForCwd(targetCwd, { sessionId, maxTurns });
+    context.body = {
+      address,
+      cwd: targetCwd,
+      ...result
+    };
   });
 
   router.post('/api/agent-commander/terminal/:address/send', async (context) => {

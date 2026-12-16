@@ -1,15 +1,20 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseSessionTraceJsonl } from './session-trace-parser.js';
 
 const MODEL_PREF_CACHE_TTL_MS = 30_000;
 const PROJECT_DIR_INDEX_TTL_MS = 15_000;
 const TAIL_READ_BYTES = 196 * 1024;
+const HEAD_META_READ_BYTES = 24 * 1024;
+const MAX_TRACE_FILE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
 let cachedModelMeta = { value: null, expiresAt: 0 };
 const projectDirIndexCache = new Map(); // rootDir -> { entries: [{ name, normKey, fullPath }], expiresAt }
 const sessionFileParseCache = new Map(); // filePath -> { mtimeMs, size, parsed }
+const sessionTraceCache = new Map(); // filePath -> { mtimeMs, size, trace }
+const sessionHeadMetaCache = new Map(); // filePath -> { mtimeMs, size, title }
 
 /** 把路径归一化成只保留字母/数字/中文的比较键，兼容 CodeBuddy 与 Claude 的目录名编码差异 */
 function normalizePathCompareKey(rawPath) {
@@ -175,18 +180,107 @@ function listProjectDirIndex(projectsRootDir) {
   return entries;
 }
 
-/** 找出给定 cwd 下最新活跃的 .jsonl 会话文件（兼容 CodeBuddy 与 Claude Code） */
-function findLatestSessionFileForCwd(cwd) {
-  const targetNormKey = normalizePathCompareKey(cwd);
-  if (!targetNormKey) return null;
-
-  const candidateRoots = [
+function getDefaultCandidateRoots() {
+  return [
     { provider: 'codebuddy', root: path.join(os.homedir(), '.codebuddy', 'projects') },
     { provider: 'claude', root: path.join(os.homedir(), '.claude', 'projects') }
   ];
+}
 
-  let bestMatch = null;
-  for (const { provider, root } of candidateRoots) {
+/** 紧凑清理单行标题摘要 */
+function normalizeCompactTitle(rawText, maxLen = 48) {
+  const oneLine = String(rawText || '')
+    .replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!oneLine) return '';
+  return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen)}…` : oneLine;
+}
+
+/** 轻量读取会话文件头部 24KB，提取 ai-title 或首条用户提问摘要（带 mtime+size 缓存） */
+function readSessionFilePreviewTitle(filePath, mtimeMs, size) {
+  const cached = sessionHeadMetaCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.title;
+  }
+  let title = '';
+  try {
+    const readLen = Math.min(size, HEAD_META_READ_BYTES);
+    const buffer = Buffer.alloc(readLen);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      fs.readSync(fd, buffer, 0, readLen, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buffer.toString('utf8').split(/\r?\n/);
+    let firstUserPrompt = '';
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (obj.type === 'ai-title' && typeof obj.title === 'string' && obj.title.trim()) {
+        title = normalizeCompactTitle(obj.title);
+        break;
+      }
+      if (!firstUserPrompt && obj.type === 'message' && obj.role === 'user') {
+        const content = obj.content;
+        if (typeof content === 'string') {
+          const cleaned = normalizeCompactTitle(content);
+          if (cleaned && !cleaned.startsWith('<')) firstUserPrompt = cleaned;
+        } else if (Array.isArray(content)) {
+          for (const item of content) {
+            const cleaned = normalizeCompactTitle(item?.text || item?.content || '');
+            if (cleaned && !cleaned.startsWith('<')) {
+              firstUserPrompt = cleaned;
+              break;
+            }
+          }
+        }
+      } else if (!firstUserPrompt && obj.type === 'user' && obj.message) {
+        const content = obj.message.content;
+        if (typeof content === 'string') {
+          const cleaned = normalizeCompactTitle(content);
+          if (cleaned && !cleaned.startsWith('<')) firstUserPrompt = cleaned;
+        } else if (Array.isArray(content)) {
+          for (const item of content) {
+            if (item?.type === 'text' && typeof item.text === 'string') {
+              const cleaned = normalizeCompactTitle(item.text);
+              if (cleaned && !cleaned.startsWith('<')) {
+                firstUserPrompt = cleaned;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!title && firstUserPrompt) {
+      title = firstUserPrompt;
+    }
+  } catch {
+    // 忽略读取失败
+  }
+  sessionHeadMetaCache.set(filePath, { mtimeMs, size, title });
+  return title;
+}
+
+/** 列出指定工作目录下的全部 .jsonl 会话文件（按最近修改时间倒序） */
+export function listSessionFilesForCwd(cwd, { candidateRoots, limit = 20 } = {}) {
+  const targetNormKey = normalizePathCompareKey(cwd);
+  if (!targetNormKey) return [];
+
+  const roots = Array.isArray(candidateRoots) && candidateRoots.length > 0
+    ? candidateRoots
+    : getDefaultCandidateRoots();
+
+  const matches = [];
+  for (const { provider, root } of roots) {
     const dirEntries = listProjectDirIndex(root);
     const matchedDir = dirEntries.find((entry) => entry.normKey === targetNormKey);
     if (!matchedDir) continue;
@@ -197,21 +291,32 @@ function findLatestSessionFileForCwd(cwd) {
         const fullFilePath = path.join(matchedDir.fullPath, fileEnt.name);
         const stat = fs.statSync(fullFilePath);
         if (stat.size <= 0) continue;
-        if (!bestMatch || stat.mtimeMs > bestMatch.mtimeMs) {
-          bestMatch = {
-            provider,
-            filePath: fullFilePath,
-            sessionId: fileEnt.name.replace(/\.jsonl$/i, ''),
-            mtimeMs: stat.mtimeMs,
-            size: stat.size
-          };
-        }
+        matches.push({
+          provider,
+          filePath: fullFilePath,
+          sessionId: fileEnt.name.replace(/\.jsonl$/i, ''),
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          updatedAt: new Date(stat.mtimeMs).toISOString()
+        });
       }
     } catch {
       // 忽略读取异常
     }
   }
-  return bestMatch;
+
+  matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const limited = limit > 0 ? matches.slice(0, limit) : matches;
+  return limited.map((item) => ({
+    ...item,
+    title: readSessionFilePreviewTitle(item.filePath, item.mtimeMs, item.size)
+  }));
+}
+
+/** 找出给定 cwd 下最新活跃的 .jsonl 会话文件（兼容 CodeBuddy 与 Claude Code） */
+function findLatestSessionFileForCwd(cwd, candidateRoots) {
+  const list = listSessionFilesForCwd(cwd, { candidateRoots, limit: 1 });
+  return list[0] || null;
 }
 
 /** 从单条 JSONL 对象提取当前上下文总 token 与模型名 */
@@ -362,5 +467,143 @@ export function readSessionContextForCwd(cwd, { terminalOutput = '' } = {}) {
     label,
     level,
     updatedAt: new Date(fileMeta.mtimeMs).toISOString()
+  };
+}
+
+/**
+ * 读取指定工作目录（或指定 sessionId）的完整结构化思考链路与三层消耗统计。
+ * 带 mtime + size 进程级缓存，每 2.5 秒轮询时若文件未变则零 I/O 命中缓存。
+ */
+export function readSessionTraceForCwd(
+  cwd,
+  { sessionId = '', maxTurns = 50, terminalOutput = '', candidateRoots } = {}
+) {
+  if (!cwd) {
+    return { available: false, reason: 'missing-cwd', trace: null, sessions: [], sessionContext: null };
+  }
+
+  const sessionList = listSessionFilesForCwd(cwd, { candidateRoots, limit: 20 });
+  if (sessionList.length === 0) {
+    return { available: false, reason: 'no-session-file', trace: null, sessions: [], sessionContext: null };
+  }
+
+  const requestedId = String(sessionId || '').trim();
+  const targetMeta = requestedId
+    ? sessionList.find((item) => item.sessionId === requestedId) || sessionList[0]
+    : sessionList[0];
+
+  const sessionsPublic = sessionList.map((item) => ({
+    sessionId: item.sessionId,
+    provider: item.provider,
+    title: item.title || item.sessionId.slice(0, 8),
+    size: item.size,
+    updatedAt: item.updatedAt,
+    isLatest: item.sessionId === sessionList[0].sessionId
+  }));
+
+  if (targetMeta.size > MAX_TRACE_FILE_BYTES) {
+    return {
+      available: false,
+      reason: 'file-too-large',
+      trace: null,
+      sessions: sessionsPublic,
+      sessionContext: readSessionContextForCwd(cwd, { terminalOutput })
+    };
+  }
+
+  let fullTrace = null;
+  const cached = sessionTraceCache.get(targetMeta.filePath);
+  if (cached && cached.mtimeMs === targetMeta.mtimeMs && cached.size === targetMeta.size) {
+    fullTrace = cached.trace;
+  } else {
+    try {
+      const content = fs.readFileSync(targetMeta.filePath, 'utf8');
+      fullTrace = parseSessionTraceJsonl(content, {
+        provider: targetMeta.provider,
+        sessionId: targetMeta.sessionId
+      });
+      sessionTraceCache.set(targetMeta.filePath, {
+        mtimeMs: targetMeta.mtimeMs,
+        size: targetMeta.size,
+        trace: fullTrace
+      });
+    } catch {
+      return {
+        available: false,
+        reason: 'read-failed',
+        trace: null,
+        sessions: sessionsPublic,
+        sessionContext: null
+      };
+    }
+  }
+
+  const modelMeta = loadCodeBuddyModelMeta();
+  const cwdKey = normalizePathCompareKey(cwd);
+  const terminalModel = extractModelNameFromTerminalOutput(terminalOutput);
+  const model =
+    fullTrace.modelId ||
+    fullTrace.model ||
+    terminalModel ||
+    modelMeta.workspaceModelMap.get(cwdKey) ||
+    modelMeta.globalDefaultModel ||
+    '';
+  const maxTokens = resolveModelContextWindow(model, modelMeta.modelWindowMap);
+  const usedTokens = fullTrace.summary?.latestContextTokens || 0;
+  const percent =
+    usedTokens > 0 && maxTokens > 0
+      ? Math.min(100, Math.max(1, Math.round((usedTokens / maxTokens) * 100)))
+      : 0;
+  const turnsCount = fullTrace.summary?.turns || 0;
+  const level = percent >= 85 || turnsCount >= 25 ? 'danger' : percent >= 60 || turnsCount >= 15 ? 'warning' : 'normal';
+  const usedText = formatTokenCount(usedTokens);
+  const maxText = formatTokenCount(maxTokens);
+  const turnSuffix = turnsCount > 0 ? ` · ${turnsCount} 轮` : '';
+  const label =
+    usedTokens > 0
+      ? `上下文 ${usedText} / ${maxText}（${percent}%${turnSuffix}）`
+      : `上下文（${turnsCount} 轮）`;
+
+  const sessionContext = {
+    source: 'session-jsonl',
+    provider: targetMeta.provider,
+    sessionId: targetMeta.sessionId,
+    model,
+    usedTokens,
+    maxTokens,
+    percent,
+    turns: turnsCount,
+    label,
+    level,
+    updatedAt: targetMeta.updatedAt
+  };
+
+  const limitNum = Number(maxTurns);
+  const allTurns = fullTrace.turns || [];
+  const slicedTurns =
+    Number.isFinite(limitNum) && limitNum > 0 && allTurns.length > limitNum
+      ? allTurns.slice(-limitNum)
+      : allTurns;
+
+  return {
+    available: true,
+    sessionId: targetMeta.sessionId,
+    provider: targetMeta.provider,
+    updatedAt: targetMeta.updatedAt,
+    fileSize: targetMeta.size,
+    sessions: sessionsPublic,
+    sessionContext,
+    trace: {
+      ...fullTrace,
+      title: normalizeCompactTitle(fullTrace.title || targetMeta.title, 80),
+      model: fullTrace.model || model,
+      modelId: fullTrace.modelId || model,
+      maxTokens,
+      contextPercent: percent,
+      contextLevel: level,
+      totalTurns: allTurns.length,
+      omittedTurns: allTurns.length - slicedTurns.length,
+      turns: slicedTurns
+    }
   };
 }
