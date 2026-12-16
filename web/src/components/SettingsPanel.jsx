@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { SearchableSelect } from './SearchableSelect.jsx';
 import { DirectoryPicker } from './DirectoryPicker.jsx';
 import { fetchSettings, updateSettings, fetchInstalledEditors } from '../api/client.js';
+import { toast } from '../utils/toast.js';
 
 /**
  * 设置面板：数据根目录（任务/历史/日志存储位置）与项目存放目录（目录选择器默认定位）。
@@ -22,16 +23,22 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
   const [currentEditorCommand, setCurrentEditorCommand] = useState('');
   const [inputEditorCommand, setInputEditorCommand] = useState('');
   const [editorOptionList, setEditorOptionList] = useState([]);
-  const [dataSaveState, setDataSaveState] = useState(null);
-  const [projectSaveState, setProjectSaveState] = useState(null);
-  const [workspaceSaveState, setWorkspaceSaveState] = useState(null);
-  const [editorSaveState, setEditorSaveState] = useState(null);
+  const emitSaveToast = (payload) => {
+    if (!payload || !payload.text) return;
+    if (payload.type === 'error') toast.error(payload.text);
+    else toast.success(payload.text);
+  };
+  const setDataSaveState = emitSaveToast;
+  const setProjectSaveState = emitSaveToast;
+  const setWorkspaceSaveState = emitSaveToast;
+  const setEditorSaveState = emitSaveToast;
+  const setAgentCliSaveState = emitSaveToast;
+  const setFlowkitModelsSaveState = emitSaveToast;
   const [agentCliList, setAgentCliList] = useState([]);
   const [defaultAgentCliId, setDefaultAgentCliId] = useState('');
   const [newCliLabel, setNewCliLabel] = useState('');
   const [newCliCommand, setNewCliCommand] = useState('');
   const [newCliArgsText, setNewCliArgsText] = useState('');
-  const [agentCliSaveState, setAgentCliSaveState] = useState(null);
   const [savingAgentCli, setSavingAgentCli] = useState(false);
   const [flowkitRoleList, setFlowkitRoleList] = useState([
     { id: 'flowkit-analyst', label: 'flowkit-analyst（调研与技术方案）', hint: '只读查源码/接口/Figma 并起草完整技术方案，适合强推理模型' },
@@ -45,7 +52,6 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
   const [flowkitCustomModeMap, setFlowkitCustomModeMap] = useState({});
   const [flowkitAgentsDir, setFlowkitAgentsDir] = useState('');
   const [savingFlowkitModels, setSavingFlowkitModels] = useState(false);
-  const [flowkitModelsSaveState, setFlowkitModelsSaveState] = useState(null);
   const [savingData, setSavingData] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
   const [savingWorkspace, setSavingWorkspace] = useState(false);
@@ -331,10 +337,6 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
         {savingData ? '保存中...' : '保存自定义数据目录'}
       </button>
 
-      {dataSaveState ? (
-        <div className={dataSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>{dataSaveState.text}</div>
-      ) : null}
-
       <div className="section-block">
         <div className="form-row">
           <label className="form-label">当前代码默认存储目录</label>
@@ -360,12 +362,6 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
         >
           {savingProject ? '保存中...' : '保存代码默认存储目录'}
         </button>
-
-        {projectSaveState ? (
-          <div className={projectSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
-            {projectSaveState.text}
-          </div>
-        ) : null}
       </div>
 
       <div className="section-block">
@@ -414,12 +410,6 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
         >
           {savingWorkspace ? '保存中...' : '保存工作区目录'}
         </button>
-
-        {workspaceSaveState ? (
-          <div className={workspaceSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
-            {workspaceSaveState.text}
-          </div>
-        ) : null}
       </div>
 
       <div className="section-block">
@@ -473,12 +463,6 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
         >
           {savingEditor ? '保存中...' : '保存编辑器命令'}
         </button>
-
-        {editorSaveState ? (
-          <div className={editorSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
-            {editorSaveState.text}
-          </div>
-        ) : null}
       </div>
 
       <div className="section-block">
@@ -562,12 +546,6 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
             + 添加 CLI
           </button>
         </div>
-
-        {agentCliSaveState ? (
-          <div className={agentCliSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
-            {agentCliSaveState.text}
-          </div>
-        ) : null}
       </div>
 
       <div className="section-block">
@@ -596,10 +574,10 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
                 <div
                   key={roleItem.id}
                   style={{
-                    border: '1px solid var(--border-color, #e5e7eb)',
+                    border: '1px solid var(--color-border)',
                     borderRadius: '8px',
                     padding: '10px 12px',
-                    background: 'var(--surface-subtle, #fafafa)'
+                    background: 'var(--color-surface-subtle)'
                   }}
                 >
                   <label className="form-label" htmlFor={`fk-model-${roleItem.id}`} style={{ marginBottom: '4px' }}>
@@ -706,12 +684,6 @@ export function SettingsPanel({ onProjectDirectoryChange, onWorkspaceLayoutChang
             全部清空（恢复跟随主会话）
           </button>
         </div>
-
-        {flowkitModelsSaveState ? (
-          <div className={flowkitModelsSaveState.type === 'error' ? 'alert-error' : 'alert-success'}>
-            {flowkitModelsSaveState.text}
-          </div>
-        ) : null}
       </div>
       </div>
     </div>

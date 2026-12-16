@@ -6,6 +6,7 @@ import {
   openFlowkitFileInEditor
 } from '../api/client.js';
 import { usePendingActions } from '../utils/usePendingActions.js';
+import { toast } from '../utils/toast.js';
 import { FlowkitSelfTestCard } from './FlowkitSelfTestCard.jsx';
 
 /** 阶段显示名：与服务端的状态脚本保持一致 */
@@ -146,7 +147,6 @@ export function FlowkitTaskDocViewer({ taskId, onOpenFullDocs, onCopyHandoff, ha
   const [documentContent, setDocumentContent] = useState('');
   const [currentRelativePath, setCurrentRelativePath] = useState('');
   const [contentError, setContentError] = useState(null);
-  const [openError, setOpenError] = useState(null);
   const [showRawSelfTest, setShowRawSelfTest] = useState(false);
   const [outlineItemList, setOutlineItemList] = useState([]);
   const [outlineVisible, setOutlineVisible] = useState(true);
@@ -163,6 +163,7 @@ export function FlowkitTaskDocViewer({ taskId, onOpenFullDocs, onCopyHandoff, ha
     } catch (loadError) {
       setDocumentContent('');
       setContentError(loadError.message);
+      toast.error(`读取文档失败：${loadError.message}`);
     }
   }
 
@@ -195,6 +196,7 @@ export function FlowkitTaskDocViewer({ taskId, onOpenFullDocs, onCopyHandoff, ha
         setTaskDetail(null);
         setDocumentContent('');
         setContentError(loadError.message);
+        toast.error(`加载 flowkit 任务失败：${loadError.message}`);
       }
     });
   }
@@ -268,9 +270,9 @@ export function FlowkitTaskDocViewer({ taskId, onOpenFullDocs, onCopyHandoff, ha
     await pending.run('embedded-fk-open', async () => {
       try {
         await openFlowkitFileInEditor(currentRelativePath);
-        setOpenError(null);
+        toast.success('已在编辑器中打开当前文档');
       } catch (openFailure) {
-        setOpenError(openFailure.message);
+        toast.error(`打开编辑器失败：${openFailure.message}`);
       }
     });
   }
@@ -355,9 +357,6 @@ export function FlowkitTaskDocViewer({ taskId, onOpenFullDocs, onCopyHandoff, ha
           ))}
         </div>
       ) : null}
-
-      {contentError ? <div className="alert-error">{contentError}</div> : null}
-      {openError ? <div className="alert-error">{openError}</div> : null}
 
       {documentContent ? (
         <div className="flowkit-docs-document embedded-fk-document">

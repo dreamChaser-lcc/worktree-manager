@@ -7,6 +7,7 @@ import { DependencyStrategySection } from './DependencyStrategySection.jsx';
 import { TaskLogPanel } from './TaskLogPanel.jsx';
 import { buildRequirementDirectoryPath, deriveProjectNameFromPath } from './RequirementTaskForm.jsx';
 import { createWorktree, fetchRepositoryCheck, fetchRequirementTaskList, fetchDefaultBaseRef } from '../api/client.js';
+import { toast } from '../utils/toast.js';
 
 /** 汇总忽略内容复制结果：目录名补尾斜杠与文件区分（如 .husky/），全部未命中时给出提示文案 */
 function describeIgnoredCopyResult(ignoreFileCopyResult) {
@@ -106,8 +107,9 @@ export function CreateWorktreeForm({
         requirementTaskId: requirementTaskId || undefined
       });
       setCreateResult(responseData);
+      toast.success(`Worktree 创建成功（分支 ${responseData.worktree?.branch || branchName}）`);
     } catch (submitError) {
-      setCreateError(submitError.message);
+      toast.error(`创建 Worktree 失败：${submitError.message}`);
     } finally {
       setSubmitting(false);
     }
@@ -249,8 +251,6 @@ export function CreateWorktreeForm({
       <button type="button" className="button-primary" disabled={!canSubmit} onClick={handleCreateSubmit}>
         {submitting ? '创建中...' : '创建 Worktree'}
       </button>
-
-      {createError ? <div className="alert-error">{createError}</div> : null}
 
       {createResult ? (
         <div className="result-panel">

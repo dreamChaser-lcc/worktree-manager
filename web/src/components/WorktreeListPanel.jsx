@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { DirectoryPicker } from './DirectoryPicker.jsx';
 import { RecentRepoBar } from './RecentRepoBar.jsx';
 import { usePendingActions } from '../utils/usePendingActions.js';
+import { toast } from '../utils/toast.js';
 import {
   fetchWorktreeList,
   removeWorktree,
@@ -14,8 +15,11 @@ import {
 export function WorktreeListPanel({ repoPath, onRepoPathChange, recentRepoList, initialBrowsePath }) {
   const [repositoryValid, setRepositoryValid] = useState(false);
   const [worktreeList, setWorktreeList] = useState([]);
-  const [listError, setListError] = useState(null);
-  const [actionMessage, setActionMessage] = useState(null);
+  const setActionMessage = (payload) => {
+    if (!payload || !payload.text) return;
+    if (payload.type === 'error') toast.error(payload.text);
+    else toast.success(payload.text);
+  };
   // 删除拦截弹层状态：null=关闭；否则携带未提交文件与未合并数量
   const [deleteConfirmState, setDeleteConfirmState] = useState(null);
   // 同时删除磁盘目录（安全模式默认开启：链接只断开，不删共享依赖内容）
@@ -41,9 +45,8 @@ export function WorktreeListPanel({ repoPath, onRepoPathChange, recentRepoList, 
       try {
         const listData = await fetchWorktreeList(repoPath);
         setWorktreeList(listData.worktrees);
-        setListError(null);
       } catch (refreshError) {
-        setListError(refreshError.message);
+        toast.error(`刷新 Worktree 列表失败：${refreshError.message}`);
       }
     });
   }
@@ -148,10 +151,6 @@ export function WorktreeListPanel({ repoPath, onRepoPathChange, recentRepoList, 
       />
 
       {repoPath && !repositoryValid ? <div className="alert-error">该目录不是有效 git 仓库</div> : null}
-      {listError ? <div className="alert-error">{listError}</div> : null}
-      {actionMessage ? (
-        <div className={actionMessage.type === 'error' ? 'alert-error' : 'alert-success'}>{actionMessage.text}</div>
-      ) : null}
 
       {repositoryValid ? (
         <div>

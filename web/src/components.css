@@ -3062,3 +3062,214 @@ body {
   font-size: 11px;
   color: var(--color-text-muted);
 }
+
+/* ── 工作台冷启动骨架加载态 ────────────────────────────── */
+@keyframes agent-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.agent-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.agent-skeleton-card {
+  height: 76px;
+  border-radius: var(--radius);
+  border: 1px solid var(--color-border-muted);
+  background-color: var(--color-surface-subtle);
+  animation: agent-skeleton-pulse 1.3s ease-in-out infinite;
+}
+
+.agent-skeleton-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1 1 auto;
+}
+
+.agent-skeleton-bar {
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-subtle);
+  animation: agent-skeleton-pulse 1.3s ease-in-out infinite;
+}
+
+.agent-skeleton-bar-lg {
+  height: 28px;
+  width: 55%;
+}
+
+.agent-skeleton-bar-sm {
+  height: 18px;
+  width: 35%;
+}
+
+.agent-skeleton-block {
+  flex: 1 1 auto;
+  min-height: 260px;
+  border-radius: var(--radius);
+  border: 1px solid var(--color-border-muted);
+  background-color: var(--color-surface-subtle);
+  animation: agent-skeleton-pulse 1.3s ease-in-out infinite;
+}
+
+/* ── 全局右上角悬浮通知栈（ToastCenter） ───────────────── */
+@keyframes toast-slide-in {
+  from {
+    opacity: 0;
+    transform: translate3d(16px, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.toast-stack {
+  position: fixed;
+  top: 16px;
+  right: 18px;
+  z-index: 4500;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(400px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.toast-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--color-border-strong);
+  border-left-width: 3px;
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  box-shadow: var(--shadow-pop);
+  animation: toast-slide-in 160ms ease-out;
+}
+
+.toast-card-success {
+  border-color: var(--color-success-border);
+  border-left-color: var(--color-success);
+  background-color: var(--color-surface);
+}
+
+.toast-card-error {
+  border-color: var(--color-danger-border);
+  border-left-color: var(--color-danger);
+  background-color: var(--color-surface);
+}
+
+.toast-card-warning {
+  border-color: var(--color-warning-border);
+  border-left-color: var(--color-warning);
+  background-color: var(--color-surface);
+}
+
+.toast-card-info {
+  border-color: var(--color-accent-border);
+  border-left-color: var(--color-accent);
+  background-color: var(--color-surface);
+}
+
+.toast-icon {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.toast-card-success .toast-icon {
+  background-color: var(--color-success-subtle);
+  color: var(--color-success);
+}
+
+.toast-card-error .toast-icon {
+  background-color: var(--color-danger-subtle);
+  color: var(--color-danger);
+}
+
+.toast-card-warning .toast-icon {
+  background-color: var(--color-warning-subtle);
+  color: var(--color-warning);
+}
+
+.toast-card-info .toast-icon {
+  background-color: var(--color-accent-subtle);
+  color: var(--color-accent);
+}
+
+.toast-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.55;
+  color: var(--color-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.toast-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: -1px;
+}
+
+.toast-action-btn {
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toast-action-btn:hover {
+  border-color: var(--color-accent-border);
+  color: var(--color-accent);
+  background-color: var(--color-accent-subtle);
+}
+
+.toast-close-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.toast-close-btn:hover {
+  background-color: var(--color-hover);
+  color: var(--color-text);
+}

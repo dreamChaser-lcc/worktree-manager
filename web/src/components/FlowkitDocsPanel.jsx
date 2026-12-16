@@ -8,6 +8,7 @@ import {
 } from '../api/client.js';
 import { usePendingActions } from '../utils/usePendingActions.js';
 import { formatDateTimeText } from '../utils/format-date-time.js';
+import { toast } from '../utils/toast.js';
 import { FlowkitSelfTestCard } from './FlowkitSelfTestCard.jsx';
 import {
   FLOWKIT_PHASE_LABEL_MAP,
@@ -62,7 +63,6 @@ export function FlowkitDocsPanel() {
   const [documentContent, setDocumentContent] = useState('');
   const [currentRelativePath, setCurrentRelativePath] = useState('');
   const [contentError, setContentError] = useState(null);
-  const [openError, setOpenError] = useState(null);
   const articleElementRef = useRef(null);
   const [outlineItemList, setOutlineItemList] = useState([]);
   const [outlineVisible, setOutlineVisible] = useState(true);
@@ -76,6 +76,7 @@ export function FlowkitDocsPanel() {
         setOverviewError(null);
       } catch (loadError) {
         setOverviewError(loadError.message);
+        toast.error(`加载需求文档概览失败：${loadError.message}`);
       }
     });
   }
@@ -170,6 +171,7 @@ export function FlowkitDocsPanel() {
     } catch (loadError) {
       setDocumentContent('');
       setContentError(loadError.message);
+      toast.error(`读取文档失败：${loadError.message}`);
     }
   }
 
@@ -190,6 +192,7 @@ export function FlowkitDocsPanel() {
         }
       } catch (loadError) {
         setContentError(loadError.message);
+        toast.error(`加载任务详情失败：${loadError.message}`);
       }
     });
   }
@@ -214,9 +217,9 @@ export function FlowkitDocsPanel() {
     await pending.run('flowkit-open-editor', async () => {
       try {
         await openFlowkitFileInEditor(currentRelativePath);
-        setOpenError(null);
+        toast.success('已在编辑器中打开当前文档');
       } catch (openFailure) {
-        setOpenError(openFailure.message);
+        toast.error(`打开编辑器失败：${openFailure.message}`);
       }
     });
   }
@@ -265,7 +268,6 @@ export function FlowkitDocsPanel() {
         </div>
       </header>
 
-      {overviewError ? <div className="alert-error">{overviewError}</div> : null}
       {!overview && !overviewError ? <p className="form-hint">加载中…</p> : null}
 
       {overview && !overview.initialized ? (
@@ -410,9 +412,6 @@ export function FlowkitDocsPanel() {
             {!isTasksView && !hasContent && !contentError ? (
               <p className="form-hint">从左侧选一项知识库内容。</p>
             ) : null}
-
-            {contentError ? <div className="alert-error">{contentError}</div> : null}
-            {openError ? <div className="alert-error">{openError}</div> : null}
 
             {hasContent ? (
               <div className="flowkit-docs-document">

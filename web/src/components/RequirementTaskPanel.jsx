@@ -5,6 +5,7 @@ import { DependencyInstallDialog } from './DependencyInstallDialog.jsx';
 import { TaskLifecycleTag } from './TaskLifecycleTag.jsx';
 import { usePendingActions } from '../utils/usePendingActions.js';
 import { formatDateTimeText } from '../utils/format-date-time.js';
+import { toast } from '../utils/toast.js';
 import {
   fetchRequirementTaskList,
   updateRequirementTask,
@@ -199,7 +200,13 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
   const [deleteFailedMessage, setDeleteFailedMessage] = useState(null);
   const [permanentForceChecked, setPermanentForceChecked] = useState(false);
   const [permanentFailedMessage, setPermanentFailedMessage] = useState(null);
-  const [actionMessage, setActionMessage] = useState(null);
+  // 需求总表的操作反馈统一走右上角悬浮通知，不再占顶部 DOM 流
+  const setActionMessage = (payload) => {
+    if (!payload || !payload.text) return;
+    if (payload.type === 'error') toast.error(payload.text);
+    else if (payload.type === 'warning') toast.warning(payload.text);
+    else toast.success(payload.text);
+  };
   // 需求任务面板：刷新进行中标记（禁用按钮 + spinner，明确告知刷新动作在执行）
   const [refreshing, setRefreshing] = useState(false);
   // 打开明细弹窗时按需获取的分支定位数据（taskId → locate 响应）
@@ -250,7 +257,10 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
         setTotalTasks(listData.total || 0);
         setListError(null);
       })
-      .catch((loadError) => setListError(loadError.message));
+      .catch((loadError) => {
+        setListError(loadError.message);
+        toast.error(`加载需求列表失败：${loadError.message}`);
+      });
   }
 
   useEffect(() => {
@@ -921,11 +931,6 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
             </div>
           </div>
         </div>
-      ) : null}
-
-      {listError ? <div className="alert-error">{listError}</div> : null}
-      {actionMessage ? (
-        <div className={actionMessage.type === 'error' ? 'alert-error' : 'alert-success'}>{actionMessage.text}</div>
       ) : null}
 
       {taskList.length === 0 && !listError && !formState ? (
