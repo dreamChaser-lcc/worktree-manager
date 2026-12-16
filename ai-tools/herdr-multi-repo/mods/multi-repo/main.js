@@ -374,6 +374,9 @@ export default class MultiRepo extends View {
       this.fullContext = Boolean(p.fullContext);
       this.diffScroll = VirtualListScrollHandle.new();
       this.rulerHeight = 400;
+      this.diffViewportW = 900;
+      this.scrollX = 0;
+      this.xDrag = null;
       this.activeHunk = 0;
       this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
       this.preview = p.preview;
@@ -390,6 +393,9 @@ export default class MultiRepo extends View {
     this.fullContext = false;
     this.diffScroll = VirtualListScrollHandle.new();
     this.rulerHeight = 400;
+    this.diffViewportW = 360;
+    this.scrollX = 0;
+    this.xDrag = null;
     this.activeHunk = 0;
     this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
     this.containerRoot = null;
@@ -548,6 +554,8 @@ export default class MultiRepo extends View {
           const rows = diffRows(clipped);
           const hunks = extractDiffHunks(rows);
           this.activeHunk = 0;
+          this.scrollX = 0;
+          this.xDrag = null;
           this.diffData = {
             rows,
             hunks,
@@ -901,6 +909,10 @@ export default class MultiRepo extends View {
     };
 
     const contentW = Math.max(300, Math.ceil(longest * size * 0.72 + gutterW + 90));
+    const vpW = Math.max(120, this.diffViewportW || 360);
+    const maxScrollX = Math.max(0, contentW - vpW);
+    const scrollX = Math.max(0, Math.min(maxScrollX, this.scrollX || 0));
+    if (scrollX !== this.scrollX) this.scrollX = scrollX;
     const total = Math.max(1, rows.length);
     const rulerH = Math.max(80, this.rulerHeight || 400);
     const rulerMarks = hunks.map((h, i) => {
@@ -923,13 +935,67 @@ export default class MultiRepo extends View {
         .on_click((_e, cx) => this.jumpToHunk(i, cx));
     });
 
+    const zoom = settings().zoom || 1;
+    const setScrollX = (next, cx) => {
+      const clamped = Math.max(0, Math.min(maxScrollX, next));
+      if (Math.abs(clamped - this.scrollX) < 0.5) return;
+      this.scrollX = clamped;
+      cx.notify();
+    };
+    const trackW = Math.max(40, vpW - 8);
+    const thumbW = maxScrollX > 0 ? Math.max(36, Math.round((vpW / contentW) * trackW)) : trackW;
+    const thumbTravel = Math.max(1, trackW - thumbW);
+    const thumbLeft = maxScrollX > 0 ? Math.round((scrollX / maxScrollX) * thumbTravel) : 0;
+
     return h_flex().flex_1().min_h(0).w_full()
+      .on_window_mouse_move((e, cx) => {
+        if (!this.xDrag) return;
+        const btn = this.xDrag.kind === "middle" ? "middle" : "left";
+        if (e.pressed_button !== btn) { this.xDrag = null; return; }
+        const dx = (e.position.x - this.xDrag.startX) / zoom;
+        if (this.xDrag.kind === "middle") {
+          setScrollX(this.xDrag.startScrollX - dx, cx);
+        } else {
+          setScrollX(this.xDrag.startScrollX + (dx / thumbTravel) * maxScrollX, cx);
+        }
+      })
+      .on_mouse_up("middle", () => { if (this.xDrag?.kind === "middle") this.xDrag = null; })
+      .on_mouse_up("left", () => { if (this.xDrag?.kind === "thumb") this.xDrag = null; })
       .child(
-        div().flex_1().min_w(0).h_full().relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+        v_flex().flex_1().min_w(0).h_full()
           .child(
-            div().id(xId).size_full().overflow_x_scroll()
+            div().id(xId).flex_1().min_h(0).w_full().overflow_hidden().relative()
+              .font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
+              .on_size_change((sz, cx) => {
+                const w = sz.width / zoom;
+                if (w > 0 && Math.abs(w - this.diffViewportW) > 2) {
+                  this.diffViewportW = w;
+                  cx.notify();
+                }
+              })
+              .on_mouse_down("middle", (e, cx) => {
+                if (maxScrollX <= 0) return;
+                this.xDrag = { kind: "middle", startX: e.position.x, startScrollX: scrollX };
+                cx.stop_propagation();
+              })
+              .on_scroll_wheel((e, cx) => {
+                if (maxScrollX <= 0) return;
+                const shift = Boolean(e.modifiers?.shift);
+                const dx = e.delta?.x ?? 0;
+                const dy = e.delta?.y ?? 0;
+                if (shift) {
+                  const delta = Math.abs(dx) > 0.5 ? dx : dy;
+                  if (Math.abs(delta) > 0.5) {
+                    setScrollX(scrollX - delta, cx);
+                    cx.stop_propagation();
+                  }
+                } else if (Math.abs(dx) > 0.5 && Math.abs(dx) > Math.abs(dy)) {
+                  setScrollX(scrollX - dx, cx);
+                  cx.stop_propagation();
+                }
+              })
               .child(
-                div().w(contentW).min_w_full().h_full().pb(10)
+                div().absolute().top(0).bottom(0).left(-Math.round(scrollX)).w(Math.max(vpW, contentW))
                   .child(
                     v_virtual_list(
                       listId,
@@ -939,10 +1005,30 @@ export default class MultiRepo extends View {
                       (range) => rows.slice(range.start, range.end).map(renderRow),
                     ).track_scroll(this.diffScroll).size_full(),
                   ),
-              ),
+              )
+              .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0()),
           )
-          .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0())
-          .child(Scrollbar.horizontal(xId).mode("always").absolute().inset_0()),
+          .when(maxScrollX > 0, (el) =>
+            el.child(
+              div().id(`${xId}-track`).h(12).flex_none().w_full().px(4).py(2).bg(t.chrome).border_t(1).border_color(t.border).relative().cursor_pointer()
+                .on_mouse_down("left", (e, cx) => {
+                  const localX = (e.local_position?.x ?? 0) / zoom - 4;
+                  const targetRatio = Math.max(0, Math.min(1, (localX - thumbW / 2) / thumbTravel));
+                  const nextX = targetRatio * maxScrollX;
+                  setScrollX(nextX, cx);
+                  this.xDrag = { kind: "thumb", startX: e.position.x, startScrollX: nextX };
+                  cx.stop_propagation();
+                })
+                .child(
+                  div().id(`${xId}-thumb`).absolute().top(2).bottom(2).left(4 + thumbLeft).w(thumbW).rounded(4)
+                    .bg(this.xDrag ? t.accent : t.dim).hover((s) => s.bg(t.muted)).cursor_pointer()
+                    .on_mouse_down("left", (e, cx) => {
+                      this.xDrag = { kind: "thumb", startX: e.position.x, startScrollX: scrollX };
+                      cx.stop_propagation();
+                    }),
+                ),
+            ),
+          ),
       )
       .when(hunks.length > 0, (el) =>
         el.child(
