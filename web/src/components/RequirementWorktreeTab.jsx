@@ -3,6 +3,8 @@ import {
   closeHerdrAppSpace,
   closeInHerdr,
   deleteRequirementTask,
+  fetchBranchOverview,
+  fetchDefaultBaseRef,
   fetchRequirementDependencyCheck,
   fetchRequirementTaskList,
   fetchRequirementTaskLocate,
@@ -18,8 +20,16 @@ import {
 import { DependencyInstallDialog } from './DependencyInstallDialog.jsx';
 import { RequirementTaskForm } from './RequirementTaskForm.jsx';
 import { RequirementTaskDetailDialog } from './RequirementTaskDetailDialog.jsx';
+import { SearchableSelect } from './SearchableSelect.jsx';
 import { TaskLogPanel } from './TaskLogPanel.jsx';
 import { usePendingActions } from '../utils/usePendingActions.js';
+import { toast } from '../utils/toast.js';
+import {
+  buildGitLabMergeRequestUrl,
+  buildMergeRequestTitle,
+  isUnsupportedPlatformWebUrl,
+  UNSUPPORTED_PLATFORM_MESSAGE
+} from '../utils/gitlab-merge-request.js';
 
 function isSameLoosePath(firstPath, secondPath) {
   const norm = (v) => String(v || '').replace(/\//g, '\\').toLowerCase();
@@ -52,12 +62,18 @@ export function RequirementWorktreeTab({
   const [depData, setDepData] = useState(null);
   const [fullTaskRecord, setFullTaskRecord] = useState(null);
   const [detailDialogOpen, setDetailDialogOpen] = useState(false);
+  const [mergeRequestPanel, setMergeRequestPanel] = useState(null);
   const [installDialogProject, setInstallDialogProject] = useState(null);
   const [installJobMap, setInstallJobMap] = useState({});
   const [editModalOpen, setEditModalOpen] = useState(false);
-  const [noticeText, setNoticeText] = useState('');
-  const [errorText, setErrorText] = useState('');
   const pending = usePendingActions();
+
+  const setNoticeText = (msg) => {
+    if (msg) toast.success(msg);
+  };
+  const setErrorText = (msg) => {
+    if (msg) toast.error(msg);
+  };
 
   const taskId = requirementItem?.id || '';
 
@@ -104,6 +120,7 @@ export function RequirementWorktreeTab({
     setDepData(null);
     setFullTaskRecord(null);
     setDetailDialogOpen(false);
+    setMergeRequestPanel(null);
     setNoticeText('');
     setErrorText('');
     setEditModalOpen(false);
@@ -117,31 +134,80 @@ export function RequirementWorktreeTab({
   const locateProjectList = locateData?.projectList || [];
   const depProjectList = depData?.projectList || [];
 
-  async function handleOpenWorkspaceFile() {
-    setErrorText('');
-    setNoticeText('');
-    await pending.run(`open-ws:${taskId}`, async () => {
-      try {
-        let wsPath = mergedTask.workspaceFilePath;
-        if (!wsPath) {
-          const genRes = await generateRequirementWorkspace(taskId);
-          wsPath = genRes.workspaceFilePath || '';
-          if (wsPath) {
-            setFullTaskRecord((prev) => ({ ...(prev || mergedTask), workspaceFilePath: wsPath }));
-          }
-          if (onRequirementChanged) await onRequirementChanged();
-        }
-        const target = wsPath || mergedTask.workspaceRoot || mergedTask.defaultFolder;
-        if (!target) {
-          setErrorText('暂无可打开的工作区文件或目录');
-          return;
-        }
-        await openDirectoryInEditor(target);
-        setNoticeText(wsPath ? '已在编辑器中打开 .code-workspace 工作区' : '已在编辑器中打开工作区目录');
-      } catch (err) {
-        setErrorText(err.message);
-      }
+  async function handleOpenMergeRequestPanel(projectIndex, projectEntry, locateEntry) {
+    const repositoryWebUrl = (locateEntry && locateEntry.gitWebUrl) || null;
+    const webUrlUnsupported = isUnsupportedPlatformWebUrl(repositoryWebUrl);
+    const shouldLoadBranchList = Boolean(repositoryWebUrl) && !webUrlUnsupported;
+    setMergeRequestPanel({
+      projectIndex,
+      projectName: projectEntry.projectName || '',
+      repoPath: projectEntry.repoPath || '',
+      repositoryWebUrl,
+      sourceBranch: mergedTask.branchName || '',
+      targetBranchList: [],
+      targetBranch: '',
+      pending: shouldLoadBranchList,
+      errorText: null,
+      unsupported: webUrlUnsupported,
+      missingWebUrl: !repositoryWebUrl
     });
+    if (!shouldLoadBranchList) return;
+
+    try {
+      const [branchOverview, defaultBase] = await Promise.all([
+        fetchBranchOverview(projectEntry.repoPath),
+        fetchDefaultBaseRef(projectEntry.repoPath)
+      ]);
+      const preferredRemoteName = (defaultBase && defaultBase.remoteName) || 'origin';
+      const remoteBranchPrefix = `${preferredRemoteName}/`;
+      const targetBranchList = Array.from(
+        new Set(
+          (branchOverview.remoteBranches || [])
+            .filter((remoteBranchName) => remoteBranchName.startsWith(remoteBranchPrefix))
+            .map((remoteBranchName) => remoteBranchName.slice(remoteBranchPrefix.length))
+            .filter(Boolean)
+        )
+      );
+      const defaultBaseRef = (defaultBase && defaultBase.baseRef) || '';
+      const detectedTargetBranch = defaultBaseRef.startsWith(remoteBranchPrefix)
+        ? defaultBaseRef.slice(remoteBranchPrefix.length)
+        : targetBranchList[0] || '';
+
+      setMergeRequestPanel((prev) =>
+        prev && prev.projectIndex === projectIndex
+          ? {
+              ...prev,
+              pending: false,
+              targetBranchList,
+              targetBranch: detectedTargetBranch,
+              errorText: targetBranchList.length === 0 ? '该仓库没有可用的远程分支，无法确定合并目标' : null
+            }
+          : prev
+      );
+    } catch (branchLoadError) {
+      setMergeRequestPanel((prev) =>
+        prev && prev.projectIndex === projectIndex
+          ? { ...prev, pending: false, errorText: branchLoadError.message }
+          : prev
+      );
+    }
+  }
+
+  function handleConfirmMergeRequest() {
+    if (!mergeRequestPanel) return;
+    const mergeRequestUrl = buildGitLabMergeRequestUrl({
+      repositoryWebUrl: mergeRequestPanel.repositoryWebUrl,
+      sourceBranch: mergeRequestPanel.sourceBranch,
+      targetBranch: mergeRequestPanel.targetBranch
+    });
+    if (!mergeRequestUrl) {
+      setMergeRequestPanel((prev) =>
+        prev ? { ...prev, errorText: '缺少仓库地址或分支信息，无法生成合并请求链接' } : prev
+      );
+      return;
+    }
+    window.open(mergeRequestUrl, '_blank', 'noopener');
+    setMergeRequestPanel(null);
   }
 
   async function handleOpenPathInEditor(targetPath, label) {
@@ -270,9 +336,6 @@ export function RequirementWorktreeTab({
 
   return (
     <div className="wt-tab-root">
-      {errorText ? <div className="alert-error">{errorText}</div> : null}
-      {noticeText ? <div className="alert-success">{noticeText}</div> : null}
-
       {/* 顶部工作区与需求元数据卡片 */}
       <div className="wt-summary-card">
         <div className="wt-summary-head">
@@ -309,19 +372,6 @@ export function RequirementWorktreeTab({
         <div className="wt-action-bar">
           <button
             type="button"
-            className="button-primary"
-            onClick={handleOpenWorkspaceFile}
-            disabled={pending.isPending(`open-ws:${taskId}`)}
-            title={
-              mergedTask.workspaceFilePath
-                ? `打开工作区：${mergedTask.workspaceFilePath}`
-                : '打开工作区（若尚未生成 .code-workspace 将自动生成并打开）'
-            }
-          >
-            {pending.isPending(`open-ws:${taskId}`) ? '打开中…' : '打开工作区'}
-          </button>
-          <button
-            type="button"
             className="button-secondary"
             onClick={handleRegenerateWorkspace}
             disabled={pending.isPending(`ws-regen:${taskId}`)}
@@ -341,14 +391,6 @@ export function RequirementWorktreeTab({
               📂 打开聚合目录
             </button>
           ) : null}
-          <button
-            type="button"
-            className="button-secondary"
-            onClick={() => handleHerdrAppAction('open')}
-            disabled={pending.isPending('herdr-app:open')}
-          >
-            在 Herdr 中打开
-          </button>
           <button
             type="button"
             className="button-ghost"
@@ -451,6 +493,29 @@ export function RequirementWorktreeTab({
                     )}
                   </div>
                   <div className="agent-pane-actions">
+                    {proj.repoPath ? (
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        disabled={
+                          !locateEntry ||
+                          !locateEntry.gitWebUrl ||
+                          isUnsupportedPlatformWebUrl(locateEntry.gitWebUrl)
+                        }
+                        title={
+                          !locateEntry
+                            ? '正在查询仓库地址'
+                            : !locateEntry.gitWebUrl
+                              ? '该项目没有可用的远程仓库地址'
+                              : isUnsupportedPlatformWebUrl(locateEntry.gitWebUrl)
+                                ? UNSUPPORTED_PLATFORM_MESSAGE
+                                : `打开 GitLab 新建合并请求页：${mergedTask.branchName || ''}`
+                        }
+                        onClick={() => handleOpenMergeRequestPanel(index, proj, locateEntry)}
+                      >
+                        提 MR
+                      </button>
+                    ) : null}
                     {proj.worktreePath ? (
                       <>
                         <button
@@ -556,6 +621,86 @@ export function RequirementWorktreeTab({
           })
         )}
       </div>
+
+      {/* 提 MR 浮层（与「查看详情」里的提 MR 完全一致） */}
+      {mergeRequestPanel ? (
+        <div
+          className="herdr-confirm-overlay"
+          onClick={() => setMergeRequestPanel(null)}
+        >
+          <div className="herdr-confirm-dialog" onClick={(e) => e.stopPropagation()}>
+            <div className="herdr-confirm-title">提 MR — {mergeRequestPanel.projectName || '未命名项目'}</div>
+            {mergeRequestPanel.missingWebUrl ? (
+              <p className="herdr-confirm-text">该项目没有可用的远程仓库地址，无法生成合并请求链接。</p>
+            ) : mergeRequestPanel.unsupported ? (
+              <p className="herdr-confirm-text">{UNSUPPORTED_PLATFORM_MESSAGE}。</p>
+            ) : (
+              <>
+                <p className="herdr-confirm-text">
+                  会打开 GitLab 的新建合并请求页，源分支、目标分支和标题都已预填；在页面上确认后点「创建合并请求」即可。
+                </p>
+                <div className="project-detail-line">
+                  <span className="detail-line-label">源分支</span>
+                  <span className="detail-line-value">{mergeRequestPanel.sourceBranch}</span>
+                </div>
+                <div className="project-detail-line">
+                  <span className="detail-line-label">目标分支</span>
+                  <span className="detail-line-value">
+                    <SearchableSelect
+                      value={mergeRequestPanel.targetBranch}
+                      onChange={(nextTargetBranch) =>
+                        setMergeRequestPanel((prev) =>
+                          prev ? { ...prev, targetBranch: nextTargetBranch } : prev
+                        )
+                      }
+                      placeholder={
+                        mergeRequestPanel.pending
+                          ? '加载中...'
+                          : mergeRequestPanel.targetBranchList.length === 0
+                            ? '无可用远程分支'
+                            : '请选择目标分支'
+                      }
+                      filterPlaceholder="输入筛选目标分支..."
+                      emptyText="无匹配分支"
+                      disabled={mergeRequestPanel.pending || mergeRequestPanel.targetBranchList.length === 0}
+                      options={mergeRequestPanel.targetBranchList.map((branch) => ({
+                        value: branch,
+                        label: branch
+                      }))}
+                    />
+                  </span>
+                </div>
+                <div className="project-detail-line">
+                  <span className="detail-line-label">标题</span>
+                  <span className="detail-line-value">
+                    {mergeRequestPanel.targetBranch
+                      ? buildMergeRequestTitle(mergeRequestPanel.sourceBranch, mergeRequestPanel.targetBranch)
+                      : '—'}
+                  </span>
+                </div>
+                {mergeRequestPanel.errorText ? (
+                  <div className="alert-error">{mergeRequestPanel.errorText}</div>
+                ) : null}
+              </>
+            )}
+            <div className="herdr-confirm-actions">
+              <button type="button" className="button-secondary" onClick={() => setMergeRequestPanel(null)}>
+                取消
+              </button>
+              {!mergeRequestPanel.missingWebUrl && !mergeRequestPanel.unsupported ? (
+                <button
+                  type="button"
+                  className="button-primary"
+                  disabled={mergeRequestPanel.pending || !mergeRequestPanel.targetBranch}
+                  onClick={handleConfirmMergeRequest}
+                >
+                  打开 GitLab 创建页
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 独立安装弹窗 */}
       {installDialogProject ? (

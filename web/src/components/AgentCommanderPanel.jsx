@@ -4,6 +4,7 @@ import {
   fetchAgentCommanderOverview,
   fetchFlowkitHandoff,
   fetchHerdrTerminalOutput,
+  generateRequirementWorkspace,
   interruptHerdrTerminal,
   killHerdrTerminal,
   launchRequirementSteward,
@@ -14,6 +15,7 @@ import {
   setRequirementLifecycle
 } from '../api/client.js';
 import { usePendingActions } from '../utils/usePendingActions.js';
+import { toast } from '../utils/toast.js';
 import { DirectoryPicker } from './DirectoryPicker.jsx';
 import { FlowkitTaskDocViewer } from './FlowkitTaskDocViewer.jsx';
 import { RequirementWorktreeTab } from './RequirementWorktreeTab.jsx';
@@ -146,24 +148,22 @@ export function AgentCommanderPanel({
   initialBrowsePath,
   workspaceDirectory,
   workspaceLayoutEnabled,
+  initialOverview,
   requestedSelection,
   onOverviewUpdate
 }) {
-  const [overview, setOverview] = useState(null);
+  const [overview, setOverview] = useState(() => initialOverview || null);
   const [overviewError, setOverviewError] = useState(null);
   const [lifecycleTab, setLifecycleTab] = useState('开发中');
   const [keyword, setKeyword] = useState('');
-  const [selectedReqId, setSelectedReqId] = useState('');
+  const [selectedReqId, setSelectedReqId] = useState(() => initialOverview?.items?.[0]?.id || '');
   // 单需求内联子 Tab：terminal | docs | worktrees
   const [activeSubTab, setActiveSubTab] = useState('terminal');
   const [selectedTerminalAddress, setSelectedTerminalAddress] = useState('');
   const [terminalOutput, setTerminalOutput] = useState('');
-  const [terminalOutputError, setTerminalOutputError] = useState(null);
   const [autoRefreshTerminal, setAutoRefreshTerminal] = useState(true);
   const terminalOutputRef = useRef(null);
   const [quickSendText, setQuickSendText] = useState('');
-  const [noticeText, setNoticeText] = useState('');
-  const [actionError, setActionError] = useState('');
   const [manualLinkFlowkitId, setManualLinkFlowkitId] = useState('');
   const [createFormModalOpen, setCreateFormModalOpen] = useState(false);
 
@@ -171,7 +171,9 @@ export function AgentCommanderPanel({
   const [dispatchDialog, setDispatchDialog] = useState(null);
   // 工作台视图切换：tasks = 需求开发与修复；steward = 🤖 需求管家（全屏页面视图）
   const [workspaceMode, setWorkspaceMode] = useState('tasks');
-  const [stewardCliId, setStewardCliId] = useState('');
+  const [stewardCliId, setStewardCliId] = useState(
+    () => initialOverview?.defaultAgentCliId || initialOverview?.agentCliList?.[0]?.id || ''
+  );
   const [stewardPermissionMode, setStewardPermissionMode] = useState('bypass');
   const [stewardContinueSession, setStewardContinueSession] = useState(true);
   const [stewardText, setStewardText] = useState('');
@@ -189,9 +191,21 @@ export function AgentCommanderPanel({
   const [stewardActiveTerminalAddress, setStewardActiveTerminalAddress] = useState('');
   const [stewardTerminalOutput, setStewardTerminalOutput] = useState('');
   const [stewardChatInput, setStewardChatInput] = useState('');
-  const [stewardStatusMsg, setStewardStatusMsg] = useState('');
-  const [stewardErrorMsg, setStewardErrorMsg] = useState('');
   const stewardOutputRef = useRef(null);
+
+  // 统一通知别名：所有一次性操作反馈走右上角悬浮通知，不再占用顶部 DOM 流
+  const setNoticeText = (msg) => {
+    if (msg) toast.success(msg);
+  };
+  const setActionError = (msg) => {
+    if (msg) toast.error(msg);
+  };
+  const setStewardStatusMsg = (msg) => {
+    if (msg) toast.success(msg);
+  };
+  const setStewardErrorMsg = (msg) => {
+    if (msg) toast.error(msg);
+  };
 
   const pending = usePendingActions();
 
@@ -233,7 +247,10 @@ export function AgentCommanderPanel({
           return list[0]?.address || '';
         });
       } catch (loadError) {
-        if (!silent) setOverviewError(loadError.message);
+        if (!silent) {
+          setOverviewError(loadError.message);
+          toast.error(`工作台数据加载失败：${loadError.message}`);
+        }
       }
     };
     if (silent) {
@@ -244,11 +261,12 @@ export function AgentCommanderPanel({
   }
 
   useEffect(() => {
-    refreshOverview();
+    refreshOverview({ silent: Boolean(initialOverview) });
     const timer = window.setInterval(() => {
       if (!document.hidden) refreshOverview({ silent: true });
     }, 10000);
     return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const lifecycleCountMap = useMemo(() => {
@@ -347,9 +365,8 @@ export function AgentCommanderPanel({
           const next = res.output || '';
           return prev === next ? prev : next;
         });
-        setTerminalOutputError(null);
       } catch (err) {
-        if (!silent) setTerminalOutputError(err.message);
+        if (!silent) toast.error(`读取终端输出失败：${err.message}`);
       }
     };
     if (silent) {
@@ -363,7 +380,6 @@ export function AgentCommanderPanel({
     const addr = activeTerminal?.address;
     if (!addr) {
       setTerminalOutput('');
-      setTerminalOutputError(null);
       return undefined;
     }
     loadTerminalOutput(addr);
@@ -732,16 +748,24 @@ export function AgentCommanderPanel({
   }
 
   async function handleOpenWorkspaceInEditor() {
-    const targetPath =
-      selectedItem?.workspaceFilePath ||
-      selectedItem?.defaultFolder ||
-      selectedItem?.workspaceRoot;
-    if (!targetPath) return;
+    if (!selectedItem) return;
     setActionError('');
+    setNoticeText('');
     await pending.run('commander-open-editor', async () => {
       try {
+        let wsPath = selectedItem.workspaceFilePath || '';
+        if (!wsPath) {
+          const genRes = await generateRequirementWorkspace(selectedItem.id);
+          wsPath = genRes.workspaceFilePath || '';
+          await refreshOverview({ silent: true });
+        }
+        const targetPath = wsPath || selectedItem.defaultFolder || selectedItem.workspaceRoot;
+        if (!targetPath) {
+          setActionError('暂无可打开的工作区文件或目录');
+          return;
+        }
         await openDirectoryInEditor(targetPath);
-        setNoticeText('已在编辑器中打开当前需求工作区');
+        setNoticeText(wsPath ? '已在编辑器中打开 .code-workspace 工作区' : '已在编辑器中打开当前需求工作区');
       } catch (err) {
         setActionError(err.message);
       }
@@ -862,15 +886,8 @@ export function AgentCommanderPanel({
         </div>
       </header>
 
-      {overviewError ? <div className="alert-error">{overviewError}</div> : null}
-      {actionError ? <div className="alert-error">{actionError}</div> : null}
-      {noticeText ? <div className="alert-success">{noticeText}</div> : null}
-
       {workspaceMode === 'steward' ? (
         <div className="steward-page-body">
-          {stewardErrorMsg ? <div className="alert-error">{stewardErrorMsg}</div> : null}
-          {stewardStatusMsg ? <div className="alert-success">{stewardStatusMsg}</div> : null}
-
           <div className="steward-page-split">
             {/* 左栏：需求信息与多选项目预填 */}
             <form className="agent-pane steward-page-form" onSubmit={handleConfirmSteward}>
@@ -1195,7 +1212,14 @@ export function AgentCommanderPanel({
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
           />
-          {filteredItems.length === 0 ? (
+          {!overview && !overviewError ? (
+            <div className="agent-skeleton-list" aria-busy="true" aria-label="正在加载需求列表">
+              <div className="agent-skeleton-card" />
+              <div className="agent-skeleton-card" />
+              <div className="agent-skeleton-card" />
+              <div className="agent-skeleton-card" />
+            </div>
+          ) : filteredItems.length === 0 ? (
             <p className="form-hint">当前筛选条件下暂无需求任务，可切换状态标签或点「🤖 需求管家」新建。</p>
           ) : (
             <ul className="agent-req-list">
@@ -1255,7 +1279,18 @@ export function AgentCommanderPanel({
         </aside>
 
         <section className="agent-commander-workspace">
-          {!selectedItem ? (
+          {!overview && !overviewError ? (
+            <div className="agent-pane" style={{ flex: 1 }}>
+              <div className="agent-pane-body">
+                <div className="agent-skeleton-workspace" aria-busy="true" aria-label="正在加载工作台">
+                  <div className="agent-skeleton-bar agent-skeleton-bar-lg" />
+                  <div className="agent-skeleton-bar agent-skeleton-bar-sm" />
+                  <div className="agent-skeleton-block" />
+                  <p className="form-hint" style={{ marginTop: 8 }}>正在同步需求列表与 Herdr 终端状态…</p>
+                </div>
+              </div>
+            </div>
+          ) : !selectedItem ? (
             <div className="agent-pane" style={{ flex: 1 }}>
               <div className="agent-pane-body">
                 <div className="agent-empty-box">
@@ -1528,7 +1563,6 @@ export function AgentCommanderPanel({
                             </div>
                           </div>
 
-                          {terminalOutputError ? <div className="alert-error">{terminalOutputError}</div> : null}
                           <pre ref={terminalOutputRef} className="agent-term-output">
                             {terminalOutput || '（终端暂无可见输出，等待 Agent 输出或点「手动刷新」）'}
                           </pre>

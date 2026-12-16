@@ -11,6 +11,7 @@ import { SettingsPanel } from './components/SettingsPanel.jsx';
 import { HelpGuideDialog } from './components/HelpGuideDialog.jsx';
 import { AppSidebar } from './components/AppSidebar.jsx';
 import { CommandPalette } from './components/CommandPalette.jsx';
+import { ToastCenter } from './components/ToastCenter.jsx';
 import {
   fetchAgentCommanderOverview,
   fetchRecentRepositories,
@@ -25,15 +26,42 @@ import {
   subscribeSystemThemeChange
 } from './utils/theme.js';
 
+const OVERVIEW_CACHE_KEY = 'wtm_commander_overview_v1';
+
+function readCachedOverview() {
+  try {
+    const raw = window.sessionStorage.getItem(OVERVIEW_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && Array.isArray(parsed.items) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedOverview(data) {
+  if (!data || !Array.isArray(data.items)) return;
+  try {
+    window.sessionStorage.setItem(OVERVIEW_CACHE_KEY, JSON.stringify(data));
+  } catch {
+    // 忽略容量限制
+  }
+}
+
 /** 应用外壳：左侧导航（带待确认红点与 Ctrl+K 快搜） + 右侧内容，默认直达方案 A 聚变工作台 */
 export function App() {
   const [activeTab, setActiveTab] = useState('agent-commander');
   const [serverReady, setServerReady] = useState(false);
-  // 全局 Agent 概览缓存：驱动侧栏待确认 Gate 红点与 Ctrl+K 全局快搜
-  const [globalOverview, setGlobalOverview] = useState(null);
+  // 全局 Agent 概览缓存：驱动侧栏待确认 Gate 红点、Ctrl+K 全局快搜与工作台零闪烁秒开
+  const [globalOverview, setGlobalOverview] = useState(() => readCachedOverview());
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   // 跨页跳转至工作台指定需求/模式的指令
   const [commanderRequest, setCommanderRequest] = useState(null);
+
+  function handleOverviewUpdate(nextOverview) {
+    setGlobalOverview(nextOverview);
+    writeCachedOverview(nextOverview);
+  }
   // 主仓库目录提升至应用层：创建页/管理页共享，最近主仓库切换对两页同时生效
   const [repoPath, setRepoPath] = useState('');
   const [recentRepoList, setRecentRepoList] = useState([]);
@@ -111,7 +139,7 @@ export function App() {
       if (document.hidden) return;
       fetchAgentCommanderOverview()
         .then((data) => {
-          if (!cancelled) setGlobalOverview(data);
+          if (!cancelled) handleOverviewUpdate(data);
         })
         .catch(() => {});
     };
@@ -175,8 +203,9 @@ export function App() {
               initialBrowsePath={projectDirectory}
               workspaceDirectory={workspaceDirectory}
               workspaceLayoutEnabled={workspaceLayoutEnabled}
+              initialOverview={globalOverview}
               requestedSelection={commanderRequest}
-              onOverviewUpdate={setGlobalOverview}
+              onOverviewUpdate={handleOverviewUpdate}
             />
           ) : null}
           {activeTab === 'requirements' ? (
@@ -209,6 +238,7 @@ export function App() {
         onNavigateTab={(tabKey) => setActiveTab(tabKey)}
         onToggleTheme={handleToggleTheme}
       />
+      <ToastCenter />
     </div>
   );
 }
