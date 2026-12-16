@@ -144,9 +144,14 @@ export function AppSidebar({
   return (
     <aside className={collapsed ? 'app-sidebar app-sidebar-collapsed' : 'app-sidebar'}>
       <div className="app-sidebar-brand">
-        <span className="app-sidebar-mark" aria-hidden="true">
-          WTM
-        </span>
+        <img
+          src="/favicon.svg?v=2"
+          alt=""
+          aria-hidden="true"
+          className="app-sidebar-logo"
+          width={24}
+          height={24}
+        />
         <span className="app-sidebar-text app-sidebar-brand-text">Worktree 管理器</span>
       </div>
 

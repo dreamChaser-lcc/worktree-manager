@@ -87,6 +87,14 @@ body {
   padding: 2px 6px 12px;
 }
 
+.app-sidebar-logo {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: block;
+}
+
 .app-sidebar-mark {
   flex: 0 0 auto;
   padding: 3px 6px;
