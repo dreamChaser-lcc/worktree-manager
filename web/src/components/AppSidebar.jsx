@@ -92,8 +92,8 @@ function SidebarIcon({ iconType }) {
 /** 导航项定义：顺序即侧栏顺序；带 children 的是可展开分组，分组本身不对应页面 */
 const NAV_ITEM_LIST = [
   { key: 'agent-commander', label: 'Agent 工作台', iconType: 'commander' },
-  { key: 'requirements', label: '需求任务', iconType: 'requirements' },
-  { key: 'requirement-docs', label: '需求文档', iconType: 'docs' },
+  { key: 'requirements', label: '需求总表', iconType: 'requirements' },
+  { key: 'requirement-docs', label: '文档与知识库', iconType: 'docs' },
   {
     key: 'worktree-tools',
     label: 'Worktree 工具',
@@ -129,7 +129,9 @@ export function AppSidebar({
   onToggleTheme,
   onOpenHelp,
   collapsed,
-  onToggleCollapse
+  onToggleCollapse,
+  waitingGateCount = 0,
+  onOpenCommandPalette
 }) {
   // 展开中的分组；当前页签落在分组内时自动展开
   const [expandedGroupKey, setExpandedGroupKey] = useState(null);
@@ -147,6 +149,34 @@ export function AppSidebar({
         </span>
         <span className="app-sidebar-text app-sidebar-brand-text">Worktree 管理器</span>
       </div>
+
+      {onOpenCommandPalette ? (
+        <button
+          type="button"
+          className="app-sidebar-search-btn"
+          onClick={onOpenCommandPalette}
+          title="快速搜索需求或切换页面（Ctrl+K）"
+          aria-label="快速搜索需求或切换页面（Ctrl+K）"
+        >
+          <span className="app-nav-item-icon" aria-hidden="true">
+            <svg
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <circle cx="7" cy="7" r="4.5" />
+              <path d="M10.5 10.5L13.5 13.5" />
+            </svg>
+          </span>
+          <span className="app-sidebar-text app-sidebar-search-label">快搜 / 跳转…</span>
+          <kbd className="app-sidebar-text app-sidebar-kbd">Ctrl K</kbd>
+        </button>
+      ) : null}
 
       <nav className="app-sidebar-nav" aria-label="主导航">
         {NAV_ITEM_LIST.map((navItem) => {
@@ -212,19 +242,33 @@ export function AppSidebar({
             );
           }
           const isActive = activeTab === navItem.key;
+          const showGateBadge = navItem.key === 'agent-commander' && waitingGateCount > 0;
           return (
             <button
               key={navItem.key}
               type="button"
               className={isActive ? 'app-nav-item app-nav-item-active' : 'app-nav-item'}
               aria-current={isActive ? 'page' : undefined}
-              title={navItem.label}
+              title={
+                showGateBadge
+                  ? `${navItem.label}（${waitingGateCount} 个 Gate 待你确认）`
+                  : navItem.label
+              }
               onClick={() => onTabChange(navItem.key)}
             >
-              <span className="app-nav-item-icon">
+              <span className="app-nav-item-icon app-nav-item-icon-rel">
                 <SidebarIcon iconType={navItem.iconType} />
+                {showGateBadge ? <span className="app-nav-gate-dot" aria-hidden="true" /> : null}
               </span>
               <span className="app-sidebar-text app-nav-item-text">{navItem.label}</span>
+              {showGateBadge ? (
+                <span
+                  className="app-sidebar-text app-nav-gate-badge"
+                  title={`${waitingGateCount} 个 Gate 等待确认`}
+                >
+                  {waitingGateCount}
+                </span>
+              ) : null}
             </button>
           );
         })}

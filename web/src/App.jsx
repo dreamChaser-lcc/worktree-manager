@@ -10,7 +10,12 @@ import { CreationHistoryPanel } from './components/CreationHistoryPanel.jsx';
 import { SettingsPanel } from './components/SettingsPanel.jsx';
 import { HelpGuideDialog } from './components/HelpGuideDialog.jsx';
 import { AppSidebar } from './components/AppSidebar.jsx';
-import { fetchRecentRepositories, fetchSettings } from './api/client.js';
+import { CommandPalette } from './components/CommandPalette.jsx';
+import {
+  fetchAgentCommanderOverview,
+  fetchRecentRepositories,
+  fetchSettings
+} from './api/client.js';
 import {
   THEME_DARK,
   THEME_LIGHT,
@@ -20,10 +25,15 @@ import {
   subscribeSystemThemeChange
 } from './utils/theme.js';
 
-/** 应用外壳：顶部标题 + 页签（需求任务 / 任务记录 / 创建 / 管理 / 设置），主仓库目录全局共享 */
+/** 应用外壳：左侧导航（带待确认红点与 Ctrl+K 快搜） + 右侧内容，默认直达方案 A 聚变工作台 */
 export function App() {
-  const [activeTab, setActiveTab] = useState('requirements');
+  const [activeTab, setActiveTab] = useState('agent-commander');
   const [serverReady, setServerReady] = useState(false);
+  // 全局 Agent 概览缓存：驱动侧栏待确认 Gate 红点与 Ctrl+K 全局快搜
+  const [globalOverview, setGlobalOverview] = useState(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  // 跨页跳转至工作台指定需求/模式的指令
+  const [commanderRequest, setCommanderRequest] = useState(null);
   // 主仓库目录提升至应用层：创建页/管理页共享，最近主仓库切换对两页同时生效
   const [repoPath, setRepoPath] = useState('');
   const [recentRepoList, setRecentRepoList] = useState([]);
@@ -81,6 +91,45 @@ export function App() {
       .catch(() => setRecentRepoList([]));
   }, []);
 
+  // 全局 Ctrl+K / Cmd+K 唤起快速命令面板
+  useEffect(() => {
+    const handleGlobalKeyDown = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, []);
+
+  // 停留在非工作台页面时后台轻量轮询 overview，保持侧栏待确认红点与 Ctrl+K 数据最新
+  useEffect(() => {
+    if (activeTab === 'agent-commander') return undefined;
+    let cancelled = false;
+    const loadSilentOverview = () => {
+      if (document.hidden) return;
+      fetchAgentCommanderOverview()
+        .then((data) => {
+          if (!cancelled) setGlobalOverview(data);
+        })
+        .catch(() => {});
+    };
+    loadSilentOverview();
+    const timer = window.setInterval(loadSilentOverview, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeTab]);
+
+  const waitingGateCount = globalOverview?.kpi?.waitingGates || 0;
+
+  function navigateToCommander(payload) {
+    setActiveTab('agent-commander');
+    setCommanderRequest({ ...payload, nonce: Date.now() + Math.random() });
+  }
+
   return (
     <div className={sidebarCollapsed ? 'app-frame app-frame-collapsed' : 'app-frame'}>
       <AppSidebar
@@ -92,6 +141,8 @@ export function App() {
         onOpenHelp={() => setHelpDialogVisible(true)}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((currentValue) => !currentValue)}
+        waitingGateCount={waitingGateCount}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
       />
       <div className="app-content">
         {/* 侧栏承载品牌，主内容区保留页面主标题，避免无 h1 */}
@@ -122,6 +173,10 @@ export function App() {
             <AgentCommanderPanel
               onNavigateTab={setActiveTab}
               initialBrowsePath={projectDirectory}
+              workspaceDirectory={workspaceDirectory}
+              workspaceLayoutEnabled={workspaceLayoutEnabled}
+              requestedSelection={commanderRequest}
+              onOverviewUpdate={setGlobalOverview}
             />
           ) : null}
           {activeTab === 'requirements' ? (
@@ -143,6 +198,17 @@ export function App() {
         </main>
       </div>
       {helpDialogVisible ? <HelpGuideDialog onClose={() => setHelpDialogVisible(false)} /> : null}
+      <CommandPalette
+        open={commandPaletteOpen}
+        requirements={globalOverview?.items || []}
+        theme={theme}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectRequirement={(reqId) => navigateToCommander({ reqId, subTab: 'terminal' })}
+        onOpenSteward={() => navigateToCommander({ mode: 'steward' })}
+        onOpenCreateForm={() => navigateToCommander({ mode: 'create-form' })}
+        onNavigateTab={(tabKey) => setActiveTab(tabKey)}
+        onToggleTheme={handleToggleTheme}
+      />
     </div>
   );
 }
