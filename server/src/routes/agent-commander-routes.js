@@ -1,17 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
 import { persistenceManager } from '../storage/persistence-manager.js';
 import { executeGitCommand } from '../core/git-executor.js';
 import { generateWorkspaceFileForTask } from '../core/workspace-file-generator.js';
 import { executeCreationFlow } from './worktree-routes.js';
 import {
   buildAgentCliListWithAvailability,
+  buildAgentCliListWithAvailabilityAsync,
   buildAgentLaunchArgv,
-  inspectHerdrEnvironment,
+  inspectHerdrEnvironmentAsync,
   interruptHerdrTerminal,
   killHerdrTerminal,
   launchAgentTabInHerdr,
@@ -263,23 +267,31 @@ function matchFlowkitForRequirement(flowkitTaskList, requirementRecord, workspac
   return null;
 }
 
-/** 通过 flowkit.mjs link 将平台需求正式写回 task.json（遵守状态只走脚本的约定） */
-function runFlowkitLink(flowkitTaskId, requirementTaskId) {
+/**
+ * 通过异步子进程调用 flowkit.mjs link 将平台需求正式写回 task.json（遵守状态只走脚本的约定）。
+ * 必须使用异步 execFile 而非 execFileSync：flowkit.mjs link 会反调本机平台 API 查询需求，
+ * 若同步阻塞 Node.js 主线程会导致平台无法响应自身子进程请求而死锁超时。
+ */
+async function runFlowkitLink(flowkitTaskId, requirementTaskId, platformApiBaseUrl) {
   if (!fs.existsSync(flowkitScriptPath)) {
     throw new NotFoundError('未找到 flowkit.mjs 脚本');
   }
+  const childEnv = {
+    ...process.env,
+    ...(platformApiBaseUrl ? { WORKTREE_MANAGER_API: platformApiBaseUrl } : {})
+  };
   try {
-    const stdoutText = execFileSync(
+    const { stdout } = await execFileAsync(
       process.execPath,
       [flowkitScriptPath, 'link', String(flowkitTaskId).trim(), '--requirement', String(requirementTaskId).trim()],
       {
         encoding: 'utf8',
         windowsHide: true,
         timeout: 12000,
-        env: process.env
+        env: childEnv
       }
     );
-    return JSON.parse(stdoutText);
+    return JSON.parse(stdout);
   } catch (execError) {
     const rawStderr = String(execError.stderr || execError.message || '').trim();
     try {
@@ -292,8 +304,8 @@ function runFlowkitLink(flowkitTaskId, requirementTaskId) {
   }
 }
 
-/** 运行 flowkit.mjs handoff 获取精简交接摘要 */
-function runFlowkitHandoff({ taskId, cwd }) {
+/** 异步运行 flowkit.mjs handoff 获取精简交接摘要（不阻塞 Koa 事件循环） */
+async function runFlowkitHandoff({ taskId, cwd }) {
   if (!fs.existsSync(flowkitScriptPath)) {
     throw new NotFoundError('未找到 flowkit.mjs 脚本');
   }
@@ -302,13 +314,13 @@ function runFlowkitHandoff({ taskId, cwd }) {
   if (cwd) argList.push('--cwd', String(cwd).trim());
 
   try {
-    const stdoutText = execFileSync(process.execPath, argList, {
+    const { stdout } = await execFileAsync(process.execPath, argList, {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 12000,
       env: process.env
     });
-    return JSON.parse(stdoutText);
+    return JSON.parse(stdout);
   } catch (execError) {
     const rawStderr = String(execError.stderr || execError.message || '').trim();
     try {
@@ -485,19 +497,21 @@ function resolveRequirementPromptDir(workspaceRoot) {
  */
 export function registerAgentCommanderRoutes(router) {
   router.get('/api/agent-commander/overview', async (context) => {
-    const environment = inspectHerdrEnvironment();
     const agentCliSettings = persistenceManager.getAgentCliSettings();
-    const agentCliList = buildAgentCliListWithAvailability(agentCliSettings.agentCliList);
+    // 并发执行：Herdr/hc 环境快照、CLI 安装探测、需求列表读取全部并行，不再串行卡顿
+    const [environment, agentCliList, requirementResult] = await Promise.all([
+      inspectHerdrEnvironmentAsync(),
+      buildAgentCliListWithAvailabilityAsync(agentCliSettings.agentCliList),
+      persistenceManager.listRequirementTaskRecords({
+        status: 'all',
+        page: 1,
+        pageSize: 200
+      })
+    ]);
     const defaultAgentCliId =
       agentCliSettings.defaultAgentCliId ||
       (agentCliList.find((item) => item.available) || agentCliList[0] || {}).id ||
       '';
-
-    const requirementResult = await persistenceManager.listRequirementTaskRecords({
-      status: 'all',
-      page: 1,
-      pageSize: 200
-    });
     const activeRequirementList = (requirementResult.records || []).filter((item) => !item.deletedAt);
     const flowkitTaskList = readAllFlowkitTaskSummaries();
 
@@ -830,7 +844,7 @@ export function registerAgentCommanderRoutes(router) {
   router.get('/api/agent-commander/handoff', async (context) => {
     const taskId = typeof context.query.taskId === 'string' ? context.query.taskId.trim() : '';
     const cwd = typeof context.query.cwd === 'string' ? context.query.cwd.trim() : '';
-    context.body = runFlowkitHandoff({ taskId, cwd });
+    context.body = await runFlowkitHandoff({ taskId, cwd });
   });
 
   router.post('/api/agent-commander/dispatch', async (context) => {
@@ -861,7 +875,7 @@ export function registerAgentCommanderRoutes(router) {
     let handoffPromptText = '';
     if ((action === 'handoff' || action === 'adjust') && matchedFlowkit) {
       try {
-        const handoffData = runFlowkitHandoff({ taskId: matchedFlowkit.taskId });
+        const handoffData = await runFlowkitHandoff({ taskId: matchedFlowkit.taskId });
         handoffPromptText = handoffData.promptText || '';
       } catch {
         // 降级为普通提示
@@ -1058,7 +1072,9 @@ export function registerAgentCommanderRoutes(router) {
     if (!requirementRecord) {
       throw new NotFoundError(`未找到需求任务：${requirementTaskId}`);
     }
-    const linkResult = runFlowkitLink(flowkitTaskId, requirementTaskId);
+    const localPort = context.socket?.localPort;
+    const platformApiBaseUrl = localPort ? `http://127.0.0.1:${localPort}` : undefined;
+    const linkResult = await runFlowkitLink(flowkitTaskId, requirementTaskId, platformApiBaseUrl);
     context.body = { ok: true, linkResult };
   });
 

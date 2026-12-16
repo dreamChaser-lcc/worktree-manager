@@ -1,9 +1,18 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveHerdrAppExecutable } from './herdr-app-opener.js';
 import { ValidationError } from './errors.js';
+
+const execFileAsync = promisify(execFile);
+
+// 静态环境探测缓存（CLI 是否安装、hc/herdr 可执行路径），避免每次 overview 串行拉起 6+ 个 where.exe
+const STATIC_DETECT_TTL_MS = 60_000;
+const commandAvailableCache = new Map();
+let cachedHcExecutable = { value: null, expiresAt: 0 };
+let cachedHerdrAppExecutable = { value: null, expiresAt: 0 };
 
 /** 内置常用 Agent CLI 预设（解耦不绑定单一工具，设置页可自由增删改） */
 export const DEFAULT_AGENT_CLI_PRESET_LIST = [
@@ -83,24 +92,63 @@ export function normalizeFolderPath(folderPath) {
     .toLowerCase();
 }
 
-/** 探测命令是否在 PATH 或绝对路径上可用（仅只读探测，不执行） */
-export function detectCommandAvailable(commandText) {
+/** 探测命令是否在 PATH 或绝对路径上可用（仅只读探测，带 60s 进程缓存避免重复拉起 where.exe） */
+export function detectCommandAvailable(commandText, { bypassCache = false } = {}) {
   const normalizedCommand = String(commandText || '').trim();
   if (!normalizedCommand) return false;
   if (path.isAbsolute(normalizedCommand)) {
     return fs.existsSync(normalizedCommand);
   }
+  const cacheKey = normalizedCommand.toLowerCase();
+  const now = Date.now();
+  if (!bypassCache) {
+    const cached = commandAvailableCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+  }
   const lookupBin = process.platform === 'win32' ? 'where.exe' : 'which';
+  let available = false;
   try {
     const result = spawnSync(lookupBin, [normalizedCommand], {
       stdio: 'ignore',
       windowsHide: true,
-      timeout: 4000
+      timeout: 3000
     });
-    return result.status === 0;
+    available = result.status === 0;
   } catch {
-    return false;
+    available = false;
   }
+  commandAvailableCache.set(cacheKey, { value: available, expiresAt: now + STATIC_DETECT_TTL_MS });
+  return available;
+}
+
+/** 异步探测命令是否可用（首次冷启动并发执行，不阻塞事件循环） */
+async function detectCommandAvailableAsync(commandText) {
+  const normalizedCommand = String(commandText || '').trim();
+  if (!normalizedCommand) return false;
+  if (path.isAbsolute(normalizedCommand)) {
+    return fs.existsSync(normalizedCommand);
+  }
+  const cacheKey = normalizedCommand.toLowerCase();
+  const now = Date.now();
+  const cached = commandAvailableCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+  const lookupBin = process.platform === 'win32' ? 'where.exe' : 'which';
+  let available = false;
+  try {
+    await execFileAsync(lookupBin, [normalizedCommand], {
+      windowsHide: true,
+      timeout: 3000
+    });
+    available = true;
+  } catch {
+    available = false;
+  }
+  commandAvailableCache.set(cacheKey, { value: available, expiresAt: now + STATIC_DETECT_TTL_MS });
+  return available;
 }
 
 /** 合并用户自定义 CLI 与内置预设，并附带本机安装探测结果 */
@@ -120,27 +168,63 @@ export function buildAgentCliListWithAvailability(configuredCliList) {
   }));
 }
 
-/** 定位 hc（herdr-core）可执行文件：PATH → 常见安装路径 → herdr-app 同级兄弟目录 */
-export function resolveHcExecutable() {
+/** 并发异步版 CLI 可用性探测（冷启动 5 个 CLI 并行探测，命中缓存时 < 1ms） */
+export async function buildAgentCliListWithAvailabilityAsync(configuredCliList) {
+  const baseList =
+    Array.isArray(configuredCliList) && configuredCliList.length > 0
+      ? configuredCliList
+      : DEFAULT_AGENT_CLI_PRESET_LIST;
+
+  return Promise.all(
+    baseList.map(async (cliItem) => ({
+      id: String(cliItem.id || '').trim(),
+      label: String(cliItem.label || cliItem.command || '').trim(),
+      command: String(cliItem.command || '').trim(),
+      args: Array.isArray(cliItem.args) ? cliItem.args.map((arg) => String(arg)) : [],
+      builtin: Boolean(cliItem.builtin),
+      available: await detectCommandAvailableAsync(cliItem.command)
+    }))
+  );
+}
+
+function resolveHerdrAppExecutableCached() {
+  const now = Date.now();
+  if (cachedHerdrAppExecutable.expiresAt > now) {
+    return cachedHerdrAppExecutable.value;
+  }
+  const resolved = resolveHerdrAppExecutable();
+  cachedHerdrAppExecutable = { value: resolved, expiresAt: now + STATIC_DETECT_TTL_MS };
+  return resolved;
+}
+
+/** 定位 hc（herdr-core）可执行文件：PATH → 常见安装路径 → herdr-app 同级兄弟目录（带 60s 缓存） */
+export function resolveHcExecutable({ bypassCache = false } = {}) {
+  const now = Date.now();
+  if (!bypassCache && cachedHcExecutable.expiresAt > now) {
+    return cachedHcExecutable.value;
+  }
   const lookupBin = process.platform === 'win32' ? 'where.exe' : 'which';
   try {
     const stdoutText = execFileSync(lookupBin, ['hc'], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 4000,
+      timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore']
     });
     const firstMatch = String(stdoutText || '')
       .split(/\r?\n/)
       .map((line) => line.trim().replace(/^"|"$/g, ''))
       .find(Boolean);
-    if (firstMatch && fs.existsSync(firstMatch)) return firstMatch;
+    if (firstMatch && fs.existsSync(firstMatch)) {
+      cachedHcExecutable = { value: firstMatch, expiresAt: now + STATIC_DETECT_TTL_MS };
+      return firstMatch;
+    }
   } catch {
     // 继续尝试常见路径
   }
 
   const candidatePathList = [];
-  const herdrAppPath = resolveHerdrAppExecutable();
+  const herdrAppPath = resolveHerdrAppExecutableCached();
   if (herdrAppPath) {
     const appDir = path.dirname(herdrAppPath);
     candidatePathList.push(path.join(appDir, 'hc.exe'));
@@ -151,8 +235,12 @@ export function resolveHcExecutable() {
     candidatePathList.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'herdr-core', 'hc.exe'));
   }
   for (const candidatePath of candidatePathList) {
-    if (candidatePath && fs.existsSync(candidatePath)) return candidatePath;
+    if (candidatePath && fs.existsSync(candidatePath)) {
+      cachedHcExecutable = { value: candidatePath, expiresAt: now + STATIC_DETECT_TTL_MS };
+      return candidatePath;
+    }
   }
+  cachedHcExecutable = { value: null, expiresAt: now + STATIC_DETECT_TTL_MS };
   return null;
 }
 
@@ -163,10 +251,25 @@ export function readHerdrAppLayout(appExecutable) {
     const rawText = execFileSync(appExecutable, ['ls'], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 8000,
+      timeout: 6000,
       stdio: ['ignore', 'pipe', 'ignore']
     });
     const parsed = JSON.parse(rawText);
+    return parsed && Array.isArray(parsed.spaces) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readHerdrAppLayoutAsync(appExecutable) {
+  if (!appExecutable) return null;
+  try {
+    const { stdout } = await execFileAsync(appExecutable, ['ls'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000
+    });
+    const parsed = JSON.parse(stdout);
     return parsed && Array.isArray(parsed.spaces) ? parsed : null;
   } catch {
     return null;
@@ -180,7 +283,7 @@ export function readHcTerminalList(hcExecutable) {
     const rawText = execFileSync(hcExecutable, ['ls', '--json'], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 8000,
+      timeout: 6000,
       stdio: ['ignore', 'pipe', 'ignore']
     });
     const parsed = JSON.parse(rawText);
@@ -190,16 +293,22 @@ export function readHcTerminalList(hcExecutable) {
   }
 }
 
-/**
- * 综合 herdr-app 布局与 hc 终端状态，返回统一的活跃终端快照。
- * 不抛错，方便 overview 接口在 herdr 未启动时优雅降级。
- */
-export function inspectHerdrEnvironment() {
-  const herdrAppExecutable = resolveHerdrAppExecutable();
-  const hcExecutable = resolveHcExecutable();
-  const layout = readHerdrAppLayout(herdrAppExecutable);
-  const hcTerminalList = readHcTerminalList(hcExecutable);
+async function readHcTerminalListAsync(hcExecutable) {
+  if (!hcExecutable) return [];
+  try {
+    const { stdout } = await execFileAsync(hcExecutable, ['ls', '--json'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000
+    });
+    const parsed = JSON.parse(stdout);
+    return parsed && Array.isArray(parsed.terminals) ? parsed.terminals : [];
+  } catch {
+    return [];
+  }
+}
 
+function mergeHerdrEnvironmentSnapshot(herdrAppExecutable, hcExecutable, layout, hcTerminalList) {
   const terminalMetaMap = new Map();
   if (layout && Array.isArray(layout.spaces)) {
     for (const spaceItem of layout.spaces) {
@@ -245,6 +354,30 @@ export function inspectHerdrEnvironment() {
     spaces: layout ? layout.spaces : [],
     terminals
   };
+}
+
+/**
+ * 综合 herdr-app 布局与 hc 终端状态，返回统一的活跃终端快照（同步兼容版）。
+ */
+export function inspectHerdrEnvironment() {
+  const herdrAppExecutable = resolveHerdrAppExecutableCached();
+  const hcExecutable = resolveHcExecutable();
+  const layout = readHerdrAppLayout(herdrAppExecutable);
+  const hcTerminalList = readHcTerminalList(hcExecutable);
+  return mergeHerdrEnvironmentSnapshot(herdrAppExecutable, hcExecutable, layout, hcTerminalList);
+}
+
+/**
+ * 并发异步版环境快照：herdr-app ls 与 hc ls --json 并行查询且不阻塞事件循环。
+ */
+export async function inspectHerdrEnvironmentAsync() {
+  const herdrAppExecutable = resolveHerdrAppExecutableCached();
+  const hcExecutable = resolveHcExecutable();
+  const [layout, hcTerminalList] = await Promise.all([
+    readHerdrAppLayoutAsync(herdrAppExecutable),
+    readHcTerminalListAsync(hcExecutable)
+  ]);
+  return mergeHerdrEnvironmentSnapshot(herdrAppExecutable, hcExecutable, layout, hcTerminalList);
 }
 
 /** 读取某个终端的当前屏幕与历史输出（hc read） */
