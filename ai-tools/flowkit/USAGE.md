@@ -1,4 +1,4 @@
-# flowkit 使用指南（v0.5.2）
+# flowkit 使用指南（v0.5.3）
 
 > [!IMPORTANT]
 > **文档同步维护约定**：每次修改或升级 `flowkit` 的阶段流程、命令、角色分工、门控或参考规则时，**必须同步更新本 `USAGE.md`**（以及 `README.md`、`VERSION.md`、`CHANGELOG.md`），并重新执行部署脚本同步全局副本。
@@ -121,7 +121,7 @@ sequenceDiagram
 | 阶段 | 你做什么 | AI（主 Agent + 四角色）做什么 | 产出文件 |
 | --- | --- | --- | --- |
 | **P0 登记输入** | 给需求说明、Figma/接口文档、测试限制 | 建任务抄快照（唯一匹配直接推进），原样记录输入与安全约定 | `input.md` |
-| **P1 画像确认与调研** | **确认项目画像**（沿用已有画像或确认新起草画像）+ 回答需求澄清 | 开场读 `knowledge/` 确认项目画像；澄清模糊点（答完不重复复述）；派 `flowkit-analyst` 深度查代码 | `input.md` 澄清结论、`knowledge/profiles/` |
+| **P1 画像确认与调研** | **确认项目画像**（沿用已有画像或确认新起草画像）+ 回答需求澄清 | 开场读 `knowledge/` 确认项目画像；澄清模糊点（答完不重复复述）；派 `flowkit-analyst` 深度查代码；若涉及接口变更同步按需生成精简增量版 `apidoc.md` | `input.md` 澄清结论、`knowledge/profiles/`、`apidoc.md`（按需） |
 | **P2 技术方案** | 审阅完整技术方案，确认（G1）或提修改意见 | 产出扎实完整的**技术方案 `plan.md`**（目标范围、调研结论、文件级改动设计、影响面与风险） | `plan.md` |
 | **P3 代码开发** | 等待实现完成 | 派 `flowkit-implementer` 严格按确认方案写代码并跑诊断 | 业务代码改动 |
 | **P4 静态审查与分叉** | 在**测试三选一**中拍板下一步（①直接收尾 / ②仅生成文档与自测卡 / ③含浏览器实测） | 派 `flowkit-reviewer` 独立盲审，阻断问题修至清零并写入 `verification.md` | `verification.md` |
@@ -151,6 +151,7 @@ sequenceDiagram
     ├── self-test.json            平台「自测信息」交互卡片数据源（访问入口、账号、安全约定、分轮自测要点）
     ├── input.md                  原始需求、需求澄清结论、测试安全约定
     ├── plan.md                   完整技术方案（P2 产出，G1 确认）
+    ├── apidoc.md                 按需生成：精简增量接口契约（仅涉及接口变更时由 P1 产出，顶部保留在线原文链接，平台显示「接口文档」Tab）
     ├── verification.md           静态代码审查与自检表（P4 产出）
     ├── 测试用例与自测结果.md       按需生成：仅在运行 flowkit-tester / /fk-test 时创建
     ├── handoff.md                按需生成：运行 /fk-handoff 时的跨会话接力临场笔记

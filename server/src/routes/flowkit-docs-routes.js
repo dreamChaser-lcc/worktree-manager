@@ -24,6 +24,7 @@ const FLOWKIT_ASSET_MIME_MAP = {
 const FLOWKIT_TASK_DOCUMENT_LIST = [
   { key: 'input', fileName: 'input.md', label: '输入' },
   { key: 'plan', fileName: 'plan.md', label: '方案' },
+  { key: 'apidoc', fileName: 'apidoc.md', label: '接口文档', optional: true },
   { key: 'cases', fileName: '测试用例与自测结果.md', label: '测试用例与自测结果' },
   { key: 'selfTest', fileName: 'self-test.json', label: '自测信息' },
   { key: 'verification', fileName: 'verification.md', label: '自检记录' },
@@ -227,7 +228,7 @@ function buildFlowkitTaskDocumentList(taskDirectory, taskId, taskSummary) {
       exists: documentExists,
       sizeByteCount: documentExists ? fs.statSync(documentPath).size : 0
     };
-  });
+  }).filter((documentItem) => !documentItem.optional || documentItem.exists);
   const standardFileNameSet = new Set(FLOWKIT_TASK_DOCUMENT_LIST.map((documentItem) => documentItem.fileName));
   const extraFileNameList = fs
     .readdirSync(taskDirectory, { withFileTypes: true })

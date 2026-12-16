@@ -2,6 +2,18 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.3 - 2026-12-16
+
+### 新增
+
+- **标准接口契约模板 `templates/apidoc.md`**：采用「顶部原始文档在线链接 + 接口速查总表（含前端封装位置与实测核对状态）+ 增量优先变更明细（新增全量 / 修改仅列变更 / 前端不改仅总表留一行）+ 避坑与枚举速查」结构，严禁混入前端 UI 交互建议。
+
+### 变更
+
+- **`agents/flowkit-analyst.md`、`references/phases.md`、`references/task-layout.md`、`scripts/flowkit.mjs`**：支持 P1 调研按需产出 `apidoc.md`（纯样式/文案需求不预置空文件），`flowkit.mjs status` 返回 `files.apidoc` 路径。
+- **平台 `server/src/routes/flowkit-docs-routes.js`**：将 `apidoc.md` 注册为可选标准文档（存在时展示中文「接口文档」Tab，不存在时不显示空 Tab；向后兼容旧 `apidoc-*.md`）。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
 ## 0.5.2 - 2026-12-16
 
 ### 新增

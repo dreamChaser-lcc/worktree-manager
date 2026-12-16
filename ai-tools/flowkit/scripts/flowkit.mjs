@@ -70,6 +70,7 @@ const TASK_FILE_NAME_MAP = {
   handoff: 'handoff.md',
   input: 'input.md',
   plan: 'plan.md',
+  apidoc: 'apidoc.md',
   cases: '测试用例与自测结果.md',
   verification: 'verification.md',
   knowledgeDraft: 'knowledge-draft.md',
