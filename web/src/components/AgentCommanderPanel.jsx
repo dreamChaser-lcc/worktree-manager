@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   dispatchAgentTask,
   fetchAgentCommanderOverview,
@@ -20,6 +20,7 @@ import { DirectoryPicker } from './DirectoryPicker.jsx';
 import { FlowkitTaskDocViewer } from './FlowkitTaskDocViewer.jsx';
 import { RequirementWorktreeTab } from './RequirementWorktreeTab.jsx';
 import { RequirementTaskForm } from './RequirementTaskForm.jsx';
+import { AgentSessionViewer } from './AgentSessionViewer.jsx';
 
 async function copyText(textValue) {
   const text = String(textValue || '');
@@ -178,7 +179,7 @@ export function AgentCommanderPanel({
   const [terminalOutput, setTerminalOutput] = useState('');
   const [liveSessionContext, setLiveSessionContext] = useState(null);
   const [autoRefreshTerminal, setAutoRefreshTerminal] = useState(true);
-  const terminalOutputRef = useRef(null);
+  const [terminalRefreshNonce, setTerminalRefreshNonce] = useState(0);
   const [quickSendText, setQuickSendText] = useState('');
   const [manualLinkFlowkitId, setManualLinkFlowkitId] = useState('');
   const [createFormModalOpen, setCreateFormModalOpen] = useState(false);
@@ -206,8 +207,8 @@ export function AgentCommanderPanel({
   const [stewardCustomRepoInput, setStewardCustomRepoInput] = useState('');
   const [stewardActiveTerminalAddress, setStewardActiveTerminalAddress] = useState('');
   const [stewardTerminalOutput, setStewardTerminalOutput] = useState('');
+  const [stewardRefreshNonce, setStewardRefreshNonce] = useState(0);
   const [stewardChatInput, setStewardChatInput] = useState('');
-  const stewardOutputRef = useRef(null);
 
   // 统一通知别名：所有一次性操作反馈走右上角悬浮通知，不再占用顶部 DOM 流
   const setNoticeText = (msg) => {
@@ -394,6 +395,13 @@ export function AgentCommanderPanel({
     [selectedItem, selectedTerminalAddress]
   );
 
+  const activeStewardTerminal = useMemo(
+    () =>
+      (overview?.stewardTerminals || []).find((t) => t.address === stewardActiveTerminalAddress) ||
+      null,
+    [overview?.stewardTerminals, stewardActiveTerminalAddress]
+  );
+
   async function loadTerminalOutput(address, { silent = false } = {}) {
     if (!address) {
       setTerminalOutput('');
@@ -436,13 +444,6 @@ export function AgentCommanderPanel({
     }, 2500);
     return () => window.clearInterval(pollTimer);
   }, [activeTerminal?.address, autoRefreshTerminal]);
-
-  // 终端输出更新时自动滚到底部查看最新内容
-  useEffect(() => {
-    const el = terminalOutputRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [terminalOutput]);
 
   const contextUsage = useMemo(
     () =>
@@ -552,12 +553,6 @@ export function AgentCommanderPanel({
     return () => window.clearInterval(timer);
   }, [workspaceMode, stewardActiveTerminalAddress]);
 
-  useEffect(() => {
-    const el = stewardOutputRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [stewardTerminalOutput]);
-
   function toggleStewardProject(repoPath) {
     setStewardSelectedRepoPaths((prev) => {
       const exists = prev.includes(repoPath);
@@ -636,6 +631,7 @@ export function AgentCommanderPanel({
         await sendHerdrTerminalMessage(stewardActiveTerminalAddress, text);
         setStewardChatInput('');
         window.setTimeout(async () => {
+          setStewardRefreshNonce((v) => v + 1);
           try {
             const res = await fetchHerdrTerminalOutput(stewardActiveTerminalAddress);
             setStewardTerminalOutput(res.output || '');
@@ -686,10 +682,12 @@ export function AgentCommanderPanel({
         }
         window.setTimeout(() => {
           if (isSteward) {
+            setStewardRefreshNonce((v) => v + 1);
             fetchHerdrTerminalOutput(address)
               .then((res) => setStewardTerminalOutput(res.output || ''))
               .catch(() => {});
           } else {
+            setTerminalRefreshNonce((v) => v + 1);
             loadTerminalOutput(address, { silent: true });
           }
         }, 600);
@@ -729,7 +727,10 @@ export function AgentCommanderPanel({
         await sendHerdrTerminalMessage(activeTerminal.address, textToSend);
         setQuickSendText('');
         setNoticeText(`已发送到终端 ${activeTerminal.address}`);
-        window.setTimeout(() => loadTerminalOutput(activeTerminal.address), 800);
+        window.setTimeout(() => {
+          setTerminalRefreshNonce((v) => v + 1);
+          loadTerminalOutput(activeTerminal.address);
+        }, 800);
       } catch (err) {
         setActionError(err.message);
       }
@@ -1169,11 +1170,21 @@ export function AgentCommanderPanel({
               </div>
 
               <div className="agent-pane-body steward-page-chat-body">
-                <pre ref={stewardOutputRef} className="agent-term-output steward-page-output">
-                  {stewardActiveTerminalAddress
-                    ? stewardTerminalOutput || '（正在等待需求管家输出，每 2.5 秒自动刷新…）'
-                    : '在左侧勾选涉及项目、填入需求说明后点击「🚀 拉起需求管家并开始对话」，这里会全高实时显示管家的对话输出，你可以直接回复确认分支或项目。'}
-                </pre>
+                {stewardActiveTerminalAddress ? (
+                  <AgentSessionViewer
+                    terminalAddress={stewardActiveTerminalAddress}
+                    terminalCwd={activeStewardTerminal?.cwd || ''}
+                    terminalOutput={stewardTerminalOutput}
+                    autoRefresh={workspaceMode === 'steward'}
+                    refreshNonce={stewardRefreshNonce}
+                    emptyRawPlaceholder="（正在等待需求管家输出，每 2.5 秒自动刷新…）"
+                    extraClassName="steward-page-output"
+                  />
+                ) : (
+                  <pre className="agent-term-output steward-page-output">
+                    在左侧勾选涉及项目、填入需求说明后点击「🚀 拉起需求管家并开始对话」，这里会全高实时显示管家的对话输出，你可以直接回复确认分支或项目。
+                  </pre>
+                )}
 
                 <div className="agent-composer">
                   <textarea
@@ -1620,7 +1631,10 @@ export function AgentCommanderPanel({
                               <button
                                 type="button"
                                 className="button-ghost"
-                                onClick={() => loadTerminalOutput(activeTerminal.address)}
+                                onClick={() => {
+                                  setTerminalRefreshNonce((v) => v + 1);
+                                  loadTerminalOutput(activeTerminal.address);
+                                }}
                                 disabled={pending.isPending(`term-read:${activeTerminal.address}`)}
                               >
                                 手动刷新
@@ -1647,9 +1661,14 @@ export function AgentCommanderPanel({
                             </div>
                           </div>
 
-                          <pre ref={terminalOutputRef} className="agent-term-output">
-                            {terminalOutput || '（终端暂无可见输出，等待 Agent 输出或点「手动刷新」）'}
-                          </pre>
+                          <AgentSessionViewer
+                            terminalAddress={activeTerminal.address}
+                            terminalCwd={activeTerminal.cwd || ''}
+                            terminalOutput={terminalOutput}
+                            autoRefresh={autoRefreshTerminal}
+                            refreshNonce={terminalRefreshNonce}
+                            onSessionContextUpdate={setLiveSessionContext}
+                          />
 
                           <div className="agent-composer">
                             <textarea

@@ -279,6 +279,18 @@ export function fetchHerdrTerminalOutput(address) {
   return getJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/output`);
 }
 
+/** Agent 指挥台：读取终端对应会话的结构化思考链路与三层消耗统计（JSONL） */
+export function fetchHerdrTerminalTrace(address, { sessionId, cwd, maxTurns } = {}) {
+  const params = new URLSearchParams();
+  if (sessionId) params.set('sessionId', sessionId);
+  if (cwd) params.set('cwd', cwd);
+  if (maxTurns !== undefined && maxTurns !== null) params.set('maxTurns', String(maxTurns));
+  const queryStr = params.toString();
+  return getJson(
+    `/api/agent-commander/terminal/${encodeURIComponent(address)}/trace${queryStr ? `?${queryStr}` : ''}`
+  );
+}
+
 /** Agent 指挥台：向 Herdr 终端发送消息（hc send） */
 export function sendHerdrTerminalMessage(address, text) {
   return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/send`, { text });
