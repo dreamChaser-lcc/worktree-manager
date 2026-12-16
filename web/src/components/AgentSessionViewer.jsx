@@ -130,7 +130,7 @@ function MiniCacheBar({ rate }) {
  * - 左列：该轮全部执行步骤目录（支持「仅看异常步」筛选，低缓存/高耗步左侧橙色高亮）
  * - 右列：选中步骤的完整思考正文、工具调用入参/输出代码与精准消耗账单
  */
-function TraceInspectorModal({ trace, turnIndex, onSelectTurn, onClose }) {
+function TraceInspectorModal({ trace, turnIndex, initialStepId = '', onSelectTurn, onClose }) {
   const turns = trace?.turns || [];
   const currentIdx = turns.findIndex((t) => t.turnIndex === turnIndex);
   const turn = currentIdx >= 0 ? turns[currentIdx] : null;
@@ -138,21 +138,28 @@ function TraceInspectorModal({ trace, turnIndex, onSelectTurn, onClose }) {
   const [selectedStepId, setSelectedStepId] = useState('');
   const [onlySpike, setOnlySpike] = useState(false);
   const [promptExpanded, setPromptExpanded] = useState(false);
+  const [replCodeExpanded, setReplCodeExpanded] = useState(false);
   const detailScrollRef = useRef(null);
 
   useEffect(() => {
     setOnlySpike(false);
     setPromptExpanded(false);
+    setReplCodeExpanded(false);
     if (turn && turn.steps.length > 0) {
-      const firstSpike = turn.steps.find(isStepSpike);
-      setSelectedStepId((firstSpike || turn.steps[0]).id);
+      if (initialStepId && turn.steps.some((s) => s.id === initialStepId)) {
+        setSelectedStepId(initialStepId);
+      } else {
+        const firstSpike = turn.steps.find(isStepSpike);
+        setSelectedStepId((firstSpike || turn.steps[0]).id);
+      }
     } else {
       setSelectedStepId('');
     }
-  }, [turnIndex, turn?.steps?.length]);
+  }, [turnIndex, initialStepId, turn?.steps?.length]);
 
-  // 切换选中步骤时自动将右侧详情区滚回顶部
+  // 切换选中步骤时自动将右侧详情区滚回顶部并重置 REPL 代码折叠
   useEffect(() => {
+    setReplCodeExpanded(false);
     if (detailScrollRef.current) {
       detailScrollRef.current.scrollTop = 0;
     }
@@ -340,14 +347,21 @@ function TraceInspectorModal({ trace, turnIndex, onSelectTurn, onClose }) {
                   const spike = isStepSpike(step);
                   const selected = activeStep && step.id === activeStep.id;
                   const primaryTool = step.toolCalls[0];
-                  const label = primaryTool
-                    ? `${primaryTool.name}${step.toolCalls.length > 1 ? ` +${step.toolCalls.length - 1}` : ''}`
-                    : step.assistantText
-                      ? '最终回复'
-                      : '纯思考';
-                  const sub = primaryTool
-                    ? primaryTool.summary
-                    : (step.reasoning || '').slice(0, 56);
+                  const label =
+                    step.headline ||
+                    (primaryTool
+                      ? `${primaryTool.name}${step.toolCalls.length > 1 ? ` +${step.toolCalls.length - 1}` : ''}`
+                      : step.assistantText
+                        ? '生成最终答复'
+                        : '思考分析');
+                  const sub =
+                    step.toolCalls.length > 1
+                      ? step.toolCalls
+                          .map((tc) => `${tc.display?.verb || tc.name} ${tc.display?.target || ''}`.trim())
+                          .join(' · ')
+                      : primaryTool
+                        ? primaryTool.summary
+                        : (step.reasoning || '').slice(0, 56);
 
                   return (
                     <button
@@ -435,37 +449,86 @@ function TraceInspectorModal({ trace, turnIndex, onSelectTurn, onClose }) {
                         工具调用（{activeStep.toolCalls.length}）
                       </div>
                       <div className="trace-modal-tool-stack">
-                        {activeStep.toolCalls.map((tc) => (
-                          <div key={tc.callId} className="trace-modal-tool-card">
-                            <div className="trace-modal-tool-head">
-                              <span className="trace-modal-tool-name">{tc.name}</span>
-                              <span className="trace-modal-tool-arg" title={tc.summary}>
-                                {tc.summary}
-                              </span>
-                              {tc.resultTitle ? (
-                                <span className="trace-modal-tool-res">{tc.resultTitle}</span>
+                        {activeStep.toolCalls.map((tc) => {
+                          const d = tc.display || {};
+                          return (
+                            <div key={tc.callId} className="trace-modal-tool-card">
+                              <div className="trace-modal-tool-head">
+                                <span className={`trace-act-tag trace-act-tag-${d.category || 'other'}`}>
+                                  {d.verb || tc.name}
+                                </span>
+                                <span className="trace-modal-tool-name">
+                                  {d.target || tc.name}
+                                </span>
+                                {d.detail ? (
+                                  <span className="trace-act-detail">{d.detail}</span>
+                                ) : null}
+                                {d.addedLines !== null && d.addedLines !== undefined ? (
+                                  <span className="trace-diff-counts">
+                                    <span className="trace-diff-add">+{d.addedLines}</span>
+                                    {d.removedLines !== null && d.removedLines !== undefined ? (
+                                      <span className="trace-diff-del">-{d.removedLines}</span>
+                                    ) : null}
+                                  </span>
+                                ) : null}
+                                {tc.isPtcChild ? (
+                                  <span className="trace-ptc-badge" title="由 CodeBuddy PTC/REPL 批量编排执行">
+                                    PTC
+                                  </span>
+                                ) : null}
+                                <span className="trace-modal-tool-res-right">
+                                  {tc.durationMs > 0 ? formatDuration(tc.durationMs) : ''}
+                                  {tc.durationMs > 0 && tc.resultTitle ? ' · ' : ''}
+                                  {tc.resultTitle || ''}
+                                </span>
+                              </div>
+                              {tc.argumentsText ? (
+                                <div>
+                                  <div className="trace-modal-code-label">入参</div>
+                                  <pre className="trace-modal-code">{tc.argumentsText}</pre>
+                                </div>
+                              ) : null}
+                              {tc.resultOutput ? (
+                                <div>
+                                  <div className="trace-modal-code-label">
+                                    返回输出
+                                    {tc.resultTruncated
+                                      ? `（已截断，完整共 ${tc.resultTotalChars.toLocaleString()} 字符）`
+                                      : ''}
+                                  </div>
+                                  <pre className="trace-modal-code">{tc.resultOutput}</pre>
+                                </div>
                               ) : null}
                             </div>
-                            {tc.argumentsText ? (
-                              <div>
-                                <div className="trace-modal-code-label">入参</div>
-                                <pre className="trace-modal-code">{tc.argumentsText}</pre>
-                              </div>
-                            ) : null}
-                            {tc.resultOutput ? (
-                              <div>
-                                <div className="trace-modal-code-label">
-                                  返回输出
-                                  {tc.resultTruncated
-                                    ? `（已截断，完整共 ${tc.resultTotalChars.toLocaleString()} 字符）`
-                                    : ''}
-                                </div>
-                                <pre className="trace-modal-code">{tc.resultOutput}</pre>
-                              </div>
-                            ) : null}
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
+                    </div>
+                  ) : null}
+
+                  {Array.isArray(activeStep.replContainers) && activeStep.replContainers.length > 0 ? (
+                    <div className="trace-modal-section">
+                      <button
+                        type="button"
+                        className="trace-repl-toggle"
+                        onClick={() => setReplCodeExpanded((v) => !v)}
+                      >
+                        <span>{replCodeExpanded ? '▾' : '▸'}</span>
+                        <span>
+                          原始 REPL 编排代码（{activeStep.replContainers.length} 段 ·{' '}
+                          {activeStep.replContainers.reduce((n, r) => n + (r.childCount || 0), 0)} 个子工具）
+                        </span>
+                      </button>
+                      {replCodeExpanded ? (
+                        <div className="trace-modal-tool-stack">
+                          {activeStep.replContainers.map((rc) => (
+                            <div key={rc.callId} className="trace-modal-tool-card">
+                              <div className="trace-modal-code-label">{rc.description}</div>
+                              <pre className="trace-modal-code">{rc.code}</pre>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
                   ) : null}
 
@@ -497,11 +560,16 @@ function TraceInspectorModal({ trace, turnIndex, onSelectTurn, onClose }) {
   );
 }
 
-/** 主窗口单轮问答卡片（清爽全宽，思考链路点击弹窗查看，绝不拉长主对话流） */
+/** 主窗口单轮问答卡片（清爽全宽 + Antigravity 风格轻折叠动作条，点击动作行直达弹窗定位） */
 function TraceTurnCard({ turn, onOpenInspector }) {
+  const [manualActOpen, setManualActOpen] = useState(null);
   const replyHtml = useMemo(() => renderSafeMarkdownHtml(turn.assistantReply), [turn.assistantReply]);
   const m = turn.metrics || {};
   const spikeCount = turn.steps.filter(isStepSpike).length;
+  const activities = Array.isArray(turn.activities) ? turn.activities : [];
+  const hasActivities = activities.length > 0;
+  // 已完成轮次默认折叠仅占 1 行；运行中轮次自动展开紧凑语义动作行，方便实时盯进度
+  const actExpanded = manualActOpen !== null ? manualActOpen : turn.status === 'running';
 
   return (
     <article className={turn.status === 'running' ? 'trace-card trace-card-running' : 'trace-card'}>
@@ -521,13 +589,98 @@ function TraceTurnCard({ turn, onOpenInspector }) {
         </div>
       </header>
 
+      {/* Antigravity 风格轻折叠执行轨迹条 */}
+      {hasActivities ? (
+        <div className="trace-act-section">
+          <button
+            type="button"
+            className="trace-act-summary-btn"
+            onClick={() => setManualActOpen(!actExpanded)}
+            aria-expanded={actExpanded}
+            title="点击展开/收起本轮紧凑执行轨迹（点击任一动作直达大弹窗查看完整思考与代码输出）"
+          >
+            <span className="trace-act-summary-left">
+              {turn.status === 'running' ? (
+                <span className="trace-live-dot" />
+              ) : (
+                <span className="trace-act-check">✓</span>
+              )}
+              <strong className="trace-act-worked">
+                {turn.status === 'running'
+                  ? '正在执行'
+                  : turn.durationMs > 0
+                    ? `已执行 ${formatDuration(turn.durationMs)}`
+                    : '执行完成'}
+              </strong>
+              {turn.activitySummary ? (
+                <span className="trace-act-summary-text">· {turn.activitySummary}</span>
+              ) : null}
+            </span>
+            <span className="trace-act-caret">{actExpanded ? '▴ 收起轨迹' : '▾ 展开轨迹'}</span>
+          </button>
+
+          {actExpanded ? (
+            <div className="trace-act-list">
+              {activities.map((act) => {
+                if (act.kind === 'thought') {
+                  return (
+                    <button
+                      key={act.id}
+                      type="button"
+                      className="trace-act-row trace-act-row-thought"
+                      onClick={() => onOpenInspector(turn.turnIndex, act.stepId)}
+                      title="点击在检查器弹窗中查看完整思考正文"
+                    >
+                      <span className="trace-act-thought-text">
+                        思考{act.durationMs > 0 ? ` ${formatDuration(act.durationMs)}` : ''}
+                      </span>
+                      <span className="trace-act-chevron">›</span>
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    key={act.id}
+                    type="button"
+                    className="trace-act-row"
+                    onClick={() => onOpenInspector(turn.turnIndex, act.stepId)}
+                    title={`点击在检查器弹窗中查看 Step ${act.stepIndex} 的完整参数与返回输出`}
+                  >
+                    <span className={`trace-act-tag trace-act-tag-${act.category || 'other'}`}>
+                      {act.verb}
+                    </span>
+                    <span className="trace-act-target">{act.target}</span>
+                    {act.detail ? <span className="trace-act-detail">{act.detail}</span> : null}
+                    {act.addedLines !== null && act.addedLines !== undefined ? (
+                      <span className="trace-diff-counts">
+                        <span className="trace-diff-add">+{act.addedLines}</span>
+                        {act.removedLines !== null && act.removedLines !== undefined ? (
+                          <span className="trace-diff-del">-{act.removedLines}</span>
+                        ) : null}
+                      </span>
+                    ) : null}
+                    <span className="trace-act-right">
+                      {act.status === 'running' ? <span className="trace-live-dot" /> : null}
+                      {act.durationMs > 0 ? (
+                        <span className="trace-act-dur">{formatDuration(act.durationMs)}</span>
+                      ) : null}
+                      <span className="trace-act-chevron">›</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="trace-card-body">
         {turn.assistantReply ? (
           <div className="trace-assistant-reply" dangerouslySetInnerHTML={{ __html: replyHtml }} />
         ) : (
           <div className="trace-running-placeholder">
             {turn.status === 'running'
-              ? 'Agent 正在推理或执行工具，点击下方「检视链路」可实时查看当前思考步骤…'
+              ? 'Agent 正在推理或执行工具，上方实时显示执行轨迹，点击任意动作可查看详情…'
               : '（本轮无文本答复，可点击下方「检视链路」查看工具执行记录）'}
           </div>
         )}
@@ -575,7 +728,7 @@ function TraceTurnCard({ turn, onOpenInspector }) {
         <button
           type="button"
           className={spikeCount > 0 ? 'trace-inspect-btn trace-inspect-btn-warn' : 'trace-inspect-btn'}
-          onClick={() => onOpenInspector(turn.turnIndex)}
+          onClick={() => onOpenInspector(turn.turnIndex, '')}
           title="弹出工程检查器，查看本轮每步思考正文、工具调用与单步积分/缓存明细"
         >
           <span>
@@ -612,7 +765,7 @@ export function AgentSessionViewer({
   const [userPickedMode, setUserPickedMode] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState('');
   const [maxTurns, setMaxTurns] = useState(40);
-  const [inspectorTurnIndex, setInspectorTurnIndex] = useState(null);
+  const [inspectorTarget, setInspectorTarget] = useState(null); // { turnIndex, stepId } | null
   const [traceState, setTraceState] = useState({
     loading: false,
     available: false,
@@ -632,7 +785,7 @@ export function AgentSessionViewer({
   useEffect(() => {
     setSelectedSessionId('');
     setMaxTurns(40);
-    setInspectorTurnIndex(null);
+    setInspectorTarget(null);
     setUserPickedMode(false);
     setViewMode('trace');
     stickToBottomRef.current = true;
@@ -806,7 +959,7 @@ export function AgentSessionViewer({
               value={selectedSessionId}
               onChange={(e) => {
                 stickToBottomRef.current = true;
-                setInspectorTurnIndex(null);
+                setInspectorTarget(null);
                 setSelectedSessionId(e.target.value);
               }}
               title="默认自动追踪当前工作目录最新活跃会话，也可切换查看历史会话"
@@ -854,18 +1007,19 @@ export function AgentSessionViewer({
                 <TraceTurnCard
                   key={`${traceState.trace.sessionId}-${turn.turnIndex}`}
                   turn={turn}
-                  onOpenInspector={setInspectorTurnIndex}
+                  onOpenInspector={(tIdx, sId = '') => setInspectorTarget({ turnIndex: tIdx, stepId: sId })}
                 />
               ))
             )}
           </div>
 
-          {inspectorTurnIndex !== null ? (
+          {inspectorTarget !== null ? (
             <TraceInspectorModal
               trace={traceState.trace}
-              turnIndex={inspectorTurnIndex}
-              onSelectTurn={setInspectorTurnIndex}
-              onClose={() => setInspectorTurnIndex(null)}
+              turnIndex={inspectorTarget.turnIndex}
+              initialStepId={inspectorTarget.stepId}
+              onSelectTurn={(nextTurnIdx) => setInspectorTarget({ turnIndex: nextTurnIdx, stepId: '' })}
+              onClose={() => setInspectorTarget(null)}
             />
           ) : null}
         </>
