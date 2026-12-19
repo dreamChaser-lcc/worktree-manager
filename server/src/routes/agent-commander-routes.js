@@ -15,6 +15,7 @@ import {
   buildAgentCliListWithAvailability,
   buildAgentCliListWithAvailabilityAsync,
   buildAgentLaunchArgv,
+  detectHerdrTerminalAgentInfo,
   inspectHerdrEnvironmentAsync,
   interruptHerdrTerminal,
   killHerdrTerminal,
@@ -26,8 +27,30 @@ import {
 import { NotFoundError, ValidationError } from '../core/errors.js';
 import { readSessionContextForCwd, readSessionTraceForCwd } from '../core/agent-session-context.js';
 
-// 缓存终端地址 -> cwd，方便每 2.5 秒拉取终端输出时零开销同步读取会话真实上下文 token
+// 缓存终端地址 -> 元信息（cwd / 是否为 Agent 终端 / 屏幕动态识别结果），避免普通 shell 终端错挂 Agent 思考链路
 const terminalCwdCache = new Map();
+const terminalMetaCache = new Map(); // address -> { cwd, tabName, agent, paneApp, turn, labels, isAgentTerminal, agentKind, screenDetectedAgent }
+
+function updateTerminalMetaCache(termItem) {
+  if (!termItem?.address) return;
+  if (termItem.cwd) {
+    terminalCwdCache.set(termItem.address, termItem.cwd);
+  }
+  const prev = terminalMetaCache.get(termItem.address);
+  const info = detectHerdrTerminalAgentInfo(termItem);
+  const isAgentTerminal = Boolean(info.isAgentTerminal || prev?.screenDetectedAgent);
+  terminalMetaCache.set(termItem.address, {
+    cwd: termItem.cwd || prev?.cwd || '',
+    tabName: termItem.tabName || prev?.tabName || '',
+    agent: termItem.agent || prev?.agent || '',
+    paneApp: termItem.paneApp || prev?.paneApp || '',
+    turn: Number(termItem.turn || 0),
+    labels: termItem.labels || prev?.labels || {},
+    isAgentTerminal,
+    agentKind: info.isAgentTerminal ? info.agentKind : prev?.screenDetectedAgent ? prev.agentKind : 'shell',
+    screenDetectedAgent: Boolean(prev?.screenDetectedAgent)
+  });
+}
 
 const routeDirectory = path.dirname(fileURLToPath(import.meta.url));
 const repoRootDirectory = path.resolve(routeDirectory, '../../..');
@@ -216,29 +239,56 @@ function matchTerminalsForRequirement(allTerminals, requirementRecord, workspace
       return false;
     })
     .map((terminalItem) => {
+      updateTerminalMetaCache(terminalItem);
+      const cachedMeta = terminalMetaCache.get(terminalItem.address);
+      const isAgentTerminal = Boolean(terminalItem.isAgentTerminal || cachedMeta?.isAgentTerminal);
+      const agentKind = isAgentTerminal ? (terminalItem.agentKind || cachedMeta?.agentKind || 'agent') : 'shell';
+      if (!isAgentTerminal) {
+        return {
+          ...terminalItem,
+          isAgentTerminal: false,
+          agentKind: 'shell',
+          turn: 0,
+          sessionContext: null,
+          contextWarningLevel: 'normal'
+        };
+      }
       const sessionContext = readSessionContextForCwd(terminalItem.cwd);
       const effectiveTurn = Math.max(
         Number(terminalItem.turn || 0),
         Number(sessionContext?.turns || 0)
       );
-      let contextWarningLevel =
-        effectiveTurn >= TURN_DANGER_THRESHOLD
-          ? 'danger'
-          : effectiveTurn >= TURN_WARNING_THRESHOLD
-            ? 'warning'
-            : 'normal';
-      if (sessionContext?.level === 'danger') {
-        contextWarningLevel = 'danger';
-      } else if (sessionContext?.level === 'warning' && contextWarningLevel === 'normal') {
-        contextWarningLevel = 'warning';
+      const hasPreciseContext =
+        Boolean(sessionContext) &&
+        Number(sessionContext.usedTokens || 0) > 0 &&
+        Number(sessionContext.maxTokens || 0) > 0;
+      let contextWarningLevel = 'normal';
+      if (hasPreciseContext) {
+        contextWarningLevel = sessionContext.level || 'normal';
+      } else {
+        contextWarningLevel =
+          effectiveTurn >= TURN_DANGER_THRESHOLD
+            ? 'danger'
+            : effectiveTurn >= TURN_WARNING_THRESHOLD
+              ? 'warning'
+              : 'normal';
+        if (sessionContext?.level === 'danger') {
+          contextWarningLevel = 'danger';
+        } else if (sessionContext?.level === 'warning' && contextWarningLevel === 'normal') {
+          contextWarningLevel = 'warning';
+        }
       }
       return {
         ...terminalItem,
+        isAgentTerminal: true,
+        agentKind,
         turn: effectiveTurn,
         sessionContext,
         contextWarningLevel
       };
-    });
+    })
+    // Agent 终端始终排在普通命令行终端前面，保证默认选中真正的 Agent 终端
+    .sort((a, b) => Number(Boolean(b.isAgentTerminal)) - Number(Boolean(a.isAgentTerminal)));
 }
 
 /**
@@ -531,9 +581,7 @@ export function registerAgentCommanderRoutes(router) {
     const flowkitTaskList = readAllFlowkitTaskSummaries();
 
     for (const term of environment.terminals || []) {
-      if (term.address && term.cwd) {
-        terminalCwdCache.set(term.address, term.cwd);
-      }
+      updateTerminalMetaCache(term);
     }
 
     const items = activeRequirementList.map((requirementRecord) => {
@@ -546,6 +594,9 @@ export function registerAgentCommanderRoutes(router) {
         matchedFlowkit ? matchedFlowkit.taskId : null
       );
       const maxTurn = terminals.reduce((maxVal, item) => Math.max(maxVal, Number(item.turn || 0)), 0);
+      const hasContextWarning = terminals.some(
+        (term) => term.contextWarningLevel === 'warning' || term.contextWarningLevel === 'danger'
+      );
       return {
         id: requirementRecord.id,
         requirementName: requirementRecord.requirementName || '',
@@ -564,17 +615,18 @@ export function registerAgentCommanderRoutes(router) {
         flowkit: matchedFlowkit,
         terminals,
         maxTurn,
-        needsAttention: Boolean(matchedFlowkit?.gateWaiting) || maxTurn >= TURN_WARNING_THRESHOLD
+        hasContextWarning,
+        needsAttention: Boolean(matchedFlowkit?.gateWaiting) || hasContextWarning
       };
     });
 
-    // 排序：待确认 Gate 最前 → 高轮数预警 → 有活跃终端 → 更新时间倒序
+    // 排序：待确认 Gate 最前 → 真实上下文高占用预警 → 有活跃终端 → 更新时间倒序
     items.sort((firstItem, secondItem) => {
       const firstGate = firstItem.flowkit?.gateWaiting ? 1 : 0;
       const secondGate = secondItem.flowkit?.gateWaiting ? 1 : 0;
       if (firstGate !== secondGate) return secondGate - firstGate;
-      const firstWarn = firstItem.maxTurn >= TURN_WARNING_THRESHOLD ? 1 : 0;
-      const secondWarn = secondItem.maxTurn >= TURN_WARNING_THRESHOLD ? 1 : 0;
+      const firstWarn = firstItem.hasContextWarning ? 1 : 0;
+      const secondWarn = secondItem.hasContextWarning ? 1 : 0;
       if (firstWarn !== secondWarn) return secondWarn - firstWarn;
       const firstLive = firstItem.terminals.length > 0 ? 1 : 0;
       const secondLive = secondItem.terminals.length > 0 ? 1 : 0;
@@ -609,8 +661,7 @@ export function registerAgentCommanderRoutes(router) {
           (item.terminals || []).filter(
             (term) =>
               term.contextWarningLevel === 'warning' ||
-              term.contextWarningLevel === 'danger' ||
-              Number(term.turn || 0) >= TURN_WARNING_THRESHOLD
+              term.contextWarningLevel === 'danger'
           ).length,
         0
       )
@@ -1119,47 +1170,105 @@ export function registerAgentCommanderRoutes(router) {
   });
 
   router.get('/api/agent-commander/terminal/:address/output', async (context) => {
-    const address = context.params.address;
+    const address = String(context.params.address || '').trim();
     const output = readHerdrTerminalOutput(address);
-    const cachedCwd = terminalCwdCache.get(address) || '';
-    const sessionContext = cachedCwd
-      ? readSessionContextForCwd(cachedCwd, { terminalOutput: output })
-      : null;
-    context.body = { address, output, sessionContext };
+    const cachedMeta = terminalMetaCache.get(address) || {};
+    const cachedCwd = cachedMeta.cwd || terminalCwdCache.get(address) || '';
+    const detected = detectHerdrTerminalAgentInfo(cachedMeta, { outputText: output });
+    const isAgentTerminal = Boolean(detected.isAgentTerminal);
+    if (address) {
+      terminalMetaCache.set(address, {
+        ...cachedMeta,
+        cwd: cachedCwd,
+        isAgentTerminal,
+        agentKind: detected.agentKind,
+        screenDetectedAgent: detected.reason === 'screen-signature' ? true : Boolean(cachedMeta.screenDetectedAgent && isAgentTerminal)
+      });
+    }
+    const sessionContext =
+      isAgentTerminal && cachedCwd
+        ? readSessionContextForCwd(cachedCwd, { terminalOutput: output })
+        : null;
+    context.body = {
+      address,
+      output,
+      isAgentTerminal,
+      agentKind: detected.agentKind,
+      sessionContext
+    };
   });
 
   router.get('/api/agent-commander/terminal/:address/trace', async (context) => {
     const address = String(context.params.address || '').trim();
+    let cachedMeta = terminalMetaCache.get(address) || null;
     let targetCwd =
       (typeof context.query.cwd === 'string' && context.query.cwd.trim()) ||
+      cachedMeta?.cwd ||
       terminalCwdCache.get(address) ||
       '';
 
-    if (!targetCwd && address) {
+    if ((!targetCwd || !cachedMeta) && address) {
       try {
         const envSnapshot = await inspectHerdrEnvironmentAsync();
         for (const term of envSnapshot.terminals || []) {
-          if (term.address && term.cwd) {
-            terminalCwdCache.set(term.address, term.cwd);
-          }
+          updateTerminalMetaCache(term);
         }
-        targetCwd = terminalCwdCache.get(address) || '';
+        cachedMeta = terminalMetaCache.get(address) || null;
+        targetCwd = targetCwd || cachedMeta?.cwd || terminalCwdCache.get(address) || '';
       } catch {
         // 容错降级
       }
     }
 
+    // 校验终端是否运行了 Agent：普通 shell / dev server 终端不串台挂载同目录其他终端的思考链路
+    let isAgentTerminal = cachedMeta ? Boolean(cachedMeta.isAgentTerminal) : true;
+    if (cachedMeta && !isAgentTerminal && address) {
+      try {
+        const sampleOutput = readHerdrTerminalOutput(address, 2400);
+        const recheck = detectHerdrTerminalAgentInfo(cachedMeta, { outputText: sampleOutput });
+        if (recheck.isAgentTerminal) {
+          isAgentTerminal = true;
+          terminalMetaCache.set(address, {
+            ...cachedMeta,
+            isAgentTerminal: true,
+            agentKind: recheck.agentKind,
+            screenDetectedAgent: true
+          });
+        }
+      } catch {
+        // 保持非 Agent 判定
+      }
+    }
+
+    const forceTrace = context.query.force === '1' || context.query.force === 'true';
+    if (!isAgentTerminal && !forceTrace) {
+      context.body = {
+        address,
+        cwd: targetCwd,
+        available: false,
+        isAgentTerminal: false,
+        reason: 'not-agent-terminal',
+        trace: null,
+        activeSubagent: null,
+        sessions: [],
+        sessionContext: null
+      };
+      return;
+    }
+
     const sessionId = typeof context.query.sessionId === 'string' ? context.query.sessionId.trim() : '';
+    const subagentId = typeof context.query.subagentId === 'string' ? context.query.subagentId.trim() : '';
     const rawMaxTurns = context.query.maxTurns;
     const maxTurns =
       rawMaxTurns !== undefined && rawMaxTurns !== '' && Number.isFinite(Number(rawMaxTurns))
         ? Math.max(0, Math.min(200, Math.round(Number(rawMaxTurns))))
         : 50;
 
-    const result = readSessionTraceForCwd(targetCwd, { sessionId, maxTurns });
+    const result = readSessionTraceForCwd(targetCwd, { sessionId, subagentId, maxTurns });
     context.body = {
       address,
       cwd: targetCwd,
+      isAgentTerminal: true,
       ...result
     };
   });

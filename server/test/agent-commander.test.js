@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../src/app.js';
+import { detectHerdrTerminalAgentInfo } from '../src/core/herdr-agent-runner.js';
 import { startTestServer } from './helpers/test-server.js';
 
 let tempRootDirectory;
@@ -98,5 +99,31 @@ describe('Agent 指挥台接口', () => {
     expect(body.defaultDependencyStrategy).toBe('install');
     expect(body.defaultStageTag).toBe('待开发');
     expect(Array.isArray(body.knownProjects)).toBe(true);
+  });
+
+  it('detectHerdrTerminalAgentInfo 能准确区分 Agent 终端与普通命令行/dev server 终端', () => {
+    const normalShell = detectHerdrTerminalAgentInfo(
+      { agent: 'powershell.exe', tabName: '2', turn: 0, labels: {}, paneApp: '' },
+      { outputText: '[@vue/compiler-sfc] ready built in 0.85s' }
+    );
+    expect(normalShell.isAgentTerminal).toBe(false);
+    expect(normalShell.agentKind).toBe('shell');
+
+    const namedAgent = detectHerdrTerminalAgentInfo({
+      agent: 'powershell.exe',
+      tabName: '需求开发(codebuddy)',
+      turn: 0,
+      labels: {},
+      paneApp: ''
+    });
+    expect(namedAgent.isAgentTerminal).toBe(true);
+    expect(namedAgent.agentKind).toBe('codebuddy');
+
+    const manuallyLaunchedAgent = detectHerdrTerminalAgentInfo(
+      { agent: 'powershell.exe', tabName: '2', turn: 0, labels: {}, paneApp: '' },
+      { outputText: 'deepseek-v4.1-flash high   bypass permissions on (meta+m to cycle)' }
+    );
+    expect(manuallyLaunchedAgent.isAgentTerminal).toBe(true);
+    expect(manuallyLaunchedAgent.reason).toBe('screen-signature');
   });
 });

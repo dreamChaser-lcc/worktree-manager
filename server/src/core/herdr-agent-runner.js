@@ -308,6 +308,82 @@ async function readHcTerminalListAsync(hcExecutable) {
   }
 }
 
+const KNOWN_AGENT_NAME_PATTERN = /(?:^|[\s(/\\_-])(codebuddy|claude|codex|gemini|opencode)(?:$|[\s)\\/_.-])/i;
+const SHELL_PROCESS_NAME_SET = new Set([
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'pwsh.exe',
+  'cmd',
+  'cmd.exe',
+  'bash',
+  'bash.exe',
+  'sh',
+  'zsh',
+  'fish',
+  'nu',
+  'wsl',
+  'wsl.exe',
+  'windowsterminal.exe',
+  'conhost.exe',
+  'node',
+  'node.exe'
+]);
+const AGENT_TAB_HINT_PATTERN = /(codebuddy|claude|codex|gemini|opencode|需求开发|缺陷修复|需求调整|接力会话|恢复会话|需求管家)/i;
+const AGENT_SCREEN_SIGNATURE_PATTERN = /(bypass permissions on|ctrl\+o to expand|Worked for \d+|CodeBuddy Code|Claude Code|for agents|deepseek-v|glm-5|kimi-k|minimax-m|claude-(?:sonnet|opus|haiku))/i;
+
+/**
+ * 综合 Herdr 元数据（paneApp / agent 进程 / turn / labels / tabName）与可选终端屏幕输出，
+ * 精准判定一个 Herdr 终端是否为 Agent 终端（区分普通命令行 / dev server 终端）。
+ */
+export function detectHerdrTerminalAgentInfo(terminalItem = {}, { outputText = '' } = {}) {
+  const paneApp = String(terminalItem.paneApp || terminalItem.app || '').trim();
+  const procName = path.basename(String(terminalItem.agent || '').trim()).toLowerCase();
+  const labels = terminalItem.labels && typeof terminalItem.labels === 'object' ? terminalItem.labels : {};
+  const tabName = String(terminalItem.tabName || '').trim();
+  const turn = Number(terminalItem.turn || 0);
+
+  if (paneApp) {
+    return { isAgentTerminal: true, agentKind: paneApp.toLowerCase(), reason: 'herdr-app' };
+  }
+  if (procName && !SHELL_PROCESS_NAME_SET.has(procName)) {
+    const match = procName.match(KNOWN_AGENT_NAME_PATTERN);
+    return { isAgentTerminal: true, agentKind: match ? match[1].toLowerCase() : procName, reason: 'process' };
+  }
+  if (turn > 0) {
+    return { isAgentTerminal: true, agentKind: 'agent', reason: 'hc-turn' };
+  }
+  if (labels.cli || labels.requirementId || labels.flowkitTaskId || labels.role) {
+    return {
+      isAgentTerminal: true,
+      agentKind: String(labels.cli || 'agent').toLowerCase(),
+      reason: 'labels'
+    };
+  }
+  if (tabName && AGENT_TAB_HINT_PATTERN.test(tabName)) {
+    const match = tabName.match(KNOWN_AGENT_NAME_PATTERN);
+    return {
+      isAgentTerminal: true,
+      agentKind: match ? match[1].toLowerCase() : 'agent',
+      reason: 'tab-name'
+    };
+  }
+  if (outputText) {
+    const cleanedTail = String(outputText)
+      .slice(-2400)
+      .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '');
+    if (AGENT_SCREEN_SIGNATURE_PATTERN.test(cleanedTail)) {
+      const match = cleanedTail.match(KNOWN_AGENT_NAME_PATTERN);
+      return {
+        isAgentTerminal: true,
+        agentKind: match ? match[1].toLowerCase() : 'agent',
+        reason: 'screen-signature'
+      };
+    }
+  }
+  return { isAgentTerminal: false, agentKind: 'shell', reason: 'shell-only' };
+}
+
 function mergeHerdrEnvironmentSnapshot(herdrAppExecutable, hcExecutable, layout, hcTerminalList) {
   const terminalMetaMap = new Map();
   if (layout && Array.isArray(layout.spaces)) {
@@ -322,7 +398,9 @@ function mergeHerdrEnvironmentSnapshot(herdrAppExecutable, hcExecutable, layout,
             tabId: tabItem.id,
             tabName: tabItem.name || '',
             tabActive: Boolean(tabItem.active),
-            paneId: paneTerm.pane || ''
+            paneId: paneTerm.pane || '',
+            paneApp: paneTerm.app || '',
+            paneStatus: paneTerm.status || ''
           });
         }
       }
@@ -331,7 +409,7 @@ function mergeHerdrEnvironmentSnapshot(herdrAppExecutable, hcExecutable, layout,
 
   const terminals = hcTerminalList.map((hcItem) => {
     const layoutMeta = terminalMetaMap.get(hcItem.address) || {};
-    return {
+    const baseItem = {
       address: hcItem.address,
       agent: hcItem.agent || '',
       cwd: hcItem.cwd || '',
@@ -343,7 +421,15 @@ function mergeHerdrEnvironmentSnapshot(herdrAppExecutable, hcExecutable, layout,
       spaceName: layoutMeta.spaceName || '',
       spaceFolder: layoutMeta.spaceFolder || '',
       tabId: layoutMeta.tabId || null,
-      tabName: layoutMeta.tabName || ''
+      tabName: layoutMeta.tabName || '',
+      paneApp: layoutMeta.paneApp || '',
+      paneStatus: layoutMeta.paneStatus || ''
+    };
+    const agentInfo = detectHerdrTerminalAgentInfo(baseItem);
+    return {
+      ...baseItem,
+      isAgentTerminal: agentInfo.isAgentTerminal,
+      agentKind: agentInfo.agentKind
     };
   });
 

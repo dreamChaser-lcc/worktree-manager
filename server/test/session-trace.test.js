@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseSessionTraceJsonl, computeCacheHitRate, stripAnsiCodes } from '../src/core/session-trace-parser.js';
-import { listSessionFilesForCwd, readSessionTraceForCwd } from '../src/core/agent-session-context.js';
+import {
+  listSessionFilesForCwd,
+  readSessionTraceForCwd,
+  resolveContextWarningLevel
+} from '../src/core/agent-session-context.js';
 
 function toJsonl(records) {
   return records.map((item) => JSON.stringify(item)).join('\n');
@@ -514,11 +518,265 @@ describe('agent-session-context 多会话发现与 Trace 读取', () => {
     expect(oldRes.trace.summary.credit).toBe(0.1);
   });
 
+  it('能自动扫描挂载 subagents/agent-*.jsonl，精确回填行内 subagentRef、计算主/子合并总积分并支持按需拉取子链路', () => {
+    const fakeProjectsRoot = path.join(tempRoot, 'cb-sub-projects');
+    const projDir = path.join(fakeProjectsRoot, 'd-workspace-sub-demo');
+    const subDir = path.join(projDir, 'sess-main-1', 'subagents');
+    fs.mkdirSync(subDir, { recursive: true });
+
+    const mainFile = path.join(projDir, 'sess-main-1.jsonl');
+    const subFile = path.join(subDir, 'agent-sub-001.jsonl');
+
+    fs.writeFileSync(
+      mainFile,
+      toJsonl([
+        { type: 'ai-title', title: '带子 Agent 的需求开发' },
+        {
+          id: 'u1',
+          type: 'message',
+          role: 'user',
+          timestamp: 1700001000000,
+          content: [{ type: 'input_text', text: '帮我调研并出方案' }]
+        },
+        {
+          id: 'fc-repl',
+          type: 'function_call',
+          callId: 'call_repl_sub',
+          name: 'REPL',
+          arguments: JSON.stringify({ description: '派发调研子 Agent' }),
+          timestamp: 1700001001000,
+          providerData: {
+            conversationRequestId: 'req-main-1',
+            messageId: 'msg-main-1',
+            stepSeq: 1,
+            requestModelName: 'DeepSeek-V4.1-Flash',
+            rawUsage: {
+              prompt_tokens: 20000,
+              completion_tokens: 400,
+              total_tokens: 20400,
+              prompt_cache_hit_tokens: 15000,
+              prompt_cache_miss_tokens: 5000,
+              credit: 1.5
+            }
+          }
+        },
+        {
+          type: 'ptc-execution',
+          event: 'tool/call',
+          timestamp: 1700001001200,
+          source: { conversationRequestId: 'req-main-1', modelMessageId: 'msg-main-1' },
+          replOrigin: { containerToolCallId: 'call_repl_sub', sequence: 0, codeMode: 'ptc' },
+          data: {
+            callId: 'call_agent_1',
+            name: 'Agent',
+            requestedAt: 1700001001200,
+            input: {
+              state: 'available',
+              value: {
+                subagent_type: 'flowkit-analyst',
+                description: '深度调研需求代码',
+                prompt: '请调研代码并写入 plan.md'
+              }
+            }
+          }
+        },
+        {
+          type: 'credit-usage',
+          timestamp: 1700001005000,
+          providerData: {
+            source: 'sub_agent',
+            messageId: 'msg-main-1',
+            memberName: 'flowkit-analyst',
+            memberSessionId: 'agent-sub-001',
+            credit: 4.2
+          }
+        },
+        {
+          type: 'ptc-execution',
+          event: 'tool/result',
+          timestamp: 1700001010000,
+          source: { conversationRequestId: 'req-main-1', modelMessageId: 'msg-main-1' },
+          replOrigin: { containerToolCallId: 'call_repl_sub', sequence: 0, codeMode: 'ptc' },
+          data: {
+            callId: 'call_agent_1',
+            name: 'Agent',
+            status: 'succeeded',
+            output: { state: 'available', value: { content: '方案已落盘。\n\n[Agent ID: agent-sub-001]' } }
+          }
+        },
+        {
+          id: 'a1',
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          timestamp: 1700001012000,
+          content: [{ type: 'output_text', text: '已生成技术方案，请确认。' }],
+          providerData: {
+            conversationRequestId: 'req-main-1',
+            messageId: 'msg-main-2',
+            stepSeq: 2,
+            requestModelName: 'DeepSeek-V4.1-Flash',
+            rawUsage: {
+              prompt_tokens: 22000,
+              completion_tokens: 200,
+              total_tokens: 22200,
+              prompt_cache_hit_tokens: 20000,
+              prompt_cache_miss_tokens: 2000,
+              credit: 0.5
+            }
+          }
+        }
+      ]),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      subFile,
+      toJsonl([
+        {
+          id: 'su1',
+          type: 'message',
+          role: 'user',
+          timestamp: 1700001001500,
+          content: [{ type: 'input_text', text: '请调研代码并写入 plan.md' }],
+          providerData: { rootRequestId: 'req-main-1', agent: 'flowkit-analyst' }
+        },
+        {
+          type: 'session-meta',
+          storeId: 'agent-sub-001',
+          timestamp: 1700001001600
+        },
+        {
+          id: 'sr1',
+          type: 'reasoning',
+          timestamp: 1700001002000,
+          providerData: {
+            conversationRequestId: 'sub-req-1',
+            messageId: 'sub-msg-1',
+            stepSeq: 1,
+            requestModelName: 'DeepSeek-V4-Pro',
+            agent: 'flowkit-analyst',
+            isSubAgent: true
+          },
+          rawContent: [{ type: 'reasoning_text', text: '先读取 Goods.vue 分析按钮逻辑。' }]
+        },
+        {
+          id: 'sfc1',
+          type: 'function_call',
+          callId: 'sub_read_goods',
+          name: 'Read',
+          arguments: JSON.stringify({ file_path: 'D:/repo/src/Goods.vue', offset: 1, limit: 80 }),
+          timestamp: 1700001003000,
+          providerData: {
+            conversationRequestId: 'sub-req-1',
+            messageId: 'sub-msg-1',
+            stepSeq: 1,
+            requestModelName: 'DeepSeek-V4-Pro',
+            agent: 'flowkit-analyst',
+            isSubAgent: true,
+            rawUsage: {
+              prompt_tokens: 50000,
+              completion_tokens: 600,
+              total_tokens: 50600,
+              prompt_cache_hit_tokens: 45000,
+              prompt_cache_miss_tokens: 5000,
+              credit: 4.2
+            }
+          }
+        },
+        {
+          id: 'sfr1',
+          type: 'function_call_result',
+          callId: 'sub_read_goods',
+          name: 'Read',
+          status: 'completed',
+          timestamp: 1700001004000,
+          output: { type: 'text', text: '<template>...</template>' }
+        },
+        {
+          id: 'sa1',
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          timestamp: 1700001009000,
+          content: [{ type: 'output_text', text: '已完成调研并落盘 plan.md。' }],
+          providerData: {
+            conversationRequestId: 'sub-req-1',
+            messageId: 'sub-msg-2',
+            stepSeq: 2,
+            requestModelName: 'DeepSeek-V4-Pro',
+            agent: 'flowkit-analyst',
+            isSubAgent: true,
+            rawUsage: {
+              prompt_tokens: 55000,
+              completion_tokens: 500,
+              total_tokens: 55500,
+              prompt_cache_hit_tokens: 50000,
+              prompt_cache_miss_tokens: 5000,
+              credit: 1.8
+            }
+          }
+        }
+      ]),
+      'utf8'
+    );
+
+    const candidateRoots = [{ provider: 'codebuddy', root: fakeProjectsRoot }];
+    const cwd = 'D:\\workspace\\sub-demo';
+
+    const mainRes = readSessionTraceForCwd(cwd, { candidateRoots });
+    expect(mainRes.available).toBe(true);
+    expect(mainRes.trace.subagents).toHaveLength(1);
+    expect(mainRes.trace.subagents[0].subagentId).toBe('agent-sub-001');
+    expect(mainRes.trace.subagents[0].agentName).toBe('flowkit-analyst');
+    expect(mainRes.trace.subagents[0].summary.credit).toBe(6);
+
+    // 合并计费：主 2.0 + 子 6.0 = 8.0
+    expect(mainRes.trace.combinedSummary.main.credit).toBe(2);
+    expect(mainRes.trace.combinedSummary.subagents.credit).toBe(6);
+    expect(mainRes.trace.combinedSummary.total.credit).toBe(8);
+
+    // 主会话 Agent 动作行自动回填 subagentRef
+    const agentAct = mainRes.trace.turns[0].activities.find((a) => a.category === 'agent');
+    expect(agentAct).toBeTruthy();
+    expect(agentAct.subagentId).toBe('agent-sub-001');
+    expect(agentAct.subagentRef.agentName).toBe('flowkit-analyst');
+    expect(agentAct.subagentRef.credit).toBe(6);
+    expect(agentAct.subagentRef.previewActivities.some((p) => p.target === 'Goods.vue')).toBe(true);
+
+    // 按需拉取指定子 Agent 完整链路
+    const subRes = readSessionTraceForCwd(cwd, {
+      sessionId: 'sess-main-1',
+      subagentId: 'agent-sub-001',
+      candidateRoots
+    });
+    expect(subRes.activeSubagent).toBeTruthy();
+    expect(subRes.activeSubagent.agentName).toBe('flowkit-analyst');
+    expect(subRes.activeSubagent.trace.turns).toHaveLength(1);
+    expect(subRes.activeSubagent.trace.turns[0].steps).toHaveLength(2);
+    expect(subRes.activeSubagent.trace.summary.credit).toBe(6);
+  });
+
   it('无对应目录或无 JSONL 文件时平滑返回 available=false', () => {
     const candidateRoots = [{ provider: 'codebuddy', root: path.join(tempRoot, 'empty') }];
     const res = readSessionTraceForCwd('D:\\nonexistent\\repo', { candidateRoots });
     expect(res.available).toBe(false);
     expect(res.trace).toBeNull();
     expect(res.sessions).toEqual([]);
+  });
+
+  it('resolveContextWarningLevel 有真实 token 占比时不因历史轮数多而误报爆红', () => {
+    expect(
+      resolveContextWarningLevel({ usedTokens: 161000, maxTokens: 1000000, percent: 16, turns: 40 })
+    ).toBe('normal');
+    expect(
+      resolveContextWarningLevel({ usedTokens: 650000, maxTokens: 1000000, percent: 65, turns: 40 })
+    ).toBe('warning');
+    expect(
+      resolveContextWarningLevel({ usedTokens: 880000, maxTokens: 1000000, percent: 88, turns: 5 })
+    ).toBe('danger');
+    // 无真实 token 时才回退按轮数估算
+    expect(resolveContextWarningLevel({ usedTokens: 0, maxTokens: 1000000, percent: 0, turns: 26 })).toBe('danger');
+    expect(resolveContextWarningLevel({ usedTokens: 0, maxTokens: 1000000, percent: 0, turns: 16 })).toBe('warning');
   });
 });

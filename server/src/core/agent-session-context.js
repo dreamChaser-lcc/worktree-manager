@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseSessionTraceJsonl } from './session-trace-parser.js';
+import {
+  attachSubagentTracesToMainTrace,
+  parseSessionTraceJsonl
+} from './session-trace-parser.js';
 
 const MODEL_PREF_CACHE_TTL_MS = 30_000;
 const PROJECT_DIR_INDEX_TTL_MS = 15_000;
@@ -349,10 +352,45 @@ function extractUsageFromRecord(record) {
   return { usedTokens, inputTokens, outputTokens, cacheRead, model };
 }
 
-/** 解析单个会话 JSONL（尾部快速提取最新 token + 缓存轮数计数） */
+/**
+ * 统一的上下文告警级别判定：
+ * - 当已有精确的 usedTokens / maxTokens 时，严格以真实上下文占用百分比为准（≥85% 危险、≥60% 警告），
+ *   避免大窗口/压缩后的长轮次会话（如 161K / 1M = 16% · 40 轮）被误判为爆掉；
+ * - 仅在没有真实 token 数据时，才回退按对话轮数估算告警级别。
+ */
+export function resolveContextWarningLevel({ usedTokens = 0, maxTokens = 0, percent = 0, turns = 0 } = {}) {
+  if (usedTokens > 0 && maxTokens > 0) {
+    if (percent >= 85) return 'danger';
+    if (percent >= 60) return 'warning';
+    return 'normal';
+  }
+  if (turns >= 25) return 'danger';
+  if (turns >= 15) return 'warning';
+  return 'normal';
+}
+
+/** 解析单个会话 JSONL（尾部快速提取最新 token + 与思考链路同口径的轮数计数） */
 function parseSessionFileSnapshot(fileMeta) {
+  const cachedTrace = sessionTraceCache.get(fileMeta.filePath);
+  const traceHit =
+    cachedTrace && cachedTrace.mtimeMs === fileMeta.mtimeMs && cachedTrace.size === fileMeta.size
+      ? cachedTrace.trace
+      : null;
+
   const cached = sessionFileParseCache.get(fileMeta.filePath);
   if (cached && cached.mtimeMs === fileMeta.mtimeMs && cached.size === fileMeta.size) {
+    if (traceHit && cached.parsed.turns !== (traceHit.summary?.turns || 0)) {
+      const synced = {
+        ...cached.parsed,
+        turns: traceHit.summary?.turns || cached.parsed.turns
+      };
+      sessionFileParseCache.set(fileMeta.filePath, {
+        mtimeMs: fileMeta.mtimeMs,
+        size: fileMeta.size,
+        parsed: synced
+      });
+      return synced;
+    }
     return cached.parsed;
   }
 
@@ -388,15 +426,48 @@ function parseSessionFileSnapshot(fileMeta) {
       }
     }
 
-    // 2. 轻量正则统计全文件真实对话轮数（小于 16MB 时读全文计数，有 mtime+size 缓存只算一次）
-    if (fileMeta.size <= 16 * 1024 * 1024) {
+    // 2. 与思考链路保持同口径轮数统计：优先复用已缓存的 fullTrace，否则统计真实用户消息数（不再只认新版 turn-metrics）
+    if (traceHit) {
+      userMessageCount = traceHit.summary?.turns || 0;
+    } else if (fileMeta.size <= 16 * 1024 * 1024) {
       const fullContent = fs.readFileSync(fileMeta.filePath, 'utf8');
       const tmMatches = fullContent.match(/"type"\s*:\s*"turn-metrics"/g);
       turnMetricsCount = tmMatches ? tmMatches.length : 0;
-      if (turnMetricsCount === 0) {
-        const userMatches = fullContent.match(/"role"\s*:\s*"user"/g);
-        userMessageCount = userMatches ? userMatches.length : 0;
+      const lines = fullContent.split(/\r?\n/);
+      let realUserTurns = 0;
+      for (const rawLine of lines) {
+        if (!rawLine || !rawLine.includes('"user"')) continue;
+        if (
+          !rawLine.includes('"role":"user"') &&
+          !rawLine.includes('"role": "user"') &&
+          !rawLine.includes('"type":"user"') &&
+          !rawLine.includes('"type": "user"')
+        ) {
+          continue;
+        }
+        try {
+          const rec = JSON.parse(rawLine);
+          if (rec.type === 'message' && rec.role === 'user') {
+            const txt =
+              typeof rec.content === 'string'
+                ? rec.content
+                : Array.isArray(rec.content)
+                  ? rec.content.map((c) => c?.text || c?.content || '').join(' ')
+                  : '';
+            const cleaned = txt.replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, '').trim();
+            if (cleaned && !/^<(?:command-name|command-message|local-command-|task-notification|ide_)/i.test(cleaned)) {
+              realUserTurns += 1;
+            }
+          } else if (rec.type === 'user' && rec.message) {
+            const cList = Array.isArray(rec.message.content) ? rec.message.content : null;
+            const isToolResult = cList && cList.some((b) => b?.type === 'tool_result');
+            if (!isToolResult) realUserTurns += 1;
+          }
+        } catch {
+          // 跳过非法行
+        }
       }
+      userMessageCount = Math.max(turnMetricsCount, realUserTurns);
     }
   } catch {
     // 读取失败静默返回 null
@@ -404,7 +475,7 @@ function parseSessionFileSnapshot(fileMeta) {
 
   const parsed = {
     latestUsage,
-    turns: turnMetricsCount > 0 ? turnMetricsCount : userMessageCount
+    turns: userMessageCount > 0 ? userMessageCount : turnMetricsCount
   };
   sessionFileParseCache.set(fileMeta.filePath, {
     mtimeMs: fileMeta.mtimeMs,
@@ -445,7 +516,7 @@ export function readSessionContextForCwd(cwd, { terminalOutput = '' } = {}) {
       : 0;
 
   const turns = parsed.turns || 0;
-  const level = percent >= 85 || turns >= 25 ? 'danger' : percent >= 60 || turns >= 15 ? 'warning' : 'normal';
+  const level = resolveContextWarningLevel({ usedTokens, maxTokens, percent, turns });
 
   const usedText = formatTokenCount(usedTokens);
   const maxText = formatTokenCount(maxTokens);
@@ -470,21 +541,82 @@ export function readSessionContextForCwd(cwd, { terminalOutput = '' } = {}) {
   };
 }
 
+/** 扫描并带缓存解析指定主会话目录下的 subagents/agent-*.jsonl 子 Agent 轨迹 */
+function readSubagentTracesForSession(sessionFilePath, sessionId, provider) {
+  if (!sessionFilePath || !sessionId) return [];
+  const subagentsDir = path.join(path.dirname(sessionFilePath), sessionId, 'subagents');
+  let dirEntries;
+  try {
+    if (!fs.existsSync(subagentsDir)) return [];
+    dirEntries = fs.readdirSync(subagentsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const results = [];
+  for (const entry of dirEntries) {
+    if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+    const filePath = path.join(subagentsDir, entry.name);
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+    if (stat.size <= 0 || stat.size > MAX_TRACE_FILE_BYTES) continue;
+
+    const subagentId = entry.name.replace(/\.jsonl$/i, '');
+    let parsedTrace = null;
+    const cached = sessionTraceCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      parsedTrace = cached.trace;
+    } else {
+      try {
+        const content = fs.readFileSync(filePath, 'utf8');
+        parsedTrace = parseSessionTraceJsonl(content, {
+          provider,
+          sessionId: subagentId
+        });
+        sessionTraceCache.set(filePath, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          trace: parsedTrace
+        });
+      } catch {
+        continue;
+      }
+    }
+
+    if (parsedTrace) {
+      results.push({
+        subagentId: parsedTrace.storeId || subagentId,
+        fileName: entry.name,
+        filePath,
+        size: stat.size,
+        updatedAt: new Date(stat.mtimeMs).toISOString(),
+        trace: parsedTrace
+      });
+    }
+  }
+  return results;
+}
+
 /**
  * 读取指定工作目录（或指定 sessionId）的完整结构化思考链路与三层消耗统计。
  * 带 mtime + size 进程级缓存，每 2.5 秒轮询时若文件未变则零 I/O 命中缓存。
+ * 支持自动扫描挂载同会话下的 subagents/agent-*.jsonl，并在传入 subagentId 时按需返回该子 Agent 完整链路。
  */
 export function readSessionTraceForCwd(
   cwd,
-  { sessionId = '', maxTurns = 50, terminalOutput = '', candidateRoots } = {}
+  { sessionId = '', subagentId = '', maxTurns = 50, terminalOutput = '', candidateRoots } = {}
 ) {
   if (!cwd) {
-    return { available: false, reason: 'missing-cwd', trace: null, sessions: [], sessionContext: null };
+    return { available: false, reason: 'missing-cwd', trace: null, activeSubagent: null, sessions: [], sessionContext: null };
   }
 
   const sessionList = listSessionFilesForCwd(cwd, { candidateRoots, limit: 20 });
   if (sessionList.length === 0) {
-    return { available: false, reason: 'no-session-file', trace: null, sessions: [], sessionContext: null };
+    return { available: false, reason: 'no-session-file', trace: null, activeSubagent: null, sessions: [], sessionContext: null };
   }
 
   const requestedId = String(sessionId || '').trim();
@@ -506,6 +638,7 @@ export function readSessionTraceForCwd(
       available: false,
       reason: 'file-too-large',
       trace: null,
+      activeSubagent: null,
       sessions: sessionsPublic,
       sessionContext: readSessionContextForCwd(cwd, { terminalOutput })
     };
@@ -532,30 +665,39 @@ export function readSessionTraceForCwd(
         available: false,
         reason: 'read-failed',
         trace: null,
+        activeSubagent: null,
         sessions: sessionsPublic,
         sessionContext: null
       };
     }
   }
 
+  // 扫描并挂载该主会话下的所有子 Agent 轨迹（均走 mtime+size 缓存，零重复解析）
+  const subagentEntries = readSubagentTracesForSession(
+    targetMeta.filePath,
+    targetMeta.sessionId,
+    targetMeta.provider
+  );
+  const enrichedTrace = attachSubagentTracesToMainTrace(fullTrace, subagentEntries);
+
   const modelMeta = loadCodeBuddyModelMeta();
   const cwdKey = normalizePathCompareKey(cwd);
   const terminalModel = extractModelNameFromTerminalOutput(terminalOutput);
   const model =
-    fullTrace.modelId ||
-    fullTrace.model ||
+    enrichedTrace.modelId ||
+    enrichedTrace.model ||
     terminalModel ||
     modelMeta.workspaceModelMap.get(cwdKey) ||
     modelMeta.globalDefaultModel ||
     '';
   const maxTokens = resolveModelContextWindow(model, modelMeta.modelWindowMap);
-  const usedTokens = fullTrace.summary?.latestContextTokens || 0;
+  const usedTokens = enrichedTrace.summary?.latestContextTokens || 0;
   const percent =
     usedTokens > 0 && maxTokens > 0
       ? Math.min(100, Math.max(1, Math.round((usedTokens / maxTokens) * 100)))
       : 0;
-  const turnsCount = fullTrace.summary?.turns || 0;
-  const level = percent >= 85 || turnsCount >= 25 ? 'danger' : percent >= 60 || turnsCount >= 15 ? 'warning' : 'normal';
+  const turnsCount = enrichedTrace.summary?.turns || 0;
+  const level = resolveContextWarningLevel({ usedTokens, maxTokens, percent, turns: turnsCount });
   const usedText = formatTokenCount(usedTokens);
   const maxText = formatTokenCount(maxTokens);
   const turnSuffix = turnsCount > 0 ? ` · ${turnsCount} 轮` : '';
@@ -579,11 +721,51 @@ export function readSessionTraceForCwd(
   };
 
   const limitNum = Number(maxTurns);
-  const allTurns = fullTrace.turns || [];
+  const allTurns = enrichedTrace.turns || [];
   const slicedTurns =
     Number.isFinite(limitNum) && limitNum > 0 && allTurns.length > limitNum
       ? allTurns.slice(-limitNum)
       : allTurns;
+
+  // 若前端请求查看指定子 Agent 完整链路，按需返回 activeSubagent
+  const requestedSubId = String(subagentId || '').trim();
+  let activeSubagent = null;
+  if (requestedSubId) {
+    const matchedEntry = subagentEntries.find((item) => item.subagentId === requestedSubId);
+    const matchedBrief = (enrichedTrace.subagents || []).find((item) => item.subagentId === requestedSubId);
+    if (matchedEntry && matchedEntry.trace) {
+      const subTurnsAll = matchedEntry.trace.turns || [];
+      const subTurnsSliced =
+        Number.isFinite(limitNum) && limitNum > 0 && subTurnsAll.length > limitNum
+          ? subTurnsAll.slice(-limitNum)
+          : subTurnsAll;
+      const subModel = matchedEntry.trace.modelId || matchedEntry.trace.model || '';
+      const subMaxTokens = resolveModelContextWindow(subModel, modelMeta.modelWindowMap);
+      const subUsedTokens = matchedEntry.trace.summary?.latestContextTokens || 0;
+      const subPercent =
+        subUsedTokens > 0 && subMaxTokens > 0
+          ? Math.min(100, Math.max(1, Math.round((subUsedTokens / subMaxTokens) * 100)))
+          : 0;
+      activeSubagent = {
+        subagentId: matchedEntry.subagentId,
+        agentName: matchedBrief?.agentName || matchedEntry.trace.agentName || 'subagent',
+        description: matchedBrief?.description || '',
+        status: matchedBrief?.status || 'completed',
+        updatedAt: matchedEntry.updatedAt,
+        trace: {
+          ...matchedEntry.trace,
+          title: matchedBrief?.description || matchedEntry.trace.agentName || matchedEntry.subagentId,
+          model: matchedEntry.trace.model || subModel,
+          modelId: matchedEntry.trace.modelId || subModel,
+          maxTokens: subMaxTokens,
+          contextPercent: subPercent,
+          totalTurns: subTurnsAll.length,
+          omittedTurns: subTurnsAll.length - subTurnsSliced.length,
+          turns: subTurnsSliced
+        }
+      };
+    }
+  }
 
   return {
     available: true,
@@ -593,11 +775,12 @@ export function readSessionTraceForCwd(
     fileSize: targetMeta.size,
     sessions: sessionsPublic,
     sessionContext,
+    activeSubagent,
     trace: {
-      ...fullTrace,
-      title: normalizeCompactTitle(fullTrace.title || targetMeta.title, 80),
-      model: fullTrace.model || model,
-      modelId: fullTrace.modelId || model,
+      ...enrichedTrace,
+      title: normalizeCompactTitle(enrichedTrace.title || targetMeta.title, 80),
+      model: enrichedTrace.model || model,
+      modelId: enrichedTrace.modelId || model,
       maxTokens,
       contextPercent: percent,
       contextLevel: level,
