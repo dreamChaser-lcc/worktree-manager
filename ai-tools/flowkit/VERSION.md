@@ -1,5 +1,31 @@
 # 版本记录
 
+## 0.5.6
+
+2026-12-18。
+
+- **开发/微调完停在 P3 等确认，改为按确认统一静态审查（大幅减少重复 Review 积分消耗与等待）**：
+  - 无论是 P3 首次开发完成，还是开发后用户提出多轮代码调整、组件重构或细节微调改完，主 Agent 一律停在 `P3-implement` 先汇报改动文件清单与即时诊断结果，**严禁未经确认自动派发 `flowkit-reviewer`**；
+  - 用户可先反复看效果、连续多轮让原班 `flowkit-implementer`（`resume`）调整满意后，再确认进入 P4 一次性统一做静态审查（同时保留「跳过审查直接进入测试/收尾」快捷项）；
+  - 仅在 P4 统一审查自身查出阻断项并交原 `implementer` 修复后，自动 `resume` 原 `reviewer` 做一次增量复审闭环。
+
+## 0.5.5
+
+2026-12-18。
+
+- **同会话子 Agent 单角色单实例强制复用铁律**：
+  - 在 `references/cross-cutting.md` 新增 §6 全局铁律，并同步覆盖 `phases.md`、`flowkit`、`fk-next` 与 `bug-fix.md`：同一主会话内，`flowkit-analyst`、`flowkit-implementer`、`flowkit-reviewer`、`flowkit-tester` 四角色默认各只新建 1 个实例；
+  - 后续任何 G1 讨论、需求微调、代码重构、阻断项返工、多轮复审或复测，必须传 `resume: "<该角色已有的 Agent ID>"` 复用原实例续聊，杜绝重复新开同角色子 Agent 导致上下文断裂与重复读仓库（仅旧实例报错/爆窗、用户明确要求新开、或切换新主会话时例外）。
+
+## 0.5.4
+
+2026-12-18。
+
+- **主会话上下文瘦身 + 子 Agent `resume` 续聊（大幅降低 G1 讨论阶段 Token / 积分消耗）**：
+  - 保留四角色子 Agent 原有分工不变，开放 `flowkit-analyst` 对任务目录文档（仅限 `<任务目录>/plan.md`、`apidoc.md`、`knowledge-draft.md`，严禁修改业务代码）的直接读写权限，调研完直接落盘并仅向主 Agent 返回 25~45 行精简要点摘要 + `[Agent ID]`，不再把几十 KB 方案全文塞爆主会话；
+  - 明确主会话轻量化铁律：P0/P1 主 Agent 禁止批量看大量需求/设计截图或深度翻阅业务源码，也禁止拿到 `analyst` 摘要后重复翻代码二次核对；
+  - 新增 G1 讨论与局部返工的 **`Agent({ resume })` 原班续聊约定**：用户在 G1 追问源码细节或调整方案时（以及配合 `worktree-manager` 平台思考链路「与它对话」定向发送的 `[定向续聊子 Agent]` 指令），主 Agent 直接 `resume` 原 `flowkit-analyst` 续聊解答并局部 `Edit` 更新 `plan.md`，避免主会话重读源码和整篇重写。
+
 ## 0.5.3
 
 2026-12-16。

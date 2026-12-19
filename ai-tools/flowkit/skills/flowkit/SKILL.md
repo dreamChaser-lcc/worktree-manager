@@ -34,8 +34,8 @@ description: 前端需求开发工作流，适用于按规范流程完成需求�
 | `P1-research` 需求分析与调研 | **开场必确认项目画像**（有画像确认是否沿用，无画像当场起草确认建立）；逐轮澄清疑问（答完不重复复述）；派 `flowkit-analyst` 深度调研 | `input.md` 澄清结论、项目画像 |
 | `P2-plan` 技术方案 | 基于调研产出扎实完整的**技术方案 `plan.md`**（不在此阶段捆绑写测试用例和 `self-test.json`） | `plan.md` |
 | **G1** | 用户确认技术方案 `plan.md` 后才允许写代码 | — |
-| `P3-implement` 开发 | 派 `flowkit-implementer` 按确认的技术方案实现代码并即时诊断 | 代码改动 |
-| `P4-selfcheck` 静态审查 | 派 `flowkit-reviewer` 只读静态审查，阻断问题修至清零；完成后提供**测试三选一**（①直接跳 P6 收尾 ②派 `flowkit-tester` 仅生成用例与自测卡片 ③派 `flowkit-tester` 含浏览器实测） | `verification.md` |
+| `P3-implement` 开发 | 派 `flowkit-implementer` 实现代码并跑即时诊断；**每次开发/调整完先停在 P3 汇报改动，绝不自动跑 `flowkit-reviewer`**（用户可连续多轮微调，确认后再统一审查，也支持跳过审查直达测试/收尾） | 代码改动 |
+| `P4-selfcheck` 统一静态审查 | 用户确认后进入：派 `flowkit-reviewer` 一次性统一只读静态审查（查出阻断项交原 `implementer` 修复并自动增量复审闭环）；完成后提供**测试三选一**（①直接跳 P6 收尾 ②派 `flowkit-tester` 仅生成用例与自测卡片 ③派 `flowkit-tester` 含浏览器实测） | `verification.md` |
 | `P5-verify` 测试与验收（按需） | 选 ② 或 ③ 时进入：由独立 **`flowkit-tester`** 子 agent 生成用例、补全 `self-test.json` 及按需跑浏览器实测 | `测试用例与自测结果.md`、`self-test.json` |
 | **G2** | 选 ① 时随跳过确认置位；选 ②/③ 时用户确认测试与验收结果后置位 | — |
 | `P6-wrapup` 沉淀收尾 | `knowledge-draft.md` 候选合并为一张编号清单**打包一次确认**入库，推进至 `done` | `knowledge/` |
@@ -53,12 +53,12 @@ description: 前端需求开发工作流，适用于按规范流程完成需求�
   - `references/verification.md` & `references/self-test.md`：**仅供独立测试角色 `flowkit-tester` 与 `/fk-test` 读取**（P0~P4 主流程不读）；
   - `references/bug-fix.md`：**仅供 `/fk-fix` 缺陷修复读取**。
 
-## 4. 四角色分工（保护主会话上下文）
+## 4. 四角色分工（主会话瘦身 + 同会话单角色单实例强制复用）
 
-常规需求（无论单项目还是多项目）默认通过子 agent 隔离重度上下文；仅单文件几行配置/文案的微型改动可由主 agent 直做（同样必写 `plan.md` 经 G1 确认）：
-- **`flowkit-analyst`**（只读调研）：翻源码 / Figma / 接口，起草完整技术方案草稿；
-- **`flowkit-implementer`**（开发实现）：按 G1 确认的 `plan.md` 写代码与修阻断项；
-- **`flowkit-reviewer`**（只读审查）：P4 独立静态 Code Review；
+常规需求（无论单项目还是多项目）默认通过子 agent 隔离重度上下文；主 agent 严禁在 P0/P1 批量看大图或深度翻源码，仅做轻量编排与用户沟通；仅单文件几行配置/文案的微型改动可由主 agent 直做（同样必写 `plan.md` 经 G1 确认）：
+- **`flowkit-analyst`**（调研与方案落盘）：在独立上下文中翻源码 / 需求截图 / Figma / 接口，**直接落盘 `<任务目录>/plan.md`（及按需 `apidoc.md`、`knowledge-draft.md`）** 并仅回传精简要点摘要与 `[Agent ID]`，严禁修改业务代码；
+- **`flowkit-implementer`**（开发实现）：按 G1 确认的 `plan.md` 写代码、调整重构与修阻断项；
+- **`flowkit-reviewer`**（只读审查）：P4 独立静态 Code Review 与增量复审；
 - **`flowkit-tester`**（独立测试验收）：代码完成后按用户选择单独启动，负责生成《测试用例与自测结果.md》、维护 `self-test.json` 及可选浏览器实测，绝不改业务代码。
 
-派发子 agent 时在 prompt 中写清：插件目录绝对路径、任务目录绝对路径、涉及项目名称与 worktree 路径、知识库路径、本次职责与禁止事项。
+**单角色单实例复用铁律**：同一次主会话内，上述四个角色**每个角色默认只新建 1 个实例**！后续再次需要同一角色（G1 讨论/改方案、代码重构、阻断项返工、多轮复审、复测）时，**必须传入 `resume: "<该角色已有的 Agent ID>"` 复用原实例**，严禁重复新开导致上下文断裂（仅旧实例 `resume` 报错/爆窗、用户要求新开、或换了新主会话时例外）。派发子 agent 时在 prompt 中写清：插件目录绝对路径、任务目录绝对路径、涉及项目名称与 worktree 路径、知识库路径、本次职责与禁止事项；收到 `[定向续聊子 Agent: ... | Agent ID: agent-xxx]` 或 `[本会话已有子 Agent 映射 ...]` 时必须严格按该 ID 传 `resume`。

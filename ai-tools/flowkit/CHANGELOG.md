@@ -2,6 +2,33 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.6 - 2026-12-18
+
+### 变更
+
+- **`references/phases.md`、`references/cross-cutting.md`、`skills/flowkit/SKILL.md`、`skills/fk-next/SKILL.md`**：
+  - 移除 P3 开发/调整完成后自动推进 P4 并启动 `flowkit-reviewer` 的行为；改为每次代码改动完成后一律停在 `P3-implement` 汇报改动与诊断结果，提供「① 确认进入 P4 统一静态审查（推荐）/ ② 跳过静态审查直达测试或收尾 / 继续提调整意见」三路选择；
+  - 明确仅在 P4 统一审查自身查出阻断项修复后才自动 `resume` 原 `flowkit-reviewer` 增量复审闭环；若 P4 后用户主动提出新代码调整，先退回 P3 修改完仍停下汇报不自动抢跑审查。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
+## 0.5.5 - 2026-12-18
+
+### 变更
+
+- **`references/cross-cutting.md`**：新增 §6「同会话子 Agent 单实例复用铁律」，明确同一主会话内四个角色默认各只开 1 个实例，后续调用同角色必须传 `resume` 复用并界定仅有的三种新建例外（报错/爆窗、用户显式要求、跨主会话）。
+- **`references/phases.md`、`skills/flowkit/SKILL.md`、`skills/fk-next/SKILL.md`、`references/bug-fix.md`**：将开发调整重构、P4 多轮复审、阻断项返工与复测统一升级为强制传 `resume` 复用原实例，原生响应平台自动附带的 `[本会话已有子 Agent 映射 ...]` 提示。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
+## 0.5.4 - 2026-12-18
+
+### 变更
+
+- **`agents/flowkit-analyst.md`**：工具白名单增加 `Write, Edit, ViewImage`（写权限严格限定在 `<任务目录>` 下的 `plan.md`、`apidoc.md`、`knowledge-draft.md`，严禁修改业务仓库文件）；调研完成后直接落盘方案文档，仅向主 Agent 回传 25~45 行精简要点摘要与待确认项；新增被主 Agent `resume` 唤醒续聊时的答疑与局部 `Edit` 修订规范。
+- **`references/phases.md`、`skills/fk-start/SKILL.md`、`skills/flowkit/SKILL.md`**：
+  - 新增主会话轻量化铁律（P0/P1 不批量 `ViewImage` / 不深度翻业务源码，拿到 `analyst` 摘要后不重复核对源码）；
+  - 确立 G1 讨论与局部返工的 `Agent({ resume: "<agentId>" })` 续聊约定，并原生响应平台发出的 `[定向续聊子 Agent: ... | Agent ID: agent-xxx]` 零重读透传指令。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
 ## 0.5.3 - 2026-12-16
 
 ### 新增

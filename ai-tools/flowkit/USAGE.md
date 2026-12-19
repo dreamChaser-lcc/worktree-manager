@@ -170,23 +170,37 @@ node ai-tools/install.mjs --deploy-flowkit-only
 sequenceDiagram
     actor U as 你
     participant M as 主 Agent
-    participant A as flowkit-analyst (只读调研)
+    participant A as flowkit-analyst (调研与写方案)
     participant I as flowkit-implementer (写代码)
     participant R as flowkit-reviewer (只读审查)
     participant T as flowkit-tester (独立测试验收)
 
     U->>M: /fk-start 给出需求
-    M->>M: P0 建任务 + 关联快照 + 写 input.md
+    M->>M: P0 建任务 + 关联快照 + 轻写 input.md（不看大图/不翻源码）
     M->>U: P1 展示/起草项目画像请确认 + 首轮需求澄清
     U->>M: 确认画像 & 回答澄清问题
-    M->>A: 派发深度源码/接口/Figma 调研
-    A-->>M: 返回完整技术方案草稿（不含测试用例）
-    M->>U: P2 写入 plan.md，发起 G1 技术方案确认
+    M->>A: 派发深度看图/源码/接口/Figma 调研
+    A-->>M: 直接落盘 plan.md（及按需 apidoc.md），仅返回精简摘要 + Agent ID
+    M->>U: P2 基于摘要发起 G1 技术方案确认
+    opt G1 多轮追问或修改方案
+        U->>M: 追问源码细节或调整方案（支持平台定向对话）
+        M->>A: Agent({ resume }) 唤醒原班 analyst 零重读续聊并局部 Edit plan.md
+        A-->>M: 返回精简答复与修改点
+        M->>U: 简明转述结论
+    end
     U->>M: 确认方案（G1）
     M->>I: P3 按已确认的 plan.md 实现代码
     I-->>M: 代码完成 + 诊断无错
-    M->>R: P4 独立静态 Code Review
-    R-->>M: 审查报告（阻断项交 implementer 修至清零，写 verification.md）
+    M->>U: 停在 P3 汇报改动文件与诊断结果（不自动跑 reviewer）
+    opt 继续提多轮代码调整/重构
+        U->>M: 提出微调/重构意见
+        M->>I: Agent({ resume }) 复用原 implementer 修改
+        I-->>M: 修改完成 + 诊断无错
+        M->>U: 再次停在 P3 汇报（仍不自动跑 reviewer）
+    end
+    U->>M: 确认代码满意，开始统一静态审查（或选跳过审查）
+    M->>R: P4 一次性统一静态 Code Review
+    R-->>M: 审查报告（若查出阻断项交原 implementer 修复并自动增量复审闭环，写 verification.md）
     M->>U: 汇报改动与静态审查结果，提供「测试三选一」
     alt 选 ① 直接收尾
         U->>M: ① 跳过测试生成
@@ -205,8 +219,8 @@ sequenceDiagram
 | **P0 登记输入** | 给需求说明、Figma/接口文档、测试限制 | 建任务抄快照（唯一匹配直接推进），原样记录输入与安全约定 | `input.md` |
 | **P1 画像确认与调研** | **确认项目画像**（沿用已有画像或确认新起草画像）+ 回答需求澄清 | 开场读 `knowledge/` 确认项目画像；澄清模糊点（答完不重复复述）；派 `flowkit-analyst` 深度查代码；若涉及接口变更同步按需生成精简增量版 `apidoc.md` | `input.md` 澄清结论、`knowledge/profiles/`、`apidoc.md`（按需） |
 | **P2 技术方案** | 审阅完整技术方案，确认（G1）或提修改意见 | 产出扎实完整的**技术方案 `plan.md`**（目标范围、调研结论、文件级改动设计、影响面与风险） | `plan.md` |
-| **P3 代码开发** | 等待实现完成 | 派 `flowkit-implementer` 严格按确认方案写代码并跑诊断 | 业务代码改动 |
-| **P4 静态审查与分叉** | 在**测试三选一**中拍板下一步（①直接收尾 / ②仅生成文档与自测卡 / ③含浏览器实测） | 派 `flowkit-reviewer` 独立盲审，阻断问题修至清零并写入 `verification.md` | `verification.md` |
+| **P3 代码开发** | 审阅代码/本地看效果，可连续提多轮调整，满意后确认进 P4 统一审查（或选跳过审查） | 派 `flowkit-implementer` 按方案实现并跑诊断；**每次开发/调整完先停在 P3 汇报，不自动跑 reviewer** | 业务代码改动 |
+| **P4 统一静态审查与分叉** | 确认进入审查；通过后在**测试三选一**中拍板下一步（①直接收尾 / ②仅生成文档与自测卡 / ③含浏览器实测） | 派 `flowkit-reviewer` 一次性统一盲审，阻断项交原 `implementer` 修复并自动增量复审闭环后写入 `verification.md` | `verification.md` |
 | **P5 测试与验收（按需）** | 选 ②/③ 时查看用例与结果，确认（G2）或要求返工 | 派独立 `flowkit-tester` 生成用例、补全 `self-test.json` 自测卡片，按需开 Playwright / ego 实测留图 | `测试用例与自测结果.md`、`self-test.json`、`assets/` |
 | **P6 经验沉淀** | 对打包合并的一张候选清单**一次确认**（如“全部入库”或“仅 1、3 入库”） | 将你确认的条目写入共享 `knowledge/` 并更新 `INDEX.md`，任务置为 `done` | `knowledge/` |
 
@@ -214,6 +228,7 @@ sequenceDiagram
 
 - **统一提问格式**：所有提问均采用 `❓ QN - 标题` + `➡️ 推荐答案`（回复“是/确认”即采纳推荐项），单次会话编号连续。
 - **浏览器硬边界**：`ego` 与 `Playwright MCP` 仅在 P1 看在线原型/文档时开放；**P1 之后所有阶段及 `/fk-fix` 全程默认禁止擅自开浏览器**，只有你在三选一中明确选了 ③（或同意现场抓包）才会启动。
+- **主会话瘦身与同会话单角色单实例强制复用**：主 Agent 仅做轻量编排（严禁在 P0/P1 批量看大量需求图片或深度翻源码）；`flowkit-analyst` 调研完毕后直接落盘 `<任务目录>/plan.md`（及按需 `apidoc.md`）并只回精简摘要 + `[Agent ID]`。同一次主会话内，四角色（`analyst` / `implementer` / `reviewer` / `tester`）默认**每个角色只新建 1 个实例**，后续 G1 讨论、开发调整重构、P4 返工、多轮复审或复测一律强制传 `Agent({ resume })` 复用原班实例（配合平台自动附带的角色映射提示，老会话也能直接衔接上下文、命中缓存）。
 - **敏感凭据保护**：测试账号的密码、Token、Cookie **绝不静默写文件**；仅在你明确同意后才写入 `self-test.json`（平台默认掩码展示、支持一键复制）或项目画像。
 
 ---

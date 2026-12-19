@@ -224,7 +224,7 @@ function deployFlowkitPlugin() {
   }
 
   // 整体覆盖副本，避免升级时残留旧文件
-  rmSync(flowkitRuntimeDirectory, { recursive: true, force: true });
+  rmSync(flowkitRuntimeDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
   cpSync(flowkitPluginSourceDirectory, flowkitRuntimeDirectory, { recursive: true });
   console.log(`✓ 完整副本 → ${flowkitRuntimeDirectory}`);
 
@@ -237,7 +237,7 @@ function deployFlowkitPlugin() {
       continue;
     }
     // 先删旧目录再复制，避免覆盖时残留旧文件
-    rmSync(targetDirectory, { recursive: true, force: true });
+    rmSync(targetDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
     cpSync(sourceDirectory, targetDirectory, { recursive: true });
     writeMarkdownWithResolvedRoot(
       path.join(sourceDirectory, 'SKILL.md'),

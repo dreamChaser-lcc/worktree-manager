@@ -17,6 +17,11 @@ description: flowkit 命令：把任务推进到下一阶段。当用户输入 /
   - 向用户展示完整技术方案 `plan.md` 要点（范围、核心设计、改动文件、影响面与风险），用统一提问格式请用户确认（G1 只确认技术方案，不含测试用例）；
   - 用户明确确认后运行 `node <脚本> gate <任务ID> g1 --confirm` → `node <脚本> advance <任务ID>` 进入 `P3-implement`；
   - 用户有修改意见则更新 `plan.md` 重新确认。
+- **处于 `P3-implement`（开发/调整已完成，待确认是否进入 P4 统一审查）**：
+  - 每次开发或代码调整完成都停在 P3 汇报改动文件与诊断结果，**绝不擅自启动 `flowkit-reviewer`**；
+  - 用户确认开始统一审查：运行 `node <脚本> advance <任务ID>` 进入 `P4-selfcheck`，派 `flowkit-reviewer` 统一静态审查（查出阻断项修复后自动增量复审闭环）；
+  - 用户选择跳过静态审查：直接进入测试三选一（直接收尾则 `gate g2 --confirm` → `advance --to P6-wrapup`；运行 `flowkit-tester` 则 `advance --to P5-verify`）；
+  - 用户继续提代码调整意见：留在 `P3-implement`，传 `resume` 唤醒原 `flowkit-implementer` 修改，改完再次停在 P3 汇报。
 - **处于 `P4-selfcheck`（静态审查已完成，待选择是否运行测试角色）**：
   - 确保代码审查阻断问题已清零并写入 `verification.md`；
   - 用统一提问格式向用户提供**测试三选一**：
@@ -26,7 +31,7 @@ description: flowkit 命令：把任务推进到下一阶段。当用户输入 /
 - **处于 `P5-verify`（测试角色已执行完，待确认 G2）**：
   - 逐条列出所有待验证用例、未通过用例与遗留问题，用统一提问格式请用户确认是否接受；
   - 用户接受后运行 `node <脚本> gate <任务ID> g2 --confirm` → `node <脚本> advance <任务ID>` 进入 `P6-wrapup`；
-  - 用户要求返工修复代码时运行 `node <脚本> advance <任务ID> --to P3-implement`（脚本会自动作废后续 Gate）。
+  - 用户要求返工修复代码时运行 `node <脚本> advance <任务ID> --to P3-implement`（脚本会自动作废后续 Gate），**返工派发 `flowkit-implementer` / 复审 `flowkit-reviewer` / 复测 `flowkit-tester` 均须遵守 `references/cross-cutting.md` §6，传 `resume` 复用同会话内已有的同角色子 agent 实例，严禁重复新开**。
 
 ## 3. 常规阶段推进
 
