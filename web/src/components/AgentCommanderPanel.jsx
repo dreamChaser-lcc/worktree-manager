@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   dispatchAgentTask,
   fetchAgentCommanderOverview,
@@ -145,6 +145,39 @@ function parseTerminalContextUsage(outputText, turnCount, sessionContext) {
   };
 }
 
+/** 汇总当前主会话内每个角色最新 1 个子 Agent 实例（供自动 resume 复用提醒） */
+function buildLatestSubagentPerRole(subagents) {
+  if (!Array.isArray(subagents) || subagents.length === 0) return [];
+  const byRole = new Map();
+  for (const sa of subagents) {
+    if (!sa?.subagentId) continue;
+    const role = String(sa.agentName || 'subagent').trim();
+    byRole.set(role, { agentName: role, subagentId: sa.subagentId });
+  }
+  return Array.from(byRole.values());
+}
+
+/** 在主会话普通指令末尾附带极简角色复用映射（让老会话与长会话也不再重复新开同角色子 Agent） */
+function appendSubagentReuseHint(rawText, latestRoleList) {
+  const text = String(rawText || '').trim();
+  if (!text || !Array.isArray(latestRoleList) || latestRoleList.length === 0) return text;
+  const mappingText = latestRoleList.map((item) => `${item.agentName}=${item.subagentId}`).join(', ');
+  return `${text}\n\n[本会话已有子 Agent 映射（如需调用同角色请务必传 resume 复用原实例，严禁重复新开）：${mappingText}]`;
+}
+
+/** 封装定向向指定子 Agent 续聊的轻量路由提示词（指示主 Agent 零重读直接 Agent({ resume }) 透传） */
+function formatSubagentDirectedPrompt(rawText, targetSubagent) {
+  const text = String(rawText || '').trim();
+  if (!text || !targetSubagent?.subagentId) return text;
+  const roleLabel = targetSubagent.agentName ? `@${targetSubagent.agentName}` : '子 Agent';
+  return [
+    `[定向续聊子 Agent: ${roleLabel} | Agent ID: ${targetSubagent.subagentId}]`,
+    `请不要在主会话中自行重读业务源码或重写方案文件，请直接调用 Agent 工具并传入 resume: "${targetSubagent.subagentId}"，将下方用户消息原样转交给该子 Agent 续聊处理，并在收到后简明转述结论：`,
+    '',
+    text
+  ].join('\n');
+}
+
 const DISPATCH_ACTION_META = {
   start: { title: '🚀 启动需求开发（/fk-start）', placeholder: '可选：补充需求文档链接、原型或首轮注意事项...' },
   fix: { title: '🐛 派发 Bug 修复（/fk-fix）', placeholder: '粘贴 TAPD 缺陷链接或简要描述缺陷现象...' },
@@ -178,10 +211,49 @@ export function AgentCommanderPanel({
   const [selectedTerminalAddress, setSelectedTerminalAddress] = useState('');
   const [terminalOutput, setTerminalOutput] = useState('');
   const [liveSessionContext, setLiveSessionContext] = useState(null);
+  const [liveTerminalIsAgent, setLiveTerminalIsAgent] = useState(null); // null = 跟随 overview 元信息，boolean = /output 实时探测覆写
+  const activeTerminalAddressRef = useRef('');
   const [autoRefreshTerminal, setAutoRefreshTerminal] = useState(true);
   const [terminalRefreshNonce, setTerminalRefreshNonce] = useState(0);
+  const [chatFullscreen, setChatFullscreen] = useState(false);
+  const [stewardChatFullscreen, setStewardChatFullscreen] = useState(false);
   const [quickSendText, setQuickSendText] = useState('');
+  const [targetSubagent, setTargetSubagent] = useState(null); // { subagentId, agentName, description } | null
+  const [sessionSubagents, setSessionSubagents] = useState([]);
+  const [autoReuseSubagents, setAutoReuseSubagents] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem('wtm.autoReuseSubagents');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [stewardTargetSubagent, setStewardTargetSubagent] = useState(null);
+  const [stewardSessionSubagents, setStewardSessionSubagents] = useState([]);
+  const quickSendInputRef = useRef(null);
+  const stewardInputRef = useRef(null);
   const [manualLinkFlowkitId, setManualLinkFlowkitId] = useState('');
+
+  const latestSubagentsByRole = useMemo(
+    () => buildLatestSubagentPerRole(sessionSubagents),
+    [sessionSubagents]
+  );
+  const latestStewardSubagentsByRole = useMemo(
+    () => buildLatestSubagentPerRole(stewardSessionSubagents),
+    [stewardSessionSubagents]
+  );
+
+  function toggleAutoReuseSubagents() {
+    setAutoReuseSubagents((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('wtm.autoReuseSubagents', String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
   const [createFormModalOpen, setCreateFormModalOpen] = useState(false);
 
   // 派发弹窗状态
@@ -395,6 +467,13 @@ export function AgentCommanderPanel({
     [selectedItem, selectedTerminalAddress]
   );
 
+  const activeTerminalIsAgent =
+    liveTerminalIsAgent !== null
+      ? Boolean(liveTerminalIsAgent)
+      : activeTerminal
+        ? activeTerminal.isAgentTerminal !== false
+        : true;
+
   const activeStewardTerminal = useMemo(
     () =>
       (overview?.stewardTerminals || []).find((t) => t.address === stewardActiveTerminalAddress) ||
@@ -406,19 +485,26 @@ export function AgentCommanderPanel({
     if (!address) {
       setTerminalOutput('');
       setLiveSessionContext(null);
+      setLiveTerminalIsAgent(null);
       return;
     }
     const runner = async () => {
       try {
         const res = await fetchHerdrTerminalOutput(address);
+        // 防止快速切换终端 Tab 时，旧终端晚返回的异步响应串台覆写新终端
+        if (activeTerminalAddressRef.current !== address) return;
         setTerminalOutput((prev) => {
           const next = res.output || '';
           return prev === next ? prev : next;
         });
+        if (typeof res.isAgentTerminal === 'boolean') {
+          setLiveTerminalIsAgent(res.isAgentTerminal);
+        }
         if (res.sessionContext !== undefined) {
-          setLiveSessionContext(res.sessionContext || null);
+          setLiveSessionContext(res.isAgentTerminal === false ? null : res.sessionContext || null);
         }
       } catch (err) {
+        if (activeTerminalAddressRef.current !== address) return;
         if (!silent) toast.error(`读取终端输出失败：${err.message}`);
       }
     };
@@ -430,13 +516,17 @@ export function AgentCommanderPanel({
   }
 
   useEffect(() => {
-    const addr = activeTerminal?.address;
+    const addr = activeTerminal?.address || '';
+    activeTerminalAddressRef.current = addr;
     if (!addr) {
       setTerminalOutput('');
       setLiveSessionContext(null);
+      setLiveTerminalIsAgent(null);
       return undefined;
     }
-    setLiveSessionContext(activeTerminal?.sessionContext || null);
+    setTerminalOutput('');
+    setLiveTerminalIsAgent(activeTerminal.isAgentTerminal !== false);
+    setLiveSessionContext(activeTerminal.isAgentTerminal === false ? null : activeTerminal?.sessionContext || null);
     loadTerminalOutput(addr);
     if (!autoRefreshTerminal) return undefined;
     const pollTimer = window.setInterval(() => {
@@ -447,14 +537,14 @@ export function AgentCommanderPanel({
 
   const contextUsage = useMemo(
     () =>
-      activeTerminal
+      activeTerminal && activeTerminalIsAgent
         ? parseTerminalContextUsage(
             terminalOutput,
             activeTerminal.turn,
             liveSessionContext || activeTerminal.sessionContext
           )
         : null,
-    [terminalOutput, activeTerminal, liveSessionContext]
+    [terminalOutput, activeTerminal, activeTerminalIsAgent, liveSessionContext]
   );
 
   function openDispatch(action) {
@@ -622,13 +712,19 @@ export function AgentCommanderPanel({
     });
   }
 
-  async function handleStewardChatSend(textToSend) {
+  async function handleStewardChatSend(textToSend, { bypassSubagent = false } = {}) {
     const text = String(textToSend || '').trim();
     if (!stewardActiveTerminalAddress || !text) return;
+    let payload = text;
+    if (!bypassSubagent && stewardTargetSubagent?.subagentId) {
+      payload = formatSubagentDirectedPrompt(text, stewardTargetSubagent);
+    } else if (autoReuseSubagents && latestStewardSubagentsByRole.length > 0) {
+      payload = appendSubagentReuseHint(text, latestStewardSubagentsByRole);
+    }
     setStewardErrorMsg('');
     await pending.run('steward-send', async () => {
       try {
-        await sendHerdrTerminalMessage(stewardActiveTerminalAddress, text);
+        await sendHerdrTerminalMessage(stewardActiveTerminalAddress, payload);
         setStewardChatInput('');
         window.setTimeout(async () => {
           setStewardRefreshNonce((v) => v + 1);
@@ -718,15 +814,26 @@ export function AgentCommanderPanel({
     });
   }
 
-  async function handleQuickSend(textToSend) {
+  async function handleQuickSend(textToSend, { bypassSubagent = false } = {}) {
     if (!activeTerminal?.address || !String(textToSend || '').trim()) return;
+    const directed = activeTerminalIsAgent && !bypassSubagent && targetSubagent?.subagentId;
+    let payload = textToSend;
+    if (directed) {
+      payload = formatSubagentDirectedPrompt(textToSend, targetSubagent);
+    } else if (activeTerminalIsAgent && autoReuseSubagents && latestSubagentsByRole.length > 0) {
+      payload = appendSubagentReuseHint(textToSend, latestSubagentsByRole);
+    }
     setActionError('');
     setNoticeText('');
     await pending.run('commander-send', async () => {
       try {
-        await sendHerdrTerminalMessage(activeTerminal.address, textToSend);
+        await sendHerdrTerminalMessage(activeTerminal.address, payload);
         setQuickSendText('');
-        setNoticeText(`已发送到终端 ${activeTerminal.address}`);
+        setNoticeText(
+          directed
+            ? `已向终端 ${activeTerminal.address} 发送定向续聊指令（@${targetSubagent.agentName}）`
+            : `已发送到终端 ${activeTerminal.address}`
+        );
         window.setTimeout(() => {
           setTerminalRefreshNonce((v) => v + 1);
           loadTerminalOutput(activeTerminal.address);
@@ -1170,30 +1277,82 @@ export function AgentCommanderPanel({
               </div>
 
               <div className="agent-pane-body steward-page-chat-body">
-                {stewardActiveTerminalAddress ? (
-                  <AgentSessionViewer
-                    terminalAddress={stewardActiveTerminalAddress}
-                    terminalCwd={activeStewardTerminal?.cwd || ''}
-                    terminalOutput={stewardTerminalOutput}
-                    autoRefresh={workspaceMode === 'steward'}
-                    refreshNonce={stewardRefreshNonce}
-                    emptyRawPlaceholder="（正在等待需求管家输出，每 2.5 秒自动刷新…）"
-                    extraClassName="steward-page-output"
+                {stewardChatFullscreen ? (
+                  <div
+                    className="agent-chat-fullscreen-backdrop"
+                    onClick={() => setStewardChatFullscreen(false)}
                   />
-                ) : (
-                  <pre className="agent-term-output steward-page-output">
-                    在左侧勾选涉及项目、填入需求说明后点击「🚀 拉起需求管家并开始对话」，这里会全高实时显示管家的对话输出，你可以直接回复确认分支或项目。
-                  </pre>
-                )}
+                ) : null}
+                <div
+                  className={
+                    stewardChatFullscreen
+                      ? 'agent-chat-stage agent-chat-stage-fullscreen'
+                      : 'agent-chat-stage'
+                  }
+                >
+                  {stewardChatFullscreen ? (
+                    <div className="agent-chat-fullscreen-bar">
+                      <span className="agent-chat-fullscreen-title">
+                        🤖 需求管家{stewardActiveTerminalAddress ? ` · 终端 ${stewardActiveTerminalAddress}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        className="button-ghost agent-chat-fullscreen-close"
+                        onClick={() => setStewardChatFullscreen(false)}
+                        title="退出全屏（Esc）"
+                      >
+                        ✕ 退出全屏 (Esc)
+                      </button>
+                    </div>
+                  ) : null}
+                  {stewardActiveTerminalAddress ? (
+                    <AgentSessionViewer
+                      terminalAddress={stewardActiveTerminalAddress}
+                      terminalCwd={activeStewardTerminal?.cwd || ''}
+                      terminalOutput={stewardTerminalOutput}
+                      isFullscreen={stewardChatFullscreen}
+                      onToggleFullscreen={setStewardChatFullscreen}
+                      autoRefresh={workspaceMode === 'steward'}
+                      refreshNonce={stewardRefreshNonce}
+                      onTargetSubagentChange={setStewardTargetSubagent}
+                      onSubagentsUpdate={setStewardSessionSubagents}
+                      onRequestFocusComposer={() => stewardInputRef.current?.focus()}
+                      emptyRawPlaceholder="（正在等待需求管家输出，每 2.5 秒自动刷新…）"
+                      extraClassName="steward-page-output"
+                    />
+                  ) : (
+                    <pre className="agent-term-output steward-page-output">
+                      在左侧勾选涉及项目、填入需求说明后点击「🚀 拉起需求管家并开始对话」，这里会全高实时显示管家的对话输出，你可以直接回复确认分支或项目。
+                    </pre>
+                  )}
 
-                <div className="agent-composer">
+                  <div className="agent-composer">
+                  {stewardTargetSubagent ? (
+                    <div className="agent-composer-target-bar">
+                      <span className="agent-composer-target-label">
+                        定向续聊 <strong>@{stewardTargetSubagent.agentName}</strong>
+                        <code>{stewardTargetSubagent.subagentId.slice(0, 14)}</code>
+                        <span className="agent-composer-target-hint">· 将自动 resume 该子 Agent 续聊</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="agent-composer-target-clear"
+                        onClick={() => setStewardTargetSubagent(null)}
+                      >
+                        切回主 Agent ×
+                      </button>
+                    </div>
+                  ) : null}
                   <textarea
+                    ref={stewardInputRef}
                     rows={2}
                     className="agent-composer-input"
                     placeholder={
-                      stewardActiveTerminalAddress
-                        ? '直接回复需求管家（例如确认分支名、补充项目…）'
-                        : '请先在左侧拉起需求管家'
+                      !stewardActiveTerminalAddress
+                        ? '请先在左侧拉起需求管家'
+                        : stewardTargetSubagent
+                          ? `直接向 @${stewardTargetSubagent.agentName} 追问或提出修改意见（自动 resume 续聊）…`
+                          : '直接回复需求管家（例如确认分支名、补充项目…）'
                     }
                     disabled={!stewardActiveTerminalAddress}
                     value={stewardChatInput}
@@ -1209,7 +1368,7 @@ export function AgentCommanderPanel({
                           <button
                             type="button"
                             className="agent-quick-chip"
-                            onClick={() => handleStewardChatSend('是，确认')}
+                            onClick={() => handleStewardChatSend('是，确认', { bypassSubagent: true })}
                             disabled={pending.isPending('steward-send')}
                           >
                             ✅ 是，确认
@@ -1217,7 +1376,7 @@ export function AgentCommanderPanel({
                           <button
                             type="button"
                             className="agent-quick-chip"
-                            onClick={() => handleStewardChatSend('继续')}
+                            onClick={() => handleStewardChatSend('继续', { bypassSubagent: true })}
                             disabled={pending.isPending('steward-send')}
                           >
                             继续
@@ -1255,6 +1414,7 @@ export function AgentCommanderPanel({
                       </button>
                     </div>
                   </div>
+                </div>
                 </div>
               </div>
             </div>
@@ -1354,9 +1514,9 @@ export function AgentCommanderPanel({
                         {item.terminals.length > 0 ? (
                           <span
                             className={
-                              item.maxTurn >= 25
+                              item.terminals.some((t) => t.contextWarningLevel === 'danger')
                                 ? 'agent-badge agent-badge-danger'
-                                : item.maxTurn >= 15
+                                : item.terminals.some((t) => t.contextWarningLevel === 'warning')
                                   ? 'agent-badge agent-badge-warning'
                                   : 'agent-badge agent-badge-success'
                             }
@@ -1572,22 +1732,44 @@ export function AgentCommanderPanel({
 
                   {selectedItem.terminals.length > 0 ? (
                     <>
-                      <div className="agent-term-tabs">
-                        {selectedItem.terminals.map((term) => (
-                          <button
-                            key={term.address}
-                            type="button"
-                            className={
-                              activeTerminal?.address === term.address
-                                ? 'button-ghost agent-term-tab agent-term-tab-active'
-                                : 'button-ghost agent-term-tab'
-                            }
-                            onClick={() => setSelectedTerminalAddress(term.address)}
-                          >
-                            <span className="agent-dot agent-dot-live" />
-                            {term.tabName || term.address} ({term.turn} 轮)
-                          </button>
-                        ))}
+                      <div className="agent-term-tabs" role="tablist" aria-label="该需求下的 Herdr 终端窗口">
+                        {selectedItem.terminals.map((term) => {
+                          const isAgent = term.isAgentTerminal !== false;
+                          const isActive = activeTerminal?.address === term.address;
+                          return (
+                            <button
+                              key={term.address}
+                              type="button"
+                              role="tab"
+                              aria-selected={isActive}
+                              className={
+                                isActive
+                                  ? 'agent-term-tab agent-term-tab-active'
+                                  : isAgent
+                                    ? 'agent-term-tab'
+                                    : 'agent-term-tab agent-term-tab-shell'
+                              }
+                              onClick={() => setSelectedTerminalAddress(term.address)}
+                              title={
+                                isAgent
+                                  ? `Agent 终端 ${term.address} · ${term.tabName || term.address}（${term.turn} 轮）`
+                                  : `普通命令行终端 ${term.address} · ${term.tabName || term.address}（未检测到 Agent，显示原始窗口）`
+                              }
+                            >
+                              {isAgent ? (
+                                <span className="agent-dot agent-dot-live" />
+                              ) : (
+                                <span className="agent-term-shell-glyph">&gt;_</span>
+                              )}
+                              <span className="agent-term-tab-title">{term.tabName || term.address}</span>
+                              {isAgent ? (
+                                <span className="agent-term-tab-badge">{term.turn} 轮</span>
+                              ) : (
+                                <span className="agent-term-tab-badge agent-term-tab-badge-shell">普通终端</span>
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
 
                       {activeTerminal ? (
@@ -1597,27 +1779,33 @@ export function AgentCommanderPanel({
                               <span className="agent-pane-sub">
                                 终端 <code>{activeTerminal.address}</code>
                               </span>
-                              {contextUsage ? (
-                                <span className="agent-ctx-meter" title={contextUsage.label}>
-                                  <span
-                                    className={
-                                      contextUsage.level === 'danger'
-                                        ? 'agent-ctx-text agent-ctx-text-danger'
-                                        : contextUsage.level === 'warning'
-                                          ? 'agent-ctx-text agent-ctx-text-warning'
-                                          : 'agent-ctx-text'
-                                    }
-                                  >
-                                    {contextUsage.label}
-                                  </span>
-                                  <span className="agent-ctx-track">
+                              {activeTerminalIsAgent ? (
+                                contextUsage ? (
+                                  <span className="agent-ctx-meter" title={contextUsage.label}>
                                     <span
-                                      className={`agent-ctx-fill agent-ctx-fill-${contextUsage.level}`}
-                                      style={{ width: `${Math.max(4, contextUsage.percent)}%` }}
-                                    />
+                                      className={
+                                        contextUsage.level === 'danger'
+                                          ? 'agent-ctx-text agent-ctx-text-danger'
+                                          : contextUsage.level === 'warning'
+                                            ? 'agent-ctx-text agent-ctx-text-warning'
+                                            : 'agent-ctx-text'
+                                      }
+                                    >
+                                      {contextUsage.label}
+                                    </span>
+                                    <span className="agent-ctx-track">
+                                      <span
+                                        className={`agent-ctx-fill agent-ctx-fill-${contextUsage.level}`}
+                                        style={{ width: `${Math.max(4, contextUsage.percent)}%` }}
+                                      />
+                                    </span>
                                   </span>
+                                ) : null
+                              ) : (
+                                <span className="agent-term-shell-hint">
+                                  普通命令行终端（如 dev server / shell）
                                 </span>
-                              ) : null}
+                              )}
                             </div>
                             <div className="agent-pane-actions">
                               <button
@@ -1639,18 +1827,20 @@ export function AgentCommanderPanel({
                               >
                                 手动刷新
                               </button>
-                              <button
-                                type="button"
-                                className={
-                                  activeTerminal.contextWarningLevel !== 'normal' ||
-                                  (contextUsage && contextUsage.level !== 'normal')
-                                    ? 'button-primary'
-                                    : 'button-secondary'
-                                }
-                                onClick={() => openDispatch('handoff')}
-                              >
-                                ♻️ 换新会话接力
-                              </button>
+                              {activeTerminalIsAgent ? (
+                                <button
+                                  type="button"
+                                  className={
+                                    activeTerminal.contextWarningLevel !== 'normal' ||
+                                    (contextUsage && contextUsage.level !== 'normal')
+                                      ? 'button-primary'
+                                      : 'button-secondary'
+                                  }
+                                  onClick={() => openDispatch('handoff')}
+                                >
+                                  ♻️ 换新会话接力
+                                </button>
+                              ) : null}
                               <button
                                 type="button"
                                 className="button-ghost"
@@ -1661,20 +1851,97 @@ export function AgentCommanderPanel({
                             </div>
                           </div>
 
-                          <AgentSessionViewer
-                            terminalAddress={activeTerminal.address}
-                            terminalCwd={activeTerminal.cwd || ''}
-                            terminalOutput={terminalOutput}
-                            autoRefresh={autoRefreshTerminal}
-                            refreshNonce={terminalRefreshNonce}
-                            onSessionContextUpdate={setLiveSessionContext}
-                          />
+                          {chatFullscreen ? (
+                            <div
+                              className="agent-chat-fullscreen-backdrop"
+                              onClick={() => setChatFullscreen(false)}
+                            />
+                          ) : null}
+                          <div
+                            className={
+                              chatFullscreen
+                                ? 'agent-chat-stage agent-chat-stage-fullscreen'
+                                : 'agent-chat-stage'
+                            }
+                          >
+                            {chatFullscreen ? (
+                              <div className="agent-chat-fullscreen-bar">
+                                <span className="agent-chat-fullscreen-title">
+                                  {selectedItem.requirementName}
+                                  {' · '}
+                                  <code>{activeTerminal.tabName || activeTerminal.address}</code>
+                                  {contextUsage ? (
+                                    <span className="agent-chat-fullscreen-ctx">{contextUsage.label}</span>
+                                  ) : null}
+                                </span>
+                                <div className="agent-chat-fullscreen-actions">
+                                  <button
+                                    type="button"
+                                    className="button-ghost agent-chat-fullscreen-close"
+                                    onClick={() => {
+                                      setTerminalRefreshNonce((v) => v + 1);
+                                      loadTerminalOutput(activeTerminal.address);
+                                    }}
+                                  >
+                                    刷新
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="button-ghost agent-chat-fullscreen-close"
+                                    onClick={() => setChatFullscreen(false)}
+                                    title="退出全屏（Esc）"
+                                  >
+                                    ✕ 退出全屏 (Esc)
+                                  </button>
+                                </div>
+                              </div>
+                            ) : null}
 
-                          <div className="agent-composer">
+                            <AgentSessionViewer
+                              terminalAddress={activeTerminal.address}
+                              terminalCwd={activeTerminal.cwd || ''}
+                              terminalOutput={terminalOutput}
+                              isAgentTerminal={activeTerminalIsAgent}
+                              isFullscreen={chatFullscreen}
+                              onToggleFullscreen={setChatFullscreen}
+                              autoRefresh={autoRefreshTerminal}
+                              refreshNonce={terminalRefreshNonce}
+                              onSessionContextUpdate={setLiveSessionContext}
+                              onTargetSubagentChange={setTargetSubagent}
+                              onSubagentsUpdate={setSessionSubagents}
+                              onRequestFocusComposer={() => quickSendInputRef.current?.focus()}
+                            />
+
+                            <div className="agent-composer">
+                            {activeTerminalIsAgent && targetSubagent ? (
+                              <div className="agent-composer-target-bar">
+                                <span className="agent-composer-target-label">
+                                  定向续聊 <strong>@{targetSubagent.agentName}</strong>
+                                  <code>{targetSubagent.subagentId.slice(0, 14)}</code>
+                                  <span className="agent-composer-target-hint">
+                                    · 自动 resume 原班子 Agent 续聊，避免主会话重读源码
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="agent-composer-target-clear"
+                                  onClick={() => setTargetSubagent(null)}
+                                >
+                                  切回主 Agent ×
+                                </button>
+                              </div>
+                            ) : null}
                             <textarea
+                              ref={quickSendInputRef}
                               rows={2}
                               className="agent-composer-input"
-                              placeholder="向当前 Herdr 终端发送回复或指令…"
+                              placeholder={
+                                !activeTerminalIsAgent
+                                  ? `向普通终端 ${activeTerminal.address} 发送命令（如 npm run dev、git status…）`
+                                  : targetSubagent
+                                    ? `直接向 @${targetSubagent.agentName} 追问或提出方案/代码调整意见（自动 resume 续聊）…`
+                                    : '向当前 Herdr 终端发送回复或指令…'
+                              }
                               value={quickSendText}
                               onChange={(e) => setQuickSendText(e.target.value)}
                               onKeyDown={(e) =>
@@ -1683,14 +1950,35 @@ export function AgentCommanderPanel({
                             />
                             <div className="agent-composer-bar">
                               <div className="agent-composer-left">
-                                {selectedItem.flowkit?.gateWaiting ? (
+                                {activeTerminalIsAgent && selectedItem.flowkit?.gateWaiting ? (
                                   <button
                                     type="button"
                                     className="agent-quick-chip agent-quick-chip-primary"
-                                    onClick={() => handleQuickSend('是，确认')}
+                                    onClick={() => handleQuickSend('是，确认', { bypassSubagent: true })}
                                     disabled={pending.isPending('commander-send')}
+                                    title="直接发送给主 Agent 完成当前 Gate 确认并推进下一阶段"
                                   >
                                     ✅ 是，确认（{selectedItem.flowkit.gateLabel}）
+                                  </button>
+                                ) : null}
+                                {activeTerminalIsAgent && !targetSubagent && latestSubagentsByRole.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    className={
+                                      autoReuseSubagents
+                                        ? 'agent-quick-chip agent-quick-chip-reuse-on'
+                                        : 'agent-quick-chip'
+                                    }
+                                    onClick={toggleAutoReuseSubagents}
+                                    title={
+                                      autoReuseSubagents
+                                        ? `已开启：发给主会话的指令会自动附带本会话已有角色 ID，提醒主 Agent 传 resume 复用不再重开（点击关闭）\n${latestSubagentsByRole.map((r) => `@${r.agentName} → ${r.subagentId}`).join('\n')}`
+                                        : '已关闭：发给主会话时不附带子 Agent 复用映射提示（点击开启）'
+                                    }
+                                  >
+                                    {autoReuseSubagents
+                                      ? `🔁 自动复用子 Agent (${latestSubagentsByRole.length})`
+                                      : '自动复用子 Agent: 关'}
                                   </button>
                                 ) : null}
                                 <span className="agent-composer-hint">Enter 发送 · Ctrl+Enter 换行</span>
@@ -1715,6 +2003,7 @@ export function AgentCommanderPanel({
                                 </button>
                               </div>
                             </div>
+                          </div>
                           </div>
                         </>
                       ) : null}

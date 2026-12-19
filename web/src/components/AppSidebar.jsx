@@ -143,7 +143,23 @@ export function AppSidebar({
 
   return (
     <aside className={collapsed ? 'app-sidebar app-sidebar-collapsed' : 'app-sidebar'}>
-      <div className="app-sidebar-brand">
+      <div
+        className={collapsed ? 'app-sidebar-brand app-sidebar-brand-clickable' : 'app-sidebar-brand'}
+        onClick={collapsed ? onToggleCollapse : undefined}
+        title={collapsed ? '点击展开侧栏' : undefined}
+        role={collapsed ? 'button' : undefined}
+        tabIndex={collapsed ? 0 : undefined}
+        onKeyDown={
+          collapsed
+            ? (e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onToggleCollapse();
+                }
+              }
+            : undefined
+        }
+      >
         <img
           src="/favicon.svg?v=2"
           alt=""
@@ -286,6 +302,7 @@ export function AppSidebar({
               ? 'app-sidebar-status app-sidebar-status-online'
               : 'app-sidebar-status app-sidebar-status-offline'
           }
+          title={serverReady ? '服务已连接' : '服务未连接'}
         >
           <span className="app-sidebar-status-dot" aria-hidden="true" />
           <span className="app-sidebar-text">{serverReady ? '服务已连接' : '服务未连接'}</span>
@@ -322,7 +339,29 @@ export function AppSidebar({
             title={collapsed ? '展开侧栏' : '收起侧栏'}
             aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
           >
-            {collapsed ? '»' : '«'}
+            <svg
+              viewBox="0 0 16 16"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              {collapsed ? (
+                <>
+                  <path d="M4.5 4l3.5 4-3.5 4" />
+                  <path d="M9 4l3.5 4-3.5 4" />
+                </>
+              ) : (
+                <>
+                  <path d="M11.5 4L8 8l3.5 4" />
+                  <path d="M7 4L3.5 8 7 12" />
+                </>
+              )}
+            </svg>
           </button>
         </div>
       </div>

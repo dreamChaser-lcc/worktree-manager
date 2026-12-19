@@ -279,10 +279,11 @@ export function fetchHerdrTerminalOutput(address) {
   return getJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/output`);
 }
 
-/** Agent 指挥台：读取终端对应会话的结构化思考链路与三层消耗统计（JSONL） */
-export function fetchHerdrTerminalTrace(address, { sessionId, cwd, maxTurns } = {}) {
+/** Agent 指挥台：读取终端对应会话的结构化思考链路与三层消耗统计（JSONL，支持按需加载指定子 Agent 完整链路） */
+export function fetchHerdrTerminalTrace(address, { sessionId, subagentId, cwd, maxTurns } = {}) {
   const params = new URLSearchParams();
   if (sessionId) params.set('sessionId', sessionId);
+  if (subagentId) params.set('subagentId', subagentId);
   if (cwd) params.set('cwd', cwd);
   if (maxTurns !== undefined && maxTurns !== null) params.set('maxTurns', String(maxTurns));
   const queryStr = params.toString();
