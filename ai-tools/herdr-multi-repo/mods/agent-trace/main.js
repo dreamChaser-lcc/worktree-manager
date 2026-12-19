@@ -110,7 +110,7 @@ function alphaBg(hex, suffix = "22") {
 }
 
 function categoryColor(t, category) {
-  if (category === "read") return t.accent;
+  if (category === "read" || category === "agent") return t.accent;
   if (category === "edit" || category === "write") return t.ansi2 || t.done || t.accent;
   if (category === "run") return t.ansi3 || t.blocked || t.accent;
   if (category === "search") return t.ansi6 || t.accent;
@@ -126,6 +126,7 @@ export default class AgentTrace extends View {
       this.modal = true;
       this.trace = p.trace;
       this.turnIndex = p.turnIndex;
+      this.modalTitlePrefix = p.modalTitlePrefix || "";
       this.onlySpike = false;
       this.promptExpanded = false;
       this.replExpanded = false;
@@ -140,6 +141,7 @@ export default class AgentTrace extends View {
     this.cwd = "";
     this.remoteOn = null;
     this.selectedSessionId = "";
+    this.activeSubagentId = "";
     this.showSessionPicker = false;
     this.newestFirst = true;
     this.autoRefresh = true;
@@ -150,6 +152,7 @@ export default class AgentTrace extends View {
     this.reason = "";
     this.sessions = [];
     this.trace = null;
+    this.activeSubagent = null;
     this.lastUpdatedAt = "";
     this.maxTurns = 40;
     this.expandedActTurns = new Map(); // turnIndex -> boolean 手动覆写展开态
@@ -162,6 +165,8 @@ export default class AgentTrace extends View {
       const locChanged = loc.cwd !== this.cwd || loc.on !== this.remoteOn;
       if (locChanged) {
         this.selectedSessionId = "";
+        this.activeSubagentId = "";
+        this.activeSubagent = null;
         this.showSessionPicker = false;
         this.syncLocationAndLoad(tickCx, { force: true });
       } else if (this.autoRefresh) {
@@ -213,7 +218,13 @@ export default class AgentTrace extends View {
 
     try {
       const scriptPath = `${normPath(appHome())}/mods/agent-trace/trace-cli.mjs`;
-      const args = [scriptPath, loc.cwd, this.selectedSessionId || "", String(this.maxTurns)];
+      const args = [
+        scriptPath,
+        loc.cwd,
+        this.selectedSessionId || "",
+        String(this.maxTurns),
+        this.activeSubagentId || ""
+      ];
       const res = await exec("node", args, { timeout: 12000 });
       if (res.code !== 0) {
         this.error = (res.stderr || res.stdout || "解析脚本执行失败").trim().slice(0, 240);
@@ -224,8 +235,19 @@ export default class AgentTrace extends View {
         this.available = Boolean(parsed.available && parsed.trace);
         this.reason = parsed.reason || "";
         this.sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
-        if (force || parsed.updatedAt !== this.lastUpdatedAt || !this.trace || this.selectedSessionId) {
+        const hasSubList = Array.isArray(parsed.trace?.subagents) ? parsed.trace.subagents : [];
+        if (this.activeSubagentId && !hasSubList.some((s) => s.subagentId === this.activeSubagentId)) {
+          this.activeSubagentId = "";
+        }
+        if (
+          force ||
+          parsed.updatedAt !== this.lastUpdatedAt ||
+          !this.trace ||
+          this.selectedSessionId ||
+          this.activeSubagentId
+        ) {
           this.trace = parsed.trace || null;
+          this.activeSubagent = parsed.activeSubagent || null;
           this.lastUpdatedAt = parsed.updatedAt || "";
         }
       }
@@ -238,8 +260,19 @@ export default class AgentTrace extends View {
     }
   }
 
+  selectSubagentView(subagentId, cx) {
+    const nextId = String(subagentId || "").trim();
+    if (this.activeSubagentId === nextId) return;
+    this.activeSubagentId = nextId;
+    this.activeSubagent = null;
+    this.expandedActTurns = new Map();
+    this.syncLocationAndLoad(cx, { force: true });
+  }
+
   openInspectorModal(turnIndex, initialStepId = "") {
-    if (!this.trace) return;
+    const viewingSub = Boolean(this.activeSubagentId && this.activeSubagent?.trace);
+    const targetTrace = viewingSub ? this.activeSubagent.trace : this.trace;
+    if (!targetTrace) return;
     openOverlay({
       mod: "agent-trace",
       kind: "dialog",
@@ -247,9 +280,10 @@ export default class AgentTrace extends View {
       height: 740,
       props: {
         modal: true,
-        trace: this.trace,
+        trace: targetTrace,
         turnIndex,
-        initialStepId
+        initialStepId,
+        modalTitlePrefix: viewingSub ? `子 Agent @${this.activeSubagent.agentName}` : ""
       }
     });
   }
@@ -357,7 +391,16 @@ export default class AgentTrace extends View {
               .flex_1()
               .min_w(0)
               .gap(1)
-              .child(div().font_semibold().text_size(13).child("轮次思考链路与消耗检查器"))
+              .child(
+                div()
+                  .font_semibold()
+                  .text_size(13)
+                  .child(
+                    this.modalTitlePrefix
+                      ? `${this.modalTitlePrefix} · 思考链路与消耗检查器`
+                      : "轮次思考链路与消耗检查器"
+                  )
+              )
               .child(
                 div()
                   .text_size(11)
@@ -1044,8 +1087,22 @@ export default class AgentTrace extends View {
     if (this.modal) return this.renderModal(t);
 
     const warnColor = t.ansi3 || t.blocked || t.accent;
-    const summary = this.trace?.summary || null;
-    const rawTurns = this.trace?.turns || [];
+    const subagents = Array.isArray(this.trace?.subagents) ? this.trace.subagents : [];
+    const viewingSub = Boolean(this.activeSubagentId);
+    const activeSubBrief = viewingSub
+      ? subagents.find((s) => s.subagentId === this.activeSubagentId) || null
+      : null;
+    const displayTrace = viewingSub
+      ? this.activeSubagent?.subagentId === this.activeSubagentId
+        ? this.activeSubagent.trace
+        : null
+      : this.trace;
+    const combined = this.trace?.combinedSummary || null;
+    const summary = viewingSub
+      ? displayTrace?.summary || activeSubBrief?.summary || null
+      : combined?.total || this.trace?.summary || null;
+    const hasSubCost = !viewingSub && Boolean(combined && combined.subagents?.count > 0);
+    const rawTurns = displayTrace?.turns || [];
     const displayTurns = this.newestFirst ? [...rawTurns].reverse() : rawTurns;
 
     const smallBtn = (id, label, onClick, active = false) =>
@@ -1150,7 +1207,11 @@ export default class AgentTrace extends View {
                       .text_size(11)
                       .font_semibold()
                       .text_color(t.accent)
-                      .child(`总积分 ${fmtCredit(summary.credit)}`)
+                      .child(
+                        hasSubCost
+                          ? `总积分 ${fmtCredit(summary.credit)} (主 ${fmtCredit(combined.main.credit)} / 子 ${fmtCredit(combined.subagents.credit)})`
+                          : `${viewingSub ? "子积分" : "总积分"} ${fmtCredit(summary.credit)}`
+                      )
                   )
                 )
                 .child(
@@ -1180,8 +1241,102 @@ export default class AgentTrace extends View {
                   div()
                     .text_size(10.5)
                     .text_color(t.dim)
-                    .child(`${summary.turns} 轮 · ${summary.modelCalls} 次请求`)
+                    .child(
+                      `${viewingSub ? (displayTrace?.summary?.turns || activeSubBrief?.turnsCount || 0) : (this.trace?.summary?.turns || 0)} 轮 · ${summary.modelCalls || 0} 次请求`
+                    )
                 )
+            )
+            // 顶部子 Agent 胶囊切换条
+            .when(subagents.length > 0, (bar) =>
+              bar.child(
+                h_flex()
+                  .gap(5)
+                  .items_center()
+                  .flex_wrap()
+                  .child(
+                    div()
+                      .id("at-sub-main")
+                      .px(8)
+                      .py(2)
+                      .rounded(99)
+                      .cursor_pointer()
+                      .text_size(10.5)
+                      .font_semibold()
+                      .border_1()
+                      .border_color(!viewingSub ? t.accent : t.border)
+                      .bg(!viewingSub ? t.accent : t.background)
+                      .text_color(!viewingSub ? t.background : t.muted)
+                      .on_click((_e, cx) => this.selectSubagentView("", cx))
+                      .child(
+                        combined?.main?.hasCredit
+                          ? `主会话 · ${fmtCredit(combined.main.credit)}分`
+                          : "主会话"
+                      )
+                  )
+                  .children(
+                    subagents.map((sa, idx) => {
+                      const active = this.activeSubagentId === sa.subagentId;
+                      const dup = subagents.filter((x) => x.agentName === sa.agentName).length > 1;
+                      const label = `${sa.status === "running" ? "● " : "✓ "}@${sa.agentName}${dup ? ` #${idx + 1}` : ""}${sa.turnsCount > 1 ? ` ${sa.turnsCount}轮` : ""}${sa.summary?.hasCredit ? ` · ${fmtCredit(sa.summary.credit)}分` : ""}`;
+                      return div()
+                        .id(`at-sub-pill-${sa.subagentId}`)
+                        .px(8)
+                        .py(2)
+                        .rounded(99)
+                        .cursor_pointer()
+                        .text_size(10.5)
+                        .font_semibold()
+                        .border_1()
+                        .border_color(active || sa.status === "running" ? t.accent : t.border)
+                        .bg(
+                          active
+                            ? t.accent
+                            : sa.status === "running"
+                              ? alphaBg(t.accent, "22")
+                              : t.background
+                        )
+                        .text_color(active ? t.background : sa.status === "running" ? t.accent : t.foreground)
+                        .on_click((_e, cx) => this.selectSubagentView(sa.subagentId, cx))
+                        .child(label);
+                    })
+                  )
+              )
+            )
+            .when(viewingSub, (bar) =>
+              bar.child(
+                h_flex()
+                  .px(8)
+                  .py(4)
+                  .rounded(6)
+                  .bg(alphaBg(t.accent, "1c"))
+                  .border_1()
+                  .border_color(alphaBg(t.accent, "66"))
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(11)
+                      .text_color(t.accent)
+                      .child(
+                        `子 Agent @${activeSubBrief?.agentName || this.activeSubagent?.agentName || "subagent"} · ${this.activeSubagentId.slice(0, 14)}${activeSubBrief?.description ? ` · ${activeSubBrief.description}` : ""}`
+                      )
+                  )
+                  .child(
+                    div()
+                      .id("at-sub-back-main")
+                      .flex_none()
+                      .cursor_pointer()
+                      .text_size(10.5)
+                      .font_semibold()
+                      .text_color(t.accent)
+                      .on_click((_e, cx) => this.selectSubagentView("", cx))
+                      .child("← 返回主会话")
+                  )
+              )
             )
             .when(this.sessions.length > 1, (bar) =>
               bar.child(
@@ -1236,6 +1391,8 @@ export default class AgentTrace extends View {
                             .hover((s) => s.bg(t.hover))
                             .on_click((_e, cx) => {
                               this.selectedSessionId = "";
+                              this.activeSubagentId = "";
+                              this.activeSubagent = null;
                               this.showSessionPicker = false;
                               this.syncLocationAndLoad(cx, { force: true });
                             })
@@ -1257,6 +1414,8 @@ export default class AgentTrace extends View {
                               .hover((s) => s.bg(t.hover))
                               .on_click((_e, cx) => {
                                 this.selectedSessionId = sItem.sessionId;
+                                this.activeSubagentId = "";
+                                this.activeSubagent = null;
                                 this.showSessionPicker = false;
                                 this.syncLocationAndLoad(cx, { force: true });
                               })
@@ -1317,7 +1476,7 @@ export default class AgentTrace extends View {
                 .overflow_y_scroll()
                 .p(10)
                 .gap(8)
-                .when(Boolean(this.trace?.omittedTurns), (list) =>
+                .when(Boolean(displayTrace?.omittedTurns), (list) =>
                   list.child(
                     h_flex()
                       .flex_none()
@@ -1331,7 +1490,7 @@ export default class AgentTrace extends View {
                         div()
                           .text_size(11)
                           .text_color(t.dim)
-                          .child(`已折叠更早的 ${this.trace.omittedTurns} 轮`)
+                          .child(`已折叠更早的 ${displayTrace.omittedTurns} 轮`)
                       )
                       .child(
                         div()
@@ -1343,7 +1502,7 @@ export default class AgentTrace extends View {
                             this.maxTurns = 0;
                             this.syncLocationAndLoad(cx, { force: true });
                           })
-                          .child(`加载全部 ${this.trace.totalTurns} 轮`)
+                          .child(`加载全部 ${displayTrace.totalTurns} 轮`)
                       )
                   )
                 )
@@ -1503,6 +1662,116 @@ export default class AgentTrace extends View {
                                               .child(`思考${act.durationMs > 0 ? ` ${fmtDur(act.durationMs)}` : ""}`)
                                           )
                                           .child(div().text_size(11).text_color(t.dim).child("›"));
+                                      }
+                                      if (act.category === "agent" && act.subagentRef && !viewingSub) {
+                                        const ref = act.subagentRef;
+                                        const previewList = Array.isArray(ref.previewActivities)
+                                          ? ref.previewActivities.slice(-3)
+                                          : [];
+                                        return v_flex()
+                                          .id(`at-act-sub-${turn.turnIndex}-${act.id}`)
+                                          .my(2)
+                                          .rounded(6)
+                                          .border_1()
+                                          .border_color(ref.status === "running" ? t.accent : t.border)
+                                          .bg(ref.status === "running" ? alphaBg(t.accent, "16") : t.raised)
+                                          .overflow_hidden()
+                                          .child(
+                                            h_flex()
+                                              .px(7)
+                                              .py(4)
+                                              .gap(5)
+                                              .items_center()
+                                              .cursor_pointer()
+                                              .hover((s) => s.bg(t.hover))
+                                              .on_click((_e, cx) => this.selectSubagentView(ref.subagentId, cx))
+                                              .child(
+                                                div()
+                                                  .flex_none()
+                                                  .px(4)
+                                                  .py(1)
+                                                  .rounded(3)
+                                                  .bg(alphaBg(t.accent, "26"))
+                                                  .text_size(10)
+                                                  .font_semibold()
+                                                  .text_color(t.accent)
+                                                  .child(`@${ref.agentName}`)
+                                              )
+                                              .child(
+                                                div()
+                                                  .flex_1()
+                                                  .min_w(0)
+                                                  .truncate()
+                                                  .text_size(11)
+                                                  .font_semibold()
+                                                  .text_color(t.foreground)
+                                                  .child(act.target)
+                                              )
+                                              .child(
+                                                div()
+                                                  .flex_none()
+                                                  .text_size(10)
+                                                  .text_color(ref.status === "running" ? t.accent : t.dim)
+                                                  .child(
+                                                    `${ref.status === "running" ? "● " : ""}${ref.stepCount}步${ref.hasCredit ? ` · ${fmtCredit(ref.credit)}分` : ""}`
+                                                  )
+                                              )
+                                              .child(
+                                                div()
+                                                  .flex_none()
+                                                  .text_size(10.5)
+                                                  .font_semibold()
+                                                  .text_color(t.accent)
+                                                  .child("查看 ↗")
+                                              )
+                                          )
+                                          .when(previewList.length > 0, (card) =>
+                                            card.child(
+                                              v_flex()
+                                                .px(7)
+                                                .py(4)
+                                                .gap(2)
+                                                .border_t(1)
+                                                .border_color(t.border)
+                                                .bg(t.background)
+                                                .cursor_pointer()
+                                                .on_click((_e, cx) => this.selectSubagentView(ref.subagentId, cx))
+                                                .children(
+                                                  previewList.map((pa) => {
+                                                    const pColor = categoryColor(t, pa.category);
+                                                    return h_flex()
+                                                      .gap(5)
+                                                      .items_center()
+                                                      .child(
+                                                        div()
+                                                          .flex_none()
+                                                          .px(3)
+                                                          .rounded(3)
+                                                          .bg(alphaBg(pColor, "22"))
+                                                          .text_size(9.5)
+                                                          .font_semibold()
+                                                          .text_color(pColor)
+                                                          .child(pa.verb)
+                                                      )
+                                                      .child(
+                                                        div()
+                                                          .flex_1()
+                                                          .min_w(0)
+                                                          .truncate()
+                                                          .text_size(10.5)
+                                                          .text_color(t.muted)
+                                                          .child(
+                                                            pa.kind === "thought"
+                                                              ? pa.durationMs > 0
+                                                                ? `推理 ${fmtDur(pa.durationMs)}`
+                                                                : "推理中…"
+                                                              : pa.target
+                                                          )
+                                                      );
+                                                  })
+                                                )
+                                            )
+                                          );
                                       }
                                       const catColor = categoryColor(t, act.category);
                                       return h_flex()

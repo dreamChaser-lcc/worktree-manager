@@ -587,7 +587,30 @@ function buildToolDisplayMeta(toolCall) {
     };
   }
 
-  // 6. 交互提问 / Skill / 纯 JS REPL
+  // 6. 子 Agent 调用 / 交互提问 / Skill / 纯 JS REPL
+  if (lower === 'agent' || lower === 'task') {
+    const isRefWrapper = Boolean(input && input.state === 'available' && input.ref && !input.prompt && !input.description);
+    const subType =
+      (typeof input.subagent_type === 'string' && input.subagent_type.trim()) ||
+      (typeof toolCall._subagentType === 'string' && toolCall._subagentType.trim()) ||
+      '';
+    const desc = (typeof input.description === 'string' && input.description.trim()) || '';
+    const isResume = Boolean(typeof input.resume === 'string' && input.resume.trim());
+    const cleanSummary = isRefWrapper ? '' : toolCall.summary;
+    const rawTarget = desc || subType || cleanSummary || '子 Agent 任务';
+    const detailParts = [];
+    if (subType && subType !== rawTarget) detailParts.push(subType);
+    if (isResume) detailParts.push('续聊');
+    return {
+      category: 'agent',
+      verb: isResume ? '续聊 Agent' : '子 Agent',
+      target: rawTarget.length > 72 ? `${rawTarget.slice(0, 72)}…` : rawTarget,
+      fileKey: '',
+      detail: detailParts.join(' · '),
+      addedLines: null,
+      removedLines: null
+    };
+  }
   if (lower === 'askuserquestion' || lower === 'ask_question') {
     return {
       category: 'ask',
@@ -661,6 +684,7 @@ function buildTurnActivities(finalizedSteps) {
   const writeSet = new Set();
   let runCount = 0;
   let searchCount = 0;
+  let agentCount = 0;
   let otherCount = 0;
   let thoughtCount = 0;
 
@@ -690,6 +714,7 @@ function buildTurnActivities(finalizedSteps) {
       else if (d.category === 'write') writeSet.add(key);
       else if (d.category === 'run') runCount += 1;
       else if (d.category === 'search') searchCount += 1;
+      else if (d.category === 'agent') agentCount += 1;
       else otherCount += 1;
 
       activities.push({
@@ -705,7 +730,13 @@ function buildTurnActivities(finalizedSteps) {
         addedLines: d.addedLines ?? null,
         removedLines: d.removedLines ?? null,
         durationMs: tc.durationMs || 0,
-        status: tc.status || 'completed'
+        status: tc.status || 'completed',
+        subagentId: tc.subagentId || '',
+        subagentType: tc.subagentType || '',
+        isSubagentResume: Boolean(tc.isSubagentResume),
+        requestedAt: tc.requestedAt || 0,
+        sourceRequestId: tc.sourceRequestId || '',
+        sourceMessageId: tc.sourceMessageId || ''
       });
     }
   }
@@ -716,6 +747,7 @@ function buildTurnActivities(finalizedSteps) {
   if (modifiedCount > 0) summaryParts.push(`改 ${modifiedCount} 文件`);
   if (runCount > 0) summaryParts.push(`跑 ${runCount} 命令`);
   if (searchCount > 0) summaryParts.push(`搜 ${searchCount} 次`);
+  if (agentCount > 0) summaryParts.push(`派 ${agentCount} 子代理`);
   if (otherCount > 0) summaryParts.push(`调 ${otherCount} 工具`);
   if (summaryParts.length === 0 && thoughtCount > 0) {
     summaryParts.push(`思考 ${thoughtCount} 段`);
@@ -855,12 +887,18 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
   let detectedSessionId = options.sessionId || '';
   let sessionCwd = '';
   let sessionTitle = '';
+  let detectedStoreId = '';
+  let detectedAgentName = '';
+  let detectedRootRequestId = '';
+  let detectedIsSubAgent = false;
+  let detectedAgentColor = '';
 
   const turns = [];
   const turnByRequestId = new Map();
   const toolCallById = new Map();
   const ptcCallById = new Map();
   const ptcChildrenByContainerId = new Map();
+  const subagentLinkByMessageId = new Map(); // messageId -> { subagentId, memberName }
   let currentTurn = null;
 
   const startNewTurn = (timestamp, userPrompt = '') => {
@@ -919,6 +957,38 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     if (!sessionCwd && typeof record.cwd === 'string' && record.cwd) {
       sessionCwd = record.cwd;
     }
+    if (!detectedStoreId && typeof record.storeId === 'string' && record.storeId) {
+      detectedStoreId = record.storeId;
+    }
+    if (record.providerData && typeof record.providerData === 'object') {
+      const rpd = record.providerData;
+      if (!detectedRootRequestId && typeof rpd.rootRequestId === 'string' && rpd.rootRequestId) {
+        detectedRootRequestId = rpd.rootRequestId;
+      }
+      if (!detectedAgentName && typeof rpd.agent === 'string' && rpd.agent && rpd.agent !== 'cli') {
+        detectedAgentName = rpd.agent;
+      }
+      if (rpd.isSubAgent) {
+        detectedIsSubAgent = true;
+      }
+      if (!detectedAgentColor && typeof rpd.agentColor === 'string' && rpd.agentColor) {
+        detectedAgentColor = rpd.agentColor;
+      }
+    }
+    if (record.type === 'credit-usage' && record.providerData?.source === 'sub_agent') {
+      if (!detectedProvider) detectedProvider = 'codebuddy';
+      const cpd = record.providerData;
+      const msgId = typeof cpd.messageId === 'string' ? cpd.messageId : '';
+      const memberSessionId = typeof cpd.memberSessionId === 'string' ? cpd.memberSessionId : '';
+      const memberName = typeof cpd.memberName === 'string' ? cpd.memberName : '';
+      if (msgId && memberSessionId) {
+        subagentLinkByMessageId.set(msgId, {
+          subagentId: memberSessionId,
+          memberName
+        });
+      }
+      continue;
+    }
     if (record.type === 'ai-title' && typeof record.title === 'string' && record.title.trim()) {
       sessionTitle = record.title.trim();
       continue;
@@ -961,7 +1031,9 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
           isPtcChild: true,
           _requestedAt: toSafeNumber(data.requestedAt) || ts,
           _rawInput: parsedInput,
-          _fileMeta: null
+          _fileMeta: null,
+          _sourceMessageId: record.source?.modelMessageId || '',
+          _sourceRequestId: record.source?.conversationRequestId || ''
         };
         ptcCallById.set(subCallId, subTool);
         if (containerId) {
@@ -1071,7 +1143,9 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
           durationMs: 0,
           _requestedAt: ts,
           _rawInput: parsedInput,
-          _fileMeta: null
+          _fileMeta: null,
+          _sourceMessageId: pd.messageId || '',
+          _sourceRequestId: reqId
         };
         step.toolCalls.push(toolCall);
         if (toolCall.callId) {
@@ -1221,8 +1295,41 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     }
   }
 
+  /** 从文本中提取 CodeBuddy 返回末尾附带的 [Agent ID: agent-xxx] */
+  const extractAgentIdFromText = (rawText) => {
+    const str = String(rawText || '');
+    const m = str.match(/\[Agent ID:\s*(agent-[A-Za-z0-9_-]+)\]/i);
+    return m ? m[1] : '';
+  };
+
   /** 将原始工具对象清理并附加语义 display 元数据 */
-  const finalizeToolCall = (rawTc) => {
+  const finalizeToolCall = (rawTc, containerResultText = '') => {
+    const lowerName = String(rawTc.name || '').toLowerCase();
+    const isAgentTool = lowerName === 'agent' || lowerName === 'task';
+    let subagentId = '';
+    let subagentType = '';
+    let isSubagentResume = false;
+
+    if (isAgentTool) {
+      const inputObj = rawTc._rawInput && typeof rawTc._rawInput === 'object' ? rawTc._rawInput : {};
+      const resumeArg = typeof inputObj.resume === 'string' ? inputObj.resume.trim() : '';
+      isSubagentResume = Boolean(resumeArg);
+      const linkMeta = rawTc._sourceMessageId ? subagentLinkByMessageId.get(rawTc._sourceMessageId) : null;
+      subagentId =
+        extractAgentIdFromText(rawTc.resultOutput) ||
+        extractAgentIdFromText(containerResultText) ||
+        resumeArg ||
+        linkMeta?.subagentId ||
+        '';
+      subagentType =
+        (typeof inputObj.subagent_type === 'string' && inputObj.subagent_type.trim()) ||
+        linkMeta?.memberName ||
+        '';
+      if (subagentType) {
+        rawTc._subagentType = subagentType;
+      }
+    }
+
     const display = buildToolDisplayMeta(rawTc);
     return {
       callId: rawTc.callId,
@@ -1236,6 +1343,12 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
       resultTotalChars: rawTc.resultTotalChars,
       durationMs: rawTc.durationMs || 0,
       isPtcChild: Boolean(rawTc.isPtcChild),
+      subagentId,
+      subagentType,
+      isSubagentResume,
+      requestedAt: rawTc._requestedAt || 0,
+      sourceRequestId: rawTc._sourceRequestId || '',
+      sourceMessageId: rawTc._sourceMessageId || '',
       display
     };
   };
@@ -1282,7 +1395,7 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
             childCount: ptcChildren.length
           });
           for (const sub of ptcChildren) {
-            liftedTools.push(finalizeToolCall(sub));
+            liftedTools.push(finalizeToolCall(sub, tc.resultOutput || ''));
           }
         } else {
           liftedTools.push(finalizeToolCall(tc));
@@ -1387,6 +1500,11 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
   return {
     provider: detectedProvider || 'unknown',
     sessionId: detectedSessionId,
+    storeId: detectedStoreId,
+    agentName: detectedAgentName,
+    rootRequestId: detectedRootRequestId,
+    isSubAgent: detectedIsSubAgent,
+    agentColor: detectedAgentColor,
     title: sessionTitle,
     cwd: sessionCwd,
     model: latestModel,
@@ -1410,5 +1528,370 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
       durationMs: sessionDurationMs
     },
     turns: slicedTurns
+  };
+}
+
+/** 从子 Agent 首条 prompt 提取简短可读描述（当主会话输入被 ref 外置时兜底使用） */
+function deriveSubagentFallbackDescription(subTrace) {
+  const firstPrompt = String(subTrace?.turns?.[0]?.userPrompt || '').trim();
+  if (!firstPrompt) return subTrace?.agentName || '子 Agent 任务';
+  const firstLine = firstPrompt.split(/\r?\n/)[0].trim();
+  return firstLine.length > 68 ? `${firstLine.slice(0, 68)}…` : firstLine;
+}
+
+/** 从子 Agent 完整 trace 中提取轻量实时摘要对象（供主会话行内预览与顶部子 Agent 胶囊使用） */
+function buildSubagentBrief(entry, matchedDescription = '', forceRunning = false) {
+  const subTrace = entry.trace;
+  const subagentId = entry.subagentId || subTrace?.storeId || '';
+  const allTurns = subTrace?.turns || [];
+  const lastTurn = allTurns[allTurns.length - 1] || null;
+  const allActivities = [];
+  let totalSteps = 0;
+  let totalToolCalls = 0;
+
+  for (const t of allTurns) {
+    totalSteps += (t.steps || []).length;
+    totalToolCalls += Number(t.toolCallCount || 0);
+    for (const act of t.activities || []) {
+      allActivities.push(act);
+    }
+  }
+
+  const lastTurnRunning = Boolean(lastTurn && lastTurn.status === 'running');
+  const status = forceRunning || lastTurnRunning ? 'running' : 'completed';
+  const previewActivities = allActivities.slice(-4).map((act) => ({
+    id: act.id,
+    kind: act.kind,
+    category: act.category || (act.kind === 'thought' ? 'thought' : 'other'),
+    verb: act.verb,
+    target: act.target,
+    detail: act.detail || '',
+    addedLines: act.addedLines ?? null,
+    removedLines: act.removedLines ?? null,
+    durationMs: act.durationMs || 0,
+    status: act.status || 'completed'
+  }));
+  const latestToolActivity =
+    [...previewActivities].reverse().find((item) => item.kind === 'tool') ||
+    previewActivities[previewActivities.length - 1] ||
+    null;
+  const latestActivity =
+    status === 'running'
+      ? previewActivities[previewActivities.length - 1] || null
+      : latestToolActivity;
+
+  const firstStartedAt = allTurns[0]?.startedAt || null;
+  const lastEndedAt = lastTurn?.endedAt || entry.updatedAt || null;
+  const summary = subTrace?.summary || {};
+
+  return {
+    subagentId,
+    agentName: subTrace?.agentName || 'subagent',
+    agentColor: subTrace?.agentColor || '',
+    description: matchedDescription || deriveSubagentFallbackDescription(subTrace),
+    model: subTrace?.model || '',
+    modelId: subTrace?.modelId || '',
+    status,
+    turnsCount: allTurns.length,
+    stepCount: totalSteps,
+    toolCallCount: totalToolCalls,
+    startedAt: firstStartedAt,
+    endedAt: lastEndedAt,
+    updatedAt: entry.updatedAt || lastEndedAt || null,
+    durationMs: toSafeNumber(summary.durationMs),
+    activitySummary: lastTurn?.activitySummary || '',
+    latestActivity,
+    previewActivities,
+    summary: {
+      turns: toSafeNumber(summary.turns),
+      modelCalls: toSafeNumber(summary.modelCalls),
+      inputTokens: toSafeNumber(summary.inputTokens),
+      outputTokens: toSafeNumber(summary.outputTokens),
+      thinkingTokens: toSafeNumber(summary.thinkingTokens),
+      totalTokens: toSafeNumber(summary.totalTokens),
+      latestContextTokens: toSafeNumber(summary.latestContextTokens),
+      cacheHitTokens: toSafeNumber(summary.cacheHitTokens),
+      cacheMissTokens: toSafeNumber(summary.cacheMissTokens),
+      cacheWriteTokens: toSafeNumber(summary.cacheWriteTokens),
+      cacheHitRate: summary.cacheHitRate ?? null,
+      credit: roundDecimal(toSafeNumber(summary.credit), 4),
+      hasCredit: Boolean(summary.hasCredit),
+      durationMs: toSafeNumber(summary.durationMs)
+    }
+  };
+}
+
+/**
+ * 纯函数：将扫描到的子 Agent trace 列表关联到主会话 trace 上。
+ * - 自动回填主会话 turns[].activities[] 与 steps[].toolCalls[] 中的 Agent 动作实时摘要（subagentRef）
+ * - 生成 trace.subagents[] 顶部胶囊与详情列表
+ * - 生成 trace.combinedSummary（主 + 全部子 Agent 去重合并真实总积分与 Token，附主/子拆分明细）
+ * - 不原地修改入参 mainTrace，安全兼容进程级缓存
+ */
+export function attachSubagentTracesToMainTrace(mainTrace, subagentEntries = []) {
+  if (!mainTrace || typeof mainTrace !== 'object') return mainTrace;
+  const entries = Array.isArray(subagentEntries) ? subagentEntries.filter((e) => e && e.trace) : [];
+
+  const mainSummary = mainTrace.summary || {};
+  if (entries.length === 0) {
+    return {
+      ...mainTrace,
+      subagents: [],
+      combinedSummary: {
+        total: {
+          credit: roundDecimal(toSafeNumber(mainSummary.credit), 4),
+          hasCredit: Boolean(mainSummary.hasCredit),
+          inputTokens: toSafeNumber(mainSummary.inputTokens),
+          outputTokens: toSafeNumber(mainSummary.outputTokens),
+          thinkingTokens: toSafeNumber(mainSummary.thinkingTokens),
+          totalTokens: toSafeNumber(mainSummary.totalTokens),
+          cacheHitTokens: toSafeNumber(mainSummary.cacheHitTokens),
+          cacheMissTokens: toSafeNumber(mainSummary.cacheMissTokens),
+          cacheHitRate: mainSummary.cacheHitRate ?? null,
+          modelCalls: toSafeNumber(mainSummary.modelCalls)
+        },
+        main: {
+          credit: roundDecimal(toSafeNumber(mainSummary.credit), 4),
+          hasCredit: Boolean(mainSummary.hasCredit),
+          totalTokens: toSafeNumber(mainSummary.totalTokens),
+          inputTokens: toSafeNumber(mainSummary.inputTokens),
+          cacheHitRate: mainSummary.cacheHitRate ?? null
+        },
+        subagents: {
+          count: 0,
+          runningCount: 0,
+          credit: 0,
+          hasCredit: false,
+          totalTokens: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          cacheHitTokens: 0,
+          cacheMissTokens: 0,
+          cacheHitRate: null,
+          modelCalls: 0
+        }
+      }
+    };
+  }
+
+  const entryById = new Map();
+  const entryList = [];
+  for (const raw of entries) {
+    const id = String(raw.subagentId || raw.trace?.storeId || '').trim();
+    if (!id || entryById.has(id)) continue;
+    const firstTurnStart = raw.trace?.turns?.[0]?.startedAt ? Date.parse(raw.trace.turns[0].startedAt) || 0 : 0;
+    const normalized = {
+      ...raw,
+      subagentId: id,
+      _firstStartMs: firstTurnStart,
+      _rootRequestId: raw.trace?.rootRequestId || '',
+      _agentName: raw.trace?.agentName || ''
+    };
+    entryById.set(id, normalized);
+    entryList.push(normalized);
+  }
+
+  // 第一遍：匹配主会话每次 Agent 工具调用到具体的 subagentId，并记录描述与运行状态
+  const matchedDescById = new Map();
+  const runningCallById = new Set();
+  const callToSubagentId = new Map(); // callId -> subagentId
+  const claimedEntryIds = new Set();
+
+  for (const turn of mainTrace.turns || []) {
+    for (const act of turn.activities || []) {
+      if (act.kind !== 'tool' || act.category !== 'agent') continue;
+      if (act.status === 'failed' && !act.subagentId) continue;
+
+      let matched = act.subagentId ? entryById.get(act.subagentId) : null;
+      if (!matched) {
+        // 兜底匹配（用于运行中尚未写完 result / credit-usage 的子 Agent）：按 rootRequestId + agentName + 启动时间差匹配
+        const actReqId = act.sourceRequestId || turn.requestId || '';
+        const actStart = toSafeNumber(act.requestedAt);
+        const candidates = entryList.filter((cand) => {
+          if (act.subagentType && cand._agentName && cand._agentName !== act.subagentType) return false;
+          if (actReqId && cand._rootRequestId && cand._rootRequestId !== actReqId) return false;
+          if (actStart > 0 && cand._firstStartMs > 0) {
+            const diff = cand._firstStartMs - actStart;
+            if (diff < -5000 || diff > 120_000) return false;
+          }
+          return true;
+        });
+        const unclaimed = candidates.filter((c) => !claimedEntryIds.has(c.subagentId));
+        const pool = unclaimed.length > 0 ? unclaimed : candidates;
+        if (pool.length > 0) {
+          pool.sort((a, b) => Math.abs((a._firstStartMs || 0) - actStart) - Math.abs((b._firstStartMs || 0) - actStart));
+          matched = pool[0];
+        }
+      }
+
+      if (matched) {
+        claimedEntryIds.add(matched.subagentId);
+        callToSubagentId.set(act.callId, matched.subagentId);
+        if (act.status === 'running') {
+          runningCallById.add(matched.subagentId);
+        }
+        const cleanTarget = String(act.target || '').trim();
+        if (
+          cleanTarget &&
+          !cleanTarget.startsWith('{') &&
+          !cleanTarget.includes('tool-results/') &&
+          cleanTarget !== '子 Agent 任务' &&
+          cleanTarget !== matched._agentName &&
+          !matchedDescById.has(matched.subagentId)
+        ) {
+          matchedDescById.set(matched.subagentId, cleanTarget);
+        }
+      }
+    }
+  }
+
+  // 构造子 Agent 轻量摘要表（按启动时间升序排列，便于顶部胶囊条自然呈现阶段顺序）
+  const briefById = new Map();
+  const subagentBriefs = entryList
+    .slice()
+    .sort((a, b) => (a._firstStartMs || 0) - (b._firstStartMs || 0))
+    .map((entry) => {
+      const brief = buildSubagentBrief(
+        entry,
+        matchedDescById.get(entry.subagentId) || '',
+        runningCallById.has(entry.subagentId)
+      );
+      briefById.set(entry.subagentId, brief);
+      return brief;
+    });
+
+  // 回填主会话 turns[].activities[] 与 steps[].toolCalls[] 的 subagentRef
+  const enhancedTurns = (mainTrace.turns || []).map((turn) => {
+    const nextActivities = (turn.activities || []).map((act) => {
+      if (act.kind !== 'tool' || act.category !== 'agent') return act;
+      const matchedId = callToSubagentId.get(act.callId) || act.subagentId || '';
+      const brief = matchedId ? briefById.get(matchedId) : null;
+      if (!brief) return act;
+      const targetLooksRaw =
+        !act.target || act.target.startsWith('{') || act.target.includes('tool-results/') || act.target === '子 Agent 任务';
+      return {
+        ...act,
+        subagentId: brief.subagentId,
+        subagentType: act.subagentType || brief.agentName,
+        target: targetLooksRaw ? brief.description : act.target,
+        detail: act.detail || brief.agentName,
+        subagentRef: {
+          subagentId: brief.subagentId,
+          agentName: brief.agentName,
+          model: brief.model,
+          status: act.status === 'running' ? 'running' : 'completed',
+          turnsCount: brief.turnsCount,
+          stepCount: brief.stepCount,
+          toolCallCount: brief.toolCallCount,
+          credit: brief.summary.credit,
+          hasCredit: brief.summary.hasCredit,
+          totalTokens: brief.summary.totalTokens,
+          cacheHitRate: brief.summary.cacheHitRate,
+          durationMs: brief.durationMs,
+          activitySummary: brief.activitySummary,
+          latestActivity: brief.latestActivity,
+          previewActivities: brief.previewActivities
+        }
+      };
+    });
+
+    const nextSteps = (turn.steps || []).map((step) => {
+      const nextTools = (step.toolCalls || []).map((tc) => {
+        const matchedId = callToSubagentId.get(tc.callId) || tc.subagentId || '';
+        const brief = matchedId ? briefById.get(matchedId) : null;
+        if (!brief) return tc;
+        return {
+          ...tc,
+          subagentId: brief.subagentId,
+          subagentType: tc.subagentType || brief.agentName
+        };
+      });
+      return { ...step, toolCalls: nextTools };
+    });
+
+    return {
+      ...turn,
+      activities: nextActivities,
+      steps: nextSteps
+    };
+  });
+
+  // 汇总主 + 全部子 Agent 的真实总消耗（按 subagentId 去重）
+  let subCredit = 0;
+  let subHasCredit = false;
+  let subInputTokens = 0;
+  let subOutputTokens = 0;
+  let subThinkingTokens = 0;
+  let subTotalTokens = 0;
+  let subCacheHitTokens = 0;
+  let subCacheMissTokens = 0;
+  let subModelCalls = 0;
+  let subRunningCount = 0;
+
+  for (const brief of subagentBriefs) {
+    const s = brief.summary;
+    if (brief.status === 'running') subRunningCount += 1;
+    if (s.hasCredit) {
+      subCredit += s.credit;
+      subHasCredit = true;
+    }
+    subInputTokens += s.inputTokens;
+    subOutputTokens += s.outputTokens;
+    subThinkingTokens += s.thinkingTokens;
+    subTotalTokens += s.totalTokens;
+    subCacheHitTokens += s.cacheHitTokens;
+    subCacheMissTokens += s.cacheMissTokens;
+    subModelCalls += s.modelCalls;
+  }
+
+  const totalInputTokens = toSafeNumber(mainSummary.inputTokens) + subInputTokens;
+  const totalOutputTokens = toSafeNumber(mainSummary.outputTokens) + subOutputTokens;
+  const totalThinkingTokens = toSafeNumber(mainSummary.thinkingTokens) + subThinkingTokens;
+  const totalTokens = toSafeNumber(mainSummary.totalTokens) + subTotalTokens;
+  const totalCacheHitTokens = toSafeNumber(mainSummary.cacheHitTokens) + subCacheHitTokens;
+  const totalCacheMissTokens = toSafeNumber(mainSummary.cacheMissTokens) + subCacheMissTokens;
+  const totalHasCredit = Boolean(mainSummary.hasCredit || subHasCredit);
+  const totalCredit = roundDecimal(toSafeNumber(mainSummary.credit) + subCredit, 4);
+
+  return {
+    ...mainTrace,
+    turns: enhancedTurns,
+    subagents: subagentBriefs,
+    combinedSummary: {
+      total: {
+        credit: totalCredit,
+        hasCredit: totalHasCredit,
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        thinkingTokens: totalThinkingTokens,
+        totalTokens,
+        cacheHitTokens: totalCacheHitTokens,
+        cacheMissTokens: totalCacheMissTokens,
+        cacheHitRate: computeCacheHitRate(totalCacheHitTokens, totalInputTokens),
+        modelCalls: toSafeNumber(mainSummary.modelCalls) + subModelCalls
+      },
+      main: {
+        credit: roundDecimal(toSafeNumber(mainSummary.credit), 4),
+        hasCredit: Boolean(mainSummary.hasCredit),
+        totalTokens: toSafeNumber(mainSummary.totalTokens),
+        inputTokens: toSafeNumber(mainSummary.inputTokens),
+        cacheHitRate: mainSummary.cacheHitRate ?? null
+      },
+      subagents: {
+        count: subagentBriefs.length,
+        runningCount: subRunningCount,
+        credit: roundDecimal(subCredit, 4),
+        hasCredit: subHasCredit,
+        totalTokens: subTotalTokens,
+        inputTokens: subInputTokens,
+        outputTokens: subOutputTokens,
+        thinkingTokens: subThinkingTokens,
+        cacheHitTokens: subCacheHitTokens,
+        cacheMissTokens: subCacheMissTokens,
+        cacheHitRate: computeCacheHitRate(subCacheHitTokens, subInputTokens),
+        modelCalls: subModelCalls
+      }
+    }
   };
 }

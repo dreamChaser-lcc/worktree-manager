@@ -8,12 +8,15 @@
  * - 兼容 CodeBuddy CLI（~/.codebuddy/projects）与 Claude Code（~/.claude/projects）；
  * - 支持多仓工作区父目录智能匹配（若当前 cwd 在需求根目录，可自动匹配旗下子仓库的活跃会话）。
  *
- * 用法：node trace-cli.mjs <cwd> [sessionId] [maxTurns]
+ * 用法：node trace-cli.mjs <cwd> [sessionId] [maxTurns] [subagentId]
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseSessionTraceJsonl } from './session-trace-parser.mjs';
+import {
+  attachSubagentTracesToMainTrace,
+  parseSessionTraceJsonl
+} from './session-trace-parser.mjs';
 
 const HEAD_META_READ_BYTES = 24 * 1024;
 const MAX_TRACE_FILE_BYTES = 32 * 1024 * 1024;
@@ -164,23 +167,62 @@ function collectSessionFiles(cwd, limit = 15) {
   }));
 }
 
+function readSubagentEntries(sessionFilePath, sessionId, provider) {
+  const subDir = path.join(path.dirname(sessionFilePath), sessionId, 'subagents');
+  let entries;
+  try {
+    if (!fs.existsSync(subDir)) return [];
+    entries = fs.readdirSync(subDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const results = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue;
+    const fp = path.join(subDir, ent.name);
+    let stat;
+    try {
+      stat = fs.statSync(fp);
+    } catch {
+      continue;
+    }
+    if (stat.size <= 0 || stat.size > MAX_TRACE_FILE_BYTES) continue;
+    try {
+      const subId = ent.name.replace(/\.jsonl$/i, '');
+      const content = fs.readFileSync(fp, 'utf8');
+      const trace = parseSessionTraceJsonl(content, { provider, sessionId: subId });
+      results.push({
+        subagentId: trace.storeId || subId,
+        fileName: ent.name,
+        mtimeMs: stat.mtimeMs,
+        updatedAt: new Date(stat.mtimeMs).toISOString(),
+        trace
+      });
+    } catch {
+      // 跳过单个损坏文件
+    }
+  }
+  return results;
+}
+
 function main() {
   const cwd = String(process.argv[2] || '').trim();
   const requestedSessionId = String(process.argv[3] || '').trim();
   const rawMaxTurns = process.argv[4];
+  const requestedSubagentId = String(process.argv[5] || '').trim();
   const maxTurns =
     rawMaxTurns !== undefined && rawMaxTurns !== '' && Number.isFinite(Number(rawMaxTurns))
       ? Math.max(0, Math.min(200, Math.round(Number(rawMaxTurns))))
       : 40;
 
   if (!cwd) {
-    process.stdout.write(JSON.stringify({ available: false, reason: 'missing-cwd', sessions: [], trace: null }));
+    process.stdout.write(JSON.stringify({ available: false, reason: 'missing-cwd', sessions: [], trace: null, activeSubagent: null }));
     return;
   }
 
   const sessions = collectSessionFiles(cwd, 15);
   if (sessions.length === 0) {
-    process.stdout.write(JSON.stringify({ available: false, reason: 'no-session-file', cwd, sessions: [], trace: null }));
+    process.stdout.write(JSON.stringify({ available: false, reason: 'no-session-file', cwd, sessions: [], trace: null, activeSubagent: null }));
     return;
   }
 
@@ -205,7 +247,8 @@ function main() {
         cwd,
         sessionId: target.sessionId,
         sessions: sessionsPublic,
-        trace: null
+        trace: null,
+        activeSubagent: null
       })
     );
     return;
@@ -213,22 +256,62 @@ function main() {
 
   try {
     const rawContent = fs.readFileSync(target.filePath, 'utf8');
-    const parsed = parseSessionTraceJsonl(rawContent, {
+    const parsedFull = parseSessionTraceJsonl(rawContent, {
       provider: target.provider,
-      sessionId: target.sessionId,
-      maxTurns
+      sessionId: target.sessionId
     });
+    const subagentEntries = readSubagentEntries(target.filePath, target.sessionId, target.provider);
+    const enriched = attachSubagentTracesToMainTrace(parsedFull, subagentEntries);
+
+    const allTurns = enriched.turns || [];
+    const slicedTurns =
+      maxTurns > 0 && allTurns.length > maxTurns ? allTurns.slice(-maxTurns) : allTurns;
+
+    let latestMtimeMs = target.mtimeMs;
+    for (const se of subagentEntries) {
+      if (se.mtimeMs > latestMtimeMs) latestMtimeMs = se.mtimeMs;
+    }
+
+    let activeSubagent = null;
+    if (requestedSubagentId) {
+      const matchedEntry = subagentEntries.find((item) => item.subagentId === requestedSubagentId);
+      const matchedBrief = (enriched.subagents || []).find((item) => item.subagentId === requestedSubagentId);
+      if (matchedEntry && matchedEntry.trace) {
+        const subTurnsAll = matchedEntry.trace.turns || [];
+        const subTurnsSliced =
+          maxTurns > 0 && subTurnsAll.length > maxTurns ? subTurnsAll.slice(-maxTurns) : subTurnsAll;
+        activeSubagent = {
+          subagentId: matchedEntry.subagentId,
+          agentName: matchedBrief?.agentName || matchedEntry.trace.agentName || 'subagent',
+          description: matchedBrief?.description || '',
+          status: matchedBrief?.status || 'completed',
+          updatedAt: matchedEntry.updatedAt,
+          trace: {
+            ...matchedEntry.trace,
+            title: matchedBrief?.description || matchedEntry.trace.agentName || matchedEntry.subagentId,
+            totalTurns: subTurnsAll.length,
+            omittedTurns: subTurnsAll.length - subTurnsSliced.length,
+            turns: subTurnsSliced
+          }
+        };
+      }
+    }
+
     process.stdout.write(
       JSON.stringify({
         available: true,
         cwd,
         sessionId: target.sessionId,
         provider: target.provider,
-        updatedAt: target.updatedAt,
+        updatedAt: new Date(latestMtimeMs).toISOString(),
         sessions: sessionsPublic,
+        activeSubagent,
         trace: {
-          ...parsed,
-          title: normalizeCompactTitle(parsed.title || target.title, 72)
+          ...enriched,
+          title: normalizeCompactTitle(enriched.title || target.title, 72),
+          totalTurns: allTurns.length,
+          omittedTurns: allTurns.length - slicedTurns.length,
+          turns: slicedTurns
         }
       })
     );
@@ -240,7 +323,8 @@ function main() {
         error: String(err?.message || err),
         cwd,
         sessions: sessionsPublic,
-        trace: null
+        trace: null,
+        activeSubagent: null
       })
     );
   }
