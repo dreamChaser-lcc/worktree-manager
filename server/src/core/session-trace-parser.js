@@ -910,10 +910,19 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
   };
 
   const resolveTurnForRequest = (requestId, timestamp) => {
-    if (requestId && turnByRequestId.has(requestId)) {
-      const matched = turnByRequestId.get(requestId);
-      currentTurn = matched;
-      return matched;
+    if (requestId) {
+      // 若刚刚由 user / teammate-message 开启了新轮次（尚未绑定 requestId），
+      // 即使该 requestId 曾在更早轮次出现过（如 CodeBuddy teammate 复用同一长请求 ID），也必须归属到新轮次
+      if (currentTurn && !currentTurn.requestId && currentTurn.steps.length === 0) {
+        currentTurn.requestId = requestId;
+        turnByRequestId.set(requestId, currentTurn);
+        return currentTurn;
+      }
+      if (turnByRequestId.has(requestId)) {
+        const matched = turnByRequestId.get(requestId);
+        currentTurn = matched;
+        return matched;
+      }
     }
     if (!currentTurn) {
       const created = startNewTurn(timestamp, '');
@@ -1082,7 +1091,12 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
         if (currentTurn && currentTurn.status === 'running' && (currentTurn.steps.length > 0 || currentTurn.assistantReply)) {
           currentTurn.status = 'completed';
         }
-        startNewTurn(ts, promptText);
+        const newTurn = startNewTurn(ts, promptText);
+        if (reqId) {
+          // 同一 conversationRequestId 中途注入新的用户/teammate 消息时，更新映射指向最新轮次，避免后续步骤倒流回 #1
+          newTurn.requestId = reqId;
+          turnByRequestId.set(reqId, newTurn);
+        }
         continue;
       }
 

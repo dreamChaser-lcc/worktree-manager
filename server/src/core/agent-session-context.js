@@ -1297,6 +1297,26 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         cacheHitRate: ms.cacheHitRate,
         modelCalls: ms.modelCalls
       },
+      mainModels: (mainUsage.models || [])
+        .map((mItem) => ({
+          model: mItem.model || mItem.modelId || '未知模型',
+          modelId: mItem.modelId || mItem.model || '',
+          modelCalls: Number(mItem.modelCalls || 0),
+          credit: roundUsageDecimal(mItem.credit || 0, 4),
+          hasCredit: Boolean(mItem.hasCredit),
+          inputTokens: Number(mItem.inputTokens || 0),
+          outputTokens: Number(mItem.outputTokens || 0),
+          thinkingTokens: Number(mItem.thinkingTokens || 0),
+          totalTokens: Number(mItem.totalTokens || 0),
+          cacheHitTokens: Number(mItem.cacheHitTokens || 0),
+          cacheMissTokens: Number(mItem.cacheMissTokens || 0),
+          cacheHitRate: computeCacheHitRate(mItem.cacheHitTokens, mItem.inputTokens)
+        }))
+        .sort((a, b) => {
+          if (b.credit !== a.credit) return b.credit - a.credit;
+          if (b.totalTokens !== a.totalTokens) return b.totalTokens - a.totalTokens;
+          return b.modelCalls - a.modelCalls;
+        }),
       subagentsSummary: {
         count: publicSubagents.length,
         credit: roundUsageDecimal(sessSubCredit, 4),

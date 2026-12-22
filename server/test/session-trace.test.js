@@ -232,6 +232,66 @@ describe('session-trace-parser 纯解析引擎', () => {
     expect(turn1.activities.some((a) => a.kind === 'tool' && a.verb === '读取' && a.target === 'a.js')).toBe(true);
   });
 
+  it('CodeBuddy teammate 子 Agent 多轮复用同一 conversationRequestId 时，每轮步骤归属各自轮次不倒流回 #1', () => {
+    const sharedReqId = 'req-teammate-shared-1';
+    const jsonl = toJsonl([
+      {
+        id: 'u1',
+        type: 'message',
+        role: 'user',
+        timestamp: 1700001000000,
+        providerData: { conversationRequestId: sharedReqId },
+        content: [{ type: 'input_text', text: '<teammate-message summary="初始任务">任务一</teammate-message>' }]
+      },
+      {
+        id: 'r1',
+        type: 'reasoning',
+        timestamp: 1700001001000,
+        providerData: { conversationRequestId: sharedReqId, messageId: 'm1', stepSeq: 1 },
+        rawContent: [{ type: 'reasoning_text', text: '第1轮思考' }]
+      },
+      {
+        id: 'u2',
+        type: 'message',
+        role: 'user',
+        timestamp: 1700001010000,
+        providerData: { conversationRequestId: sharedReqId },
+        content: [{ type: 'input_text', text: '<teammate-message summary="补充口径">任务二</teammate-message>' }]
+      },
+      {
+        id: 'r2',
+        type: 'reasoning',
+        timestamp: 1700001011000,
+        providerData: { conversationRequestId: sharedReqId, messageId: 'm2', stepSeq: 2 },
+        rawContent: [{ type: 'reasoning_text', text: '第2轮思考' }]
+      },
+      {
+        id: 'u3',
+        type: 'message',
+        role: 'user',
+        timestamp: 1700001020000,
+        providerData: { conversationRequestId: sharedReqId },
+        content: [{ type: 'input_text', text: '<teammate-message summary="同步确认">任务三</teammate-message>' }]
+      },
+      {
+        id: 'r3',
+        type: 'reasoning',
+        timestamp: 1700001021000,
+        providerData: { conversationRequestId: sharedReqId, messageId: 'm3', stepSeq: 3 },
+        rawContent: [{ type: 'reasoning_text', text: '第3轮思考' }]
+      }
+    ]);
+
+    const parsed = parseSessionTraceJsonl(jsonl, { provider: 'codebuddy', sessionId: 'agent-team-1' });
+    expect(parsed.turns).toHaveLength(3);
+    expect(parsed.turns[0].steps).toHaveLength(1);
+    expect(parsed.turns[0].steps[0].reasoning).toContain('第1轮思考');
+    expect(parsed.turns[1].steps).toHaveLength(1);
+    expect(parsed.turns[1].steps[0].reasoning).toContain('第2轮思考');
+    expect(parsed.turns[2].steps).toHaveLength(1);
+    expect(parsed.turns[2].steps[0].reasoning).toContain('第3轮思考');
+  });
+
   it('能透视展开 CodeBuddy PTC/REPL 子工具（ptc-execution）并精准计算 Edit 增删行数与语义动作摘要', () => {
     const ptcJsonl = toJsonl([
       {
@@ -882,6 +942,9 @@ describe('agent-session-context 多会话发现与 Trace 读取', () => {
     expect(res.models[1].creditSharePercent).toBe(25);
 
     expect(res.sessions[0].projectLabel).toBe('frontend');
+    expect(res.sessions[0].mainModels).toHaveLength(1);
+    expect(res.sessions[0].mainModels[0].model).toBe('DeepSeek-V4.1-Flash');
+    expect(res.sessions[0].mainModels[0].credit).toBe(10);
     expect(res.sessions[0].subagents).toHaveLength(1);
     expect(res.sessions[0].subagents[0].agentName).toBe('flowkit-analyst');
   });
