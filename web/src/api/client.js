@@ -311,3 +311,8 @@ export function linkFlowkitTaskToRequirement(requirementTaskId, flowkitTaskId) {
 export function killHerdrTerminal(address) {
   return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/kill`, {});
 }
+
+/** Agent 指挥台：按需统计指定需求工作目录下所有会话的 Token、积分与模型使用情况 */
+export function fetchRequirementUsageSummary(requirementTaskId) {
+  return getJson(`/api/agent-commander/requirements/${encodeURIComponent(requirementTaskId)}/usage`);
+}

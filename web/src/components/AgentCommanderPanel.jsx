@@ -19,6 +19,7 @@ import { toast } from '../utils/toast.js';
 import { DirectoryPicker } from './DirectoryPicker.jsx';
 import { FlowkitTaskDocViewer } from './FlowkitTaskDocViewer.jsx';
 import { RequirementWorktreeTab } from './RequirementWorktreeTab.jsx';
+import { RequirementUsageTab } from './RequirementUsageTab.jsx';
 import { RequirementTaskForm } from './RequirementTaskForm.jsx';
 import { AgentSessionViewer } from './AgentSessionViewer.jsx';
 
@@ -595,6 +596,9 @@ export function AgentCommanderPanel({
             : `已按 flowkit 进度拉起接力新会话（${result.cli?.label || result.cli?.id}）`
         );
         await refreshOverview({ silent: true });
+        if (result.launchResult?.terminalAddress) {
+          setSelectedTerminalAddress(result.launchResult.terminalAddress);
+        }
       } catch (err) {
         setActionError(err.message);
       }
@@ -1683,6 +1687,19 @@ export function AgentCommanderPanel({
                       {(selectedItem.projectList || []).length}
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSubTab === 'usage'}
+                    className={
+                      activeSubTab === 'usage'
+                        ? 'fusion-subtab fusion-subtab-active'
+                        : 'fusion-subtab'
+                    }
+                    onClick={() => setActiveSubTab('usage')}
+                  >
+                    <span>📊 消耗统计</span>
+                  </button>
                 </div>
 
                 {activeSubTab === 'terminal' ? (
@@ -1781,7 +1798,14 @@ export function AgentCommanderPanel({
                               </span>
                               {activeTerminalIsAgent ? (
                                 contextUsage ? (
-                                  <span className="agent-ctx-meter" title={contextUsage.label}>
+                                  <span
+                                    className="agent-ctx-meter"
+                                    title={
+                                      contextUsage.model
+                                        ? `${contextUsage.label} · 当前模型：${contextUsage.model}`
+                                        : contextUsage.label
+                                    }
+                                  >
                                     <span
                                       className={
                                         contextUsage.level === 'danger'
@@ -1826,6 +1850,15 @@ export function AgentCommanderPanel({
                                 disabled={pending.isPending(`term-read:${activeTerminal.address}`)}
                               >
                                 手动刷新
+                              </button>
+                              <button
+                                type="button"
+                                className="button-secondary"
+                                onClick={() => handleQuickResumeOrHandoff('resume')}
+                                disabled={pending.isPending('commander-quick:resume')}
+                                title="不发送任何指令，单纯以 --continue 恢复该需求上次会话"
+                              >
+                                {pending.isPending('commander-quick:resume') ? '恢复中…' : '🔄 恢复会话'}
                               </button>
                               {activeTerminalIsAgent ? (
                                 <button
@@ -2131,6 +2164,13 @@ export function AgentCommanderPanel({
                     }}
                     onOpenTablePage={() => onNavigateTab && onNavigateTab('requirements')}
                   />
+                </div>
+              ) : null}
+
+              {/* 子 Tab 4：消耗统计（按需点击获取该需求目录下全部会话的 Token、积分与模型分布） */}
+              {activeSubTab === 'usage' ? (
+                <div className="fusion-subtab-body">
+                  <RequirementUsageTab requirementItem={selectedItem} />
                 </div>
               ) : null}
             </div>
