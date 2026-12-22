@@ -2,6 +2,14 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.9 - 2026-12-22
+
+### 变更
+
+- **`agents/flowkit-analyst.md`**：在 P1 调研步骤中内置渐进式项目知识库查阅约定（若仓库存在 `.docs/llm-knowledge/overview.md`，先读 `overview.md` 定位业务域再按需读对应 `meta.yaml` 与域文档），替代外部 `kb-query` Skill 且仅在调研阶段按需触发。
+- **`agents/flowkit-implementer.md`**：内置低版本 WebView CSS 兼容要点（优先复用项目样式，避免 `gap`、`:has()`、`dvh`/`svh`、`inset`、`aspect-ratio` 等语法），明确 P3 不额外加载外部知识库/图谱类 Skill。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
 ## 0.5.8 - 2026-12-21
 
 ### 变更

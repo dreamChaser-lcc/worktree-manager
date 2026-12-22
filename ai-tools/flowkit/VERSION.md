@@ -1,5 +1,13 @@
 # 版本记录
 
+## 0.5.9
+
+2026-12-22。
+
+- **轻量内置项目分层知识库检索与低版本 CSS 兼容要点（替代易抢跑的外部 Skill，省 Token 提速）**：
+  - **`flowkit-analyst`（仅 P1 调研）**：目标仓库若自带分层知识库（如 `.docs/llm-knowledge/overview.md`），先读 `overview.md` 定位业务域再按需读对应 `meta.yaml` / 域文档与踩坑，避免整库盲扫；
+  - **`flowkit-implementer`（P3 实现）**：内置低版本 WebView CSS 兼容要点（优先复用项目已有 class，避免 `gap`、`:has()`、`dvh`/`svh`、`inset`、`aspect-ratio` 等语法），且直接以 `plan.md` 与源码为准，不再额外加载外部知识库检索/图谱 Skill 拖慢启动。
+
 ## 0.5.8
 
 2026-12-21。
