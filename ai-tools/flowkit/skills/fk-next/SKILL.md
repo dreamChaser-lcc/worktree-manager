@@ -18,10 +18,10 @@ description: flowkit 命令：把任务推进到下一阶段。当用户输入 /
   - 用户明确确认后运行 `node <脚本> gate <任务ID> g1 --confirm` → `node <脚本> advance <任务ID>` 进入 `P3-implement`；
   - 用户有修改意见则更新 `plan.md` 重新确认。
 - **处于 `P3-implement`（开发/调整已完成，待确认是否进入 P4 统一审查）**：
-  - 每次开发或代码调整完成都停在 P3 汇报改动文件与诊断结果，**绝不擅自启动 `flowkit-reviewer`**；
+  - `flowkit-implementer` 返回后，主 agent **直接信任并转述**改动文件与诊断结果，**严禁重跑 lint/`git diff`/单测/读业务源码或自动跑 `graphify update`**，每次改完都停在 P3 汇报，**绝不擅自启动 `flowkit-reviewer`**；
   - 用户确认开始统一审查：运行 `node <脚本> advance <任务ID>` 进入 `P4-selfcheck`，派 `flowkit-reviewer` 统一静态审查（查出阻断项修复后自动增量复审闭环）；
   - 用户选择跳过静态审查：直接进入测试三选一（直接收尾则 `gate g2 --confirm` → `advance --to P6-wrapup`；运行 `flowkit-tester` 则 `advance --to P5-verify`）；
-  - 用户继续提代码调整意见：留在 `P3-implement`，传 `resume` 唤醒原 `flowkit-implementer` 修改，改完再次停在 P3 汇报。
+  - 用户继续提代码调整意见：留在 `P3-implement`，传 `resume` 唤醒原 `flowkit-implementer` 修改（若涉及补充接口或实质范围/逻辑变更，要求其改完顺手原地 `Edit` 同步 `plan.md` 与按需 `apidoc.md`），改完再次停在 P3 汇报。
 - **处于 `P4-selfcheck`（静态审查已完成，待选择是否运行测试角色）**：
   - 确保代码审查阻断问题已清零并写入 `verification.md`；
   - 用统一提问格式向用户提供**测试三选一**：

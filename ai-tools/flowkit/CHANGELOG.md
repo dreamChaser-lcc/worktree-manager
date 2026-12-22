@@ -2,6 +2,26 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.8 - 2026-12-21
+
+### 变更
+
+- **`references/cross-cutting.md`、`references/phases.md`、`agents/flowkit-implementer.md`、`agents/flowkit-analyst.md`、`skills/flowkit/SKILL.md`、`skills/fk-next/SKILL.md`**：
+  - 新增「方案文档分级原地同步铁律」：明确补充正式接口、需求范围/口径变化、改动文件或核心逻辑变化等实质变更必须同步更新 `plan.md`（及按需 `apidoc.md`），纯样式/文案微调或修小 bug 不强制更新；
+  - 授权 `flowkit-implementer` 在 P3 实质变更改完代码后顺手原地 `Edit` 同步 `plan.md` 与 `apidoc.md`（大变更退回 P2 时仍由 `flowkit-analyst` 执笔），同时保持 `task.json` / `verification.md` / `self-test.json` 写边界不变；
+  - 明确原地替换规范：严禁只在顶部/底部追加“补充说明”而保留下文过时的拟定接口、旧改动清单或已解决的待确认项。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
+## 0.5.7 - 2026-12-21
+
+### 变更
+
+- **`references/phases.md`、`references/cross-cutting.md`、`skills/flowkit/SKILL.md`、`skills/fk-next/SKILL.md`**：
+  - 补齐与 `analyst` 对称的主会话轻量化硬禁令：`flowkit-implementer` 返回后，主 Agent 必须直接信任并转述其汇报的改动清单与诊断结果，严禁重跑 `eslint` / `git diff` / 单测、严禁读业务源码二次核对或手写临时验证脚本，直接停在 P3 等用户确认；
+  - 明确 P3 阶段主 Agent 与 `flowkit-implementer` 默认不自动执行目标仓库规则触发的 `graphify update`、知识图谱/索引重建、全量构建等耗时后置命令（仅用户明确要求时执行）。
+- **`agents/flowkit-implementer.md`**：约束中明确不自动跑 `graphify update` 等后置耗时命令；输出报告要求附带实际执行的 lint/诊断命令及结果，便于主 Agent 零复核直接转述。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
 ## 0.5.6 - 2026-12-18
 
 ### 变更

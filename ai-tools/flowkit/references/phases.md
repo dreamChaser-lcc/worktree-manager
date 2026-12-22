@@ -10,7 +10,9 @@
 - **主会话轻量化铁律（核心省 Token）**：
   - 主 agent 只做极轻的流程编排、元数据登记、用户沟通与 Gate 推进，**将主会话上下文控制在轻量区间**；
   - **禁止主 agent 在 P0/P1 批量看大量需求/设计截图（`ViewImage`）或深度翻阅业务源码**——只需把原始链接、图片路径与文字说明登记进 `input.md`，看图、读 Figma、翻源码和直接写入 `plan.md`/`apidoc.md` 一律交给 `flowkit-analyst` 在独立子上下文完成；
-  - 子 agent 完成后**只向主 agent 返回精简要点摘要与文档路径**（严禁把几十 KB 完整方案塞回主会话）；主 agent 拿到摘要后直接汇报给用户，**严禁主 agent 再自己重复翻一遍业务源码去二次核对**。
+  - 子 agent 完成后**只向主 agent 返回精简要点摘要与文档路径**（严禁把几十 KB 完整方案塞回主会话）；主 agent 拿到摘要后直接汇报给用户，**严禁主 agent 再自己重复翻一遍业务源码去二次核对**；
+  - **`flowkit-implementer` 返回后严禁主 agent 重复复检（强制）**：基础 lint / 语法 / `git diff --check` 已由 `flowkit-implementer` 完成，深度审查统一留给用户确认后的 P4 `flowkit-reviewer`，测试留给 P5 `flowkit-tester`。`implementer` 返回后，主 agent **必须直接信任并转述其汇报的改动清单与诊断结果**，严禁主 agent 自己再跑 `eslint` / `git diff`（含全量 diff 或 `git diff --check`）/ `npm run test*` / `node --test`，严禁 `Read`/`Grep` 业务源码二次核对，严禁手写临时脚本做模拟测试；
+  - **禁止默认触发耗时后置命令**：P3 阶段主 agent 与 `flowkit-implementer` 默认**不自动执行** `graphify update .`、知识图谱/索引重建、全量构建等项目级规则（如目标仓库 `CLAUDE.md` / `AGENTS.md`）触发的非必要耗时命令（避免每轮微调白等并弄脏工作区），仅在用户明确要求时执行。
 - **同会话单角色单实例强制复用铁律（详见 `references/cross-cutting.md` §6）**：
   - 主 agent 派发任一子 agent 后，务必记住该角色返回末尾的 `[Agent ID: agent-...]`，建立本会话角色映射（`analyst` / `implementer` / `reviewer` / `tester` 各 1 个）；
   - **严禁在同一主会话内重复新建同角色子 agent**：
@@ -63,7 +65,8 @@
 ## P3 开发（开发/调整完先停下汇报，绝不自动跑 `flowkit-reviewer`）
 
 - 派 `flowkit-implementer`（极小单文件任务可主 agent）严格按已确认的 `plan.md` 实现代码，每完成独立部分即时跑诊断清零语法/类型错误。**若同一次主会话内已经开过 `flowkit-implementer`（例如方案调整后重构、用户提多轮微调），必须传 `resume: "<implementerAgentId>"` 复用原实例，严禁重开新实例。**
-- **严禁自动进入 P4 审查**：无论是 P3 首次开发完成，还是后续你根据用户意见做了多轮代码调整/重构，**每次改完都必须停留在 `P3-implement`**，先向用户汇报改动文件清单、变更要点与 lint/诊断结果，并用统一提问格式请用户决定下一步：
+- **P3 实质变更同步更新方案文档**：若本次在 P3 遇到**补充正式接口、接口口径变化、需求范围/逻辑或改动文件变更**等实质调整（无需退回 P2 重做调研时），主 agent 在派发/唤醒 `flowkit-implementer` 时一并要求其改完代码后**顺手原地 `Edit` 更新 `<任务目录>/plan.md` 对应小节**（替换旧接口表/改动清单、清理已解决的「待确认」项，严禁仅在顶部贴补丁留旧正文；涉及正式接口时同步创建或更新 `apidoc.md`）；若为大范围需求变更需退回 P2 重新确认 G1，则 `resume` 原 `flowkit-analyst` 原地更新 `plan.md`。纯样式微调/文案微改/修小 bug 不强制改 `plan.md`。
+- **严禁重复复检与自动进入 P4 审查**：`flowkit-implementer` 返回后，主 agent **严禁再自己跑 `eslint` / `git diff` / 单测 / `graphify update`、严禁读业务源码或写临时测试脚本复核**；无论是 P3 首次开发完成，还是后续你根据用户意见做了多轮代码调整/重构，**每次改完都必须直接转述子 agent 汇报并停留在 `P3-implement`**，先向用户汇报改动文件清单、变更要点与 lint/诊断结果，并用统一提问格式请用户决定下一步：
   - **选项 ①（推荐）：确认当前代码改动，进入 P4 统一静态代码审查（`flowkit-reviewer`）**；
   - **选项 ②：跳过静态审查，直接进入测试三选一或收尾**（如用户选择跳过审查直接收尾，运行 `gate <任务ID> g2 --confirm` → `advance <任务ID> --to P6-wrapup`；若选择跳过审查直接派 `flowkit-tester`，运行 `advance <任务ID> --to P5-verify`）；
   - **用户直接提出继续调整/微调意见**：保持在 `P3-implement`，`resume` 原 `flowkit-implementer` 修改代码，改完再次停在 P3 汇报，直到用户全部调整满意并确认后才统一进 P4。

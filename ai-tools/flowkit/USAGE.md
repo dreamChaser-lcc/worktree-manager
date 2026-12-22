@@ -1,4 +1,4 @@
-# flowkit 使用指南（v0.5.3）
+# flowkit 使用指南（v0.5.8）
 
 > [!IMPORTANT]
 > **文档同步维护约定**：每次修改或升级 `flowkit` 的阶段流程、命令、角色分工、门控或参考规则时，**必须同步更新本 `USAGE.md`**（以及 `README.md`、`VERSION.md`、`CHANGELOG.md`），并重新执行部署脚本同步全局副本。

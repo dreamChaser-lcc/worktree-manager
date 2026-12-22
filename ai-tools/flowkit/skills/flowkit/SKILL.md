@@ -34,7 +34,7 @@ description: 前端需求开发工作流，适用于按规范流程完成需求�
 | `P1-research` 需求分析与调研 | **开场必确认项目画像**（有画像确认是否沿用，无画像当场起草确认建立）；逐轮澄清疑问（答完不重复复述）；派 `flowkit-analyst` 深度调研 | `input.md` 澄清结论、项目画像 |
 | `P2-plan` 技术方案 | 基于调研产出扎实完整的**技术方案 `plan.md`**（不在此阶段捆绑写测试用例和 `self-test.json`） | `plan.md` |
 | **G1** | 用户确认技术方案 `plan.md` 后才允许写代码 | — |
-| `P3-implement` 开发 | 派 `flowkit-implementer` 实现代码并跑即时诊断；**每次开发/调整完先停在 P3 汇报改动，绝不自动跑 `flowkit-reviewer`**（用户可连续多轮微调，确认后再统一审查，也支持跳过审查直达测试/收尾） | 代码改动 |
+| `P3-implement` 开发 | 派 `flowkit-implementer` 实现代码并跑即时诊断；**主 Agent 直接转述汇报并停在 P3，严禁重跑 lint/`git diff`/单测/读源码或跑 `graphify update`，也绝不自动跑 `flowkit-reviewer`**（用户可连续多轮微调，确认后再统一审查，也支持跳过审查直达测试/收尾） | 代码改动 |
 | `P4-selfcheck` 统一静态审查 | 用户确认后进入：派 `flowkit-reviewer` 一次性统一只读静态审查（查出阻断项交原 `implementer` 修复并自动增量复审闭环）；完成后提供**测试三选一**（①直接跳 P6 收尾 ②派 `flowkit-tester` 仅生成用例与自测卡片 ③派 `flowkit-tester` 含浏览器实测） | `verification.md` |
 | `P5-verify` 测试与验收（按需） | 选 ② 或 ③ 时进入：由独立 **`flowkit-tester`** 子 agent 生成用例、补全 `self-test.json` 及按需跑浏览器实测 | `测试用例与自测结果.md`、`self-test.json` |
 | **G2** | 选 ① 时随跳过确认置位；选 ②/③ 时用户确认测试与验收结果后置位 | — |
@@ -55,9 +55,9 @@ description: 前端需求开发工作流，适用于按规范流程完成需求�
 
 ## 4. 四角色分工（主会话瘦身 + 同会话单角色单实例强制复用）
 
-常规需求（无论单项目还是多项目）默认通过子 agent 隔离重度上下文；主 agent 严禁在 P0/P1 批量看大图或深度翻源码，仅做轻量编排与用户沟通；仅单文件几行配置/文案的微型改动可由主 agent 直做（同样必写 `plan.md` 经 G1 确认）：
+常规需求（无论单项目还是多项目）默认通过子 agent 隔离重度上下文；主 agent 严禁在 P0/P1 批量看大图或深度翻源码，也严禁在 `implementer` 返回后重复跑 lint/`git diff`/单测/读源码或自动执行 `graphify update` 等耗时后置命令，仅做轻量编排与用户沟通；仅单文件几行配置/文案的微型改动可由主 agent 直做（同样必写 `plan.md` 经 G1 确认）：
 - **`flowkit-analyst`**（调研与方案落盘）：在独立上下文中翻源码 / 需求截图 / Figma / 接口，**直接落盘 `<任务目录>/plan.md`（及按需 `apidoc.md`、`knowledge-draft.md`）** 并仅回传精简要点摘要与 `[Agent ID]`，严禁修改业务代码；
-- **`flowkit-implementer`**（开发实现）：按 G1 确认的 `plan.md` 写代码、调整重构与修阻断项；
+- **`flowkit-implementer`**（开发实现）：按 G1 确认的 `plan.md` 写代码、调整重构与修阻断项；若 P3 遇到补充正式接口、范围/核心逻辑变化等实质变更，改完代码顺手原地 `Edit` 同步 `plan.md`（及按需 `apidoc.md`），严禁只贴补丁留旧正文；
 - **`flowkit-reviewer`**（只读审查）：P4 独立静态 Code Review 与增量复审；
 - **`flowkit-tester`**（独立测试验收）：代码完成后按用户选择单独启动，负责生成《测试用例与自测结果.md》、维护 `self-test.json` 及可选浏览器实测，绝不改业务代码。
 
