@@ -69,13 +69,42 @@ function resolveStateFile(terminalId) {
   return path.join(STATUS_DIR, `${normalizedId}.state`);
 }
 
+// Per-terminal session binding metadata for worktree-manager / Herdr UI
+// so multiple CodeBuddy terminals in the same cwd never hijack each other's session trace.
+function resolveMetaFile(terminalId) {
+  const normalizedId = String(terminalId || '').trim();
+  if (!normalizedId || !/^[A-Za-z0-9._-]+$/.test(normalizedId)) return null;
+  return path.join(STATUS_DIR, `${normalizedId}.meta.json`);
+}
+
 function writeState(stateFile, state) {
   fs.mkdirSync(STATUS_DIR, { recursive: true });
   fs.writeFileSync(stateFile, state, 'utf8');
 }
 
+function writeTerminalMeta(terminalId, event) {
+  const metaFile = resolveMetaFile(terminalId);
+  if (!metaFile || !event || typeof event !== 'object') return;
+  const sessionId = typeof event.session_id === 'string' ? event.session_id.trim() : '';
+  const transcriptPath = typeof event.transcript_path === 'string' ? event.transcript_path.trim() : '';
+  const cwd = typeof event.cwd === 'string' ? event.cwd.trim() : '';
+  if (!sessionId && !transcriptPath) return;
+
+  fs.mkdirSync(STATUS_DIR, { recursive: true });
+  const payload = {
+    terminalId: String(terminalId).trim(),
+    sessionId,
+    transcriptPath,
+    cwd,
+    eventName: typeof event.hook_event_name === 'string' ? event.hook_event_name : '',
+    updatedAt: Date.now(),
+  };
+  fs.writeFileSync(metaFile, JSON.stringify(payload), 'utf8');
+}
+
 async function main() {
-  const stateFile = resolveStateFile(process.env.HC_TERMINAL_ID);
+  const terminalId = process.env.HC_TERMINAL_ID;
+  const stateFile = resolveStateFile(terminalId);
   if (!stateFile) return;
 
   let input = '';
@@ -86,6 +115,15 @@ async function main() {
     event = JSON.parse(input);
   } catch {
     return;
+  }
+
+  // Record terminal -> session binding even if this event doesn't change OSC 7501 state.
+  if (event?.hook_event_name !== 'SessionEnd') {
+    try {
+      writeTerminalMeta(terminalId, event);
+    } catch {
+      // Ignore metadata write failures so hook never disrupts CodeBuddy.
+    }
   }
 
   const report = decide(event);
@@ -99,6 +137,6 @@ async function main() {
   }
 }
 
-module.exports = { EVENTS, decide, resolveStateFile };
+module.exports = { EVENTS, decide, resolveStateFile, resolveMetaFile, writeTerminalMeta };
 
 if (require.main === module) main().catch(() => {});

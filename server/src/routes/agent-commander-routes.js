@@ -25,11 +25,30 @@ import {
   sendTextToHerdrTerminal
 } from '../core/herdr-agent-runner.js';
 import { NotFoundError, ValidationError } from '../core/errors.js';
-import { readSessionContextForCwd, readSessionTraceForCwd } from '../core/agent-session-context.js';
+import {
+  readSessionContextForCwd,
+  readSessionTraceForCwd,
+  readTerminalSessionBinding,
+  readUsageSummaryForDirectories
+} from '../core/agent-session-context.js';
 
 // 缓存终端地址 -> 元信息（cwd / 是否为 Agent 终端 / 屏幕动态识别结果），避免普通 shell 终端错挂 Agent 思考链路
 const terminalCwdCache = new Map();
 const terminalMetaCache = new Map(); // address -> { cwd, tabName, agent, paneApp, turn, labels, isAgentTerminal, agentKind, screenDetectedAgent }
+
+/** 收集同目录下已被其他活跃终端通过 hook 绑定的 sessionId，防止尚未触发 hook 的旧终端被新终端串台抢占 */
+function collectOtherClaimedSessionIdsForCwd(cwd, selfAddress) {
+  const result = new Set();
+  const targetNorm = normalizeFolderPath(cwd);
+  if (!targetNorm) return result;
+  for (const [addr, meta] of terminalMetaCache.entries()) {
+    if (!addr || addr === selfAddress) continue;
+    if (normalizeFolderPath(meta?.cwd) !== targetNorm) continue;
+    const binding = readTerminalSessionBinding(addr);
+    if (binding?.sessionId) result.add(binding.sessionId);
+  }
+  return result;
+}
 
 function updateTerminalMetaCache(termItem) {
   if (!termItem?.address) return;
@@ -216,44 +235,76 @@ function matchTerminalsForRequirement(allTerminals, requirementRecord, workspace
     if (projectItem.worktreePath) candidateFolderSet.add(normalizeFolderPath(projectItem.worktreePath));
   }
 
-  return allTerminals
-    .filter((terminalItem) => {
-      if (terminalItem.labels?.requirementId && String(terminalItem.labels.requirementId) === String(requirementRecord.id)) {
+  const matchedTerminals = allTerminals.filter((terminalItem) => {
+    if (terminalItem.labels?.requirementId && String(terminalItem.labels.requirementId) === String(requirementRecord.id)) {
+      return true;
+    }
+    if (flowkitTaskId && terminalItem.labels?.flowkitTaskId === flowkitTaskId) {
+      return true;
+    }
+    const cwdNorm = normalizeFolderPath(terminalItem.cwd);
+    const spaceNorm = normalizeFolderPath(terminalItem.spaceFolder);
+    for (const folderNorm of candidateFolderSet) {
+      if (!folderNorm) continue;
+      if (
+        cwdNorm === folderNorm ||
+        cwdNorm.startsWith(`${folderNorm}\\`) ||
+        spaceNorm === folderNorm
+      ) {
         return true;
       }
-      if (flowkitTaskId && terminalItem.labels?.flowkitTaskId === flowkitTaskId) {
-        return true;
+    }
+    return false;
+  });
+
+  // 收集同一工作目录下已通过 hook 精准绑定的 sessionId，防止尚未触发 hook 的旧终端被新终端抢占最新会话
+  const claimedSessionsByCwd = new Map();
+  for (const terminalItem of matchedTerminals) {
+    const binding = readTerminalSessionBinding(terminalItem.address);
+    if (!binding?.sessionId) continue;
+    const cwdKey = normalizeFolderPath(terminalItem.cwd);
+    if (!claimedSessionsByCwd.has(cwdKey)) claimedSessionsByCwd.set(cwdKey, new Map());
+    claimedSessionsByCwd.get(cwdKey).set(terminalItem.address, binding.sessionId);
+  }
+
+  return matchedTerminals.map((terminalItem) => {
+    updateTerminalMetaCache(terminalItem);
+    const cachedMeta = terminalMetaCache.get(terminalItem.address);
+    const isAgentTerminal = Boolean(terminalItem.isAgentTerminal || cachedMeta?.isAgentTerminal);
+    const agentKind = isAgentTerminal ? (terminalItem.agentKind || cachedMeta?.agentKind || 'agent') : 'shell';
+    if (!isAgentTerminal) {
+      return {
+        ...terminalItem,
+        isAgentTerminal: false,
+        agentKind: 'shell',
+        turn: 0,
+        sessionContext: null,
+        contextWarningLevel: 'normal'
+      };
+    }
+    const cwdKey = normalizeFolderPath(terminalItem.cwd);
+    const claimedMap = claimedSessionsByCwd.get(cwdKey);
+    const excludeSessionIds = new Set();
+    if (claimedMap) {
+      for (const [addr, sid] of claimedMap.entries()) {
+        if (addr !== terminalItem.address) excludeSessionIds.add(sid);
       }
-      const cwdNorm = normalizeFolderPath(terminalItem.cwd);
-      const spaceNorm = normalizeFolderPath(terminalItem.spaceFolder);
-      for (const folderNorm of candidateFolderSet) {
-        if (!folderNorm) continue;
-        if (
-          cwdNorm === folderNorm ||
-          cwdNorm.startsWith(`${folderNorm}\\`) ||
-          spaceNorm === folderNorm
-        ) {
-          return true;
-        }
-      }
-      return false;
-    })
-    .map((terminalItem) => {
-      updateTerminalMetaCache(terminalItem);
-      const cachedMeta = terminalMetaCache.get(terminalItem.address);
-      const isAgentTerminal = Boolean(terminalItem.isAgentTerminal || cachedMeta?.isAgentTerminal);
-      const agentKind = isAgentTerminal ? (terminalItem.agentKind || cachedMeta?.agentKind || 'agent') : 'shell';
-      if (!isAgentTerminal) {
-        return {
-          ...terminalItem,
-          isAgentTerminal: false,
-          agentKind: 'shell',
-          turn: 0,
-          sessionContext: null,
-          contextWarningLevel: 'normal'
-        };
-      }
-      const sessionContext = readSessionContextForCwd(terminalItem.cwd);
+    }
+    const sessionContext = readSessionContextForCwd(terminalItem.cwd, {
+      terminalAddress: terminalItem.address,
+      excludeSessionIds
+    });
+    const rawTabName = String(terminalItem.tabName || '').trim();
+    const compactSessionTitle = sessionContext?.title
+      ? sessionContext.title.length > 18
+        ? `${sessionContext.title.slice(0, 18)}…`
+        : sessionContext.title
+      : '';
+    const enrichedTabName =
+      /^\d+$/.test(rawTabName) && compactSessionTitle ? `${rawTabName} · ${compactSessionTitle}` : terminalItem.tabName;
+    if (enrichedTabName !== terminalItem.tabName) {
+      terminalItem = { ...terminalItem, tabName: enrichedTabName };
+    }
       const effectiveTurn = Math.max(
         Number(terminalItem.turn || 0),
         Number(sessionContext?.turns || 0)
@@ -1185,9 +1236,14 @@ export function registerAgentCommanderRoutes(router) {
         screenDetectedAgent: detected.reason === 'screen-signature' ? true : Boolean(cachedMeta.screenDetectedAgent && isAgentTerminal)
       });
     }
+    const excludeSessionIds = collectOtherClaimedSessionIdsForCwd(cachedCwd, address);
     const sessionContext =
       isAgentTerminal && cachedCwd
-        ? readSessionContextForCwd(cachedCwd, { terminalOutput: output })
+        ? readSessionContextForCwd(cachedCwd, {
+            terminalAddress: address,
+            excludeSessionIds,
+            terminalOutput: output
+          })
         : null;
     context.body = {
       address,
@@ -1264,7 +1320,14 @@ export function registerAgentCommanderRoutes(router) {
         ? Math.max(0, Math.min(200, Math.round(Number(rawMaxTurns))))
         : 50;
 
-    const result = readSessionTraceForCwd(targetCwd, { sessionId, subagentId, maxTurns });
+    const excludeSessionIds = collectOtherClaimedSessionIdsForCwd(targetCwd, address);
+    const result = readSessionTraceForCwd(targetCwd, {
+      terminalAddress: address,
+      sessionId,
+      excludeSessionIds,
+      subagentId,
+      maxTurns
+    });
     context.body = {
       address,
       cwd: targetCwd,
@@ -1284,5 +1347,51 @@ export function registerAgentCommanderRoutes(router) {
 
   router.post('/api/agent-commander/terminal/:address/kill', async (context) => {
     context.body = killHerdrTerminal(context.params.address);
+  });
+
+  /** 按需统计单个需求工作目录下所有会话（含历史接力与子 Agent）的 Token、积分与模型分布 */
+  router.get('/api/agent-commander/requirements/:id/usage', async (context) => {
+    const taskId = String(context.params.id || '').trim();
+    const requirementRecord = await persistenceManager.findRequirementTaskById(taskId);
+    if (!requirementRecord) {
+      throw new NotFoundError(`未找到需求任务：${taskId}`);
+    }
+    const { workspaceRoot } = resolveRequirementDirectoryOptions(requirementRecord);
+    const directoryTargets = [];
+    for (const proj of requirementRecord.projectList || []) {
+      if (proj?.worktreePath) {
+        directoryTargets.push({
+          label: proj.projectName || path.basename(proj.worktreePath),
+          path: proj.worktreePath,
+          isRoot: false
+        });
+      }
+    }
+    if (workspaceRoot) {
+      directoryTargets.push({
+        label: '需求工作区',
+        path: workspaceRoot,
+        isRoot: true
+      });
+    }
+    // 若该需求尚未创建任何 worktree 且无独立 workspaceRoot，则回退扫描关联主仓库目录
+    if (directoryTargets.length === 0) {
+      for (const proj of requirementRecord.projectList || []) {
+        if (proj?.repoPath) {
+          directoryTargets.push({
+            label: proj.projectName || path.basename(proj.repoPath),
+            path: proj.repoPath,
+            isRoot: false
+          });
+        }
+      }
+    }
+
+    const result = readUsageSummaryForDirectories(directoryTargets);
+    context.body = {
+      requirementTaskId: requirementRecord.id,
+      requirementName: requirementRecord.requirementName || '',
+      ...result
+    };
   });
 }

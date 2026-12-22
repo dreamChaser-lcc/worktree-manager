@@ -1895,3 +1895,231 @@ export function attachSubagentTracesToMainTrace(mainTrace, subagentEntries = [])
     }
   };
 }
+
+/**
+ * 轻量高速会话消耗统计解析器（专用于按需目录/需求用量统计，不构造完整思考正文与工具输出）。
+ * 复用 extractStepUsage 与 messageId 去重逻辑，确保统计口径与思考链路 100% 一致，同时按模型维度拆分。
+ */
+export function summarizeSessionUsageJsonl(jsonlText, options = {}) {
+  const text = String(jsonlText || '');
+  const lines = text.split(/\r?\n/);
+
+  let detectedProvider = options.provider || '';
+  let detectedSessionId = options.sessionId || '';
+  let detectedStoreId = '';
+  let detectedAgentName = '';
+  let isSubAgent = false;
+  let sessionCwd = '';
+  let sessionTitle = '';
+  let firstUserPrompt = '';
+  let startedAtMs = 0;
+  let endedAtMs = 0;
+  let turns = 0;
+
+  const countedStepKeys = new Set();
+  const modelMap = new Map(); // modelKey -> bucket
+
+  let totalModelCalls = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalThinkingTokens = 0;
+  let totalTokens = 0;
+  let totalCacheHitTokens = 0;
+  let totalCacheMissTokens = 0;
+  let totalCacheWriteTokens = 0;
+  let totalCredit = 0;
+  let hasCredit = false;
+  let latestModel = '';
+
+  const recordUsage = (dedupKey, usage) => {
+    if (!usage) return;
+    if (dedupKey && countedStepKeys.has(dedupKey)) return;
+    if (dedupKey) countedStepKeys.add(dedupKey);
+
+    totalModelCalls += 1;
+    totalInputTokens += usage.inputTokens;
+    totalOutputTokens += usage.outputTokens;
+    totalThinkingTokens += usage.thinkingTokens;
+    totalTokens += usage.totalTokens;
+    totalCacheHitTokens += usage.cacheHitTokens;
+    totalCacheMissTokens += usage.cacheMissTokens;
+    totalCacheWriteTokens += usage.cacheWriteTokens;
+    if (usage.hasCredit) {
+      totalCredit += usage.credit;
+      hasCredit = true;
+    }
+
+    const modelLabel = String(usage.model || usage.modelId || '未知模型').trim() || '未知模型';
+    const modelId = String(usage.modelId || usage.model || '').trim();
+    latestModel = modelLabel;
+    const bucketKey = (modelId || modelLabel).toLowerCase();
+    let bucket = modelMap.get(bucketKey);
+    if (!bucket) {
+      bucket = {
+        model: modelLabel,
+        modelId: modelId || modelLabel,
+        modelCalls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
+        cacheHitTokens: 0,
+        cacheMissTokens: 0,
+        cacheWriteTokens: 0,
+        credit: 0,
+        hasCredit: false
+      };
+      modelMap.set(bucketKey, bucket);
+    }
+    bucket.modelCalls += 1;
+    bucket.inputTokens += usage.inputTokens;
+    bucket.outputTokens += usage.outputTokens;
+    bucket.thinkingTokens += usage.thinkingTokens;
+    bucket.totalTokens += usage.totalTokens;
+    bucket.cacheHitTokens += usage.cacheHitTokens;
+    bucket.cacheMissTokens += usage.cacheMissTokens;
+    bucket.cacheWriteTokens += usage.cacheWriteTokens;
+    if (usage.hasCredit) {
+      bucket.credit += usage.credit;
+      bucket.hasCredit = true;
+    }
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i].trim();
+    if (!rawLine) continue;
+    // 快速跳过既无 usage 也非元数据的超长工具结果行，降低大文件 JSON.parse 开销
+    if (
+      rawLine.includes('"type":"ptc-execution"') ||
+      rawLine.includes('"type":"function_call_result"') ||
+      rawLine.includes('"type":"credit-usage"')
+    ) {
+      continue;
+    }
+    let record;
+    try {
+      record = JSON.parse(rawLine);
+    } catch {
+      continue;
+    }
+    if (!record || typeof record !== 'object') continue;
+
+    if (!detectedSessionId && typeof record.sessionId === 'string' && record.sessionId) {
+      detectedSessionId = record.sessionId;
+    }
+    if (!detectedStoreId && typeof record.storeId === 'string' && record.storeId) {
+      detectedStoreId = record.storeId;
+    }
+    if (!sessionCwd && typeof record.cwd === 'string' && record.cwd) {
+      sessionCwd = record.cwd;
+    }
+    const ts =
+      typeof record.timestamp === 'number'
+        ? record.timestamp
+        : typeof record.timestamp === 'string'
+          ? Date.parse(record.timestamp) || 0
+          : 0;
+    if (ts > 0) {
+      if (!startedAtMs || ts < startedAtMs) startedAtMs = ts;
+      if (ts > endedAtMs) endedAtMs = ts;
+    }
+
+    if (record.type === 'ai-title' && typeof record.title === 'string' && record.title.trim()) {
+      sessionTitle = record.title.trim();
+      continue;
+    }
+    if (record.type === 'summary' && !sessionTitle && typeof record.summary === 'string' && record.summary.trim()) {
+      sessionTitle = record.summary.trim();
+      continue;
+    }
+
+    const pd = record.providerData && typeof record.providerData === 'object' ? record.providerData : null;
+    if (pd) {
+      if (!detectedAgentName && typeof pd.agent === 'string' && pd.agent && pd.agent !== 'cli') {
+        detectedAgentName = pd.agent;
+      }
+      if (pd.isSubAgent) isSubAgent = true;
+    }
+
+    // CodeBuddy 格式
+    if (record.type === 'message' && record.role === 'user') {
+      if (!detectedProvider) detectedProvider = 'codebuddy';
+      const promptText = extractUserPromptText(record.content);
+      if (promptText) {
+        turns += 1;
+        if (!firstUserPrompt) firstUserPrompt = promptText;
+      }
+      continue;
+    }
+    if (record.type === 'function_call' || (record.type === 'message' && record.role === 'assistant')) {
+      if (!detectedProvider) detectedProvider = 'codebuddy';
+      const usage = extractStepUsage(record);
+      if (usage) {
+        const reqId = pd?.conversationRequestId || extractRequestIdFromMeta(record) || '';
+        const stepKey = pd?.messageId || (reqId && pd?.stepSeq ? `${reqId}:step-${pd.stepSeq}` : record.id);
+        recordUsage(stepKey, usage);
+      }
+      continue;
+    }
+
+    // Claude Code 格式
+    if (record.type === 'user' && record.message) {
+      if (!detectedProvider) detectedProvider = 'claude';
+      const cList = Array.isArray(record.message.content) ? record.message.content : null;
+      const isToolResult = cList && cList.some((b) => b?.type === 'tool_result');
+      if (!isToolResult) {
+        const promptText = extractUserPromptText(record.message.content);
+        if (promptText) {
+          turns += 1;
+          if (!firstUserPrompt) firstUserPrompt = promptText;
+        }
+      }
+      continue;
+    }
+    if (record.type === 'assistant' && record.message) {
+      if (!detectedProvider) detectedProvider = 'claude';
+      const usage = extractStepUsage(record);
+      if (usage) {
+        const stepKey = record.message.id || record.uuid || `claude-${i}`;
+        recordUsage(stepKey, usage);
+      }
+    }
+  }
+
+  const models = Array.from(modelMap.values())
+    .map((b) => ({
+      ...b,
+      credit: roundDecimal(b.credit, 4),
+      cacheHitRate: computeCacheHitRate(b.cacheHitTokens, b.inputTokens)
+    }))
+    .sort((a, b) => (b.credit - a.credit) || (b.totalTokens - a.totalTokens));
+
+  return {
+    provider: detectedProvider || 'unknown',
+    sessionId: detectedSessionId,
+    storeId: detectedStoreId,
+    agentName: detectedAgentName,
+    isSubAgent,
+    cwd: sessionCwd,
+    title: sessionTitle || firstUserPrompt || '',
+    model: latestModel || models[0]?.model || '',
+    turns,
+    startedAt: startedAtMs ? new Date(startedAtMs).toISOString() : null,
+    endedAt: endedAtMs ? new Date(endedAtMs).toISOString() : null,
+    summary: {
+      turns,
+      modelCalls: totalModelCalls,
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      thinkingTokens: totalThinkingTokens,
+      totalTokens,
+      cacheHitTokens: totalCacheHitTokens,
+      cacheMissTokens: totalCacheMissTokens,
+      cacheWriteTokens: totalCacheWriteTokens,
+      cacheHitRate: computeCacheHitRate(totalCacheHitTokens, totalInputTokens),
+      credit: roundDecimal(totalCredit, 4),
+      hasCredit
+    },
+    models
+  };
+}

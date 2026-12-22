@@ -1,8 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../src/app.js';
+import { persistenceManager } from '../src/storage/persistence-manager.js';
 import { detectHerdrTerminalAgentInfo } from '../src/core/herdr-agent-runner.js';
 import { startTestServer } from './helpers/test-server.js';
 
@@ -125,5 +126,35 @@ describe('Agent 指挥台接口', () => {
     );
     expect(manuallyLaunchedAgent.isAgentTerminal).toBe(true);
     expect(manuallyLaunchedAgent.reason).toBe('screen-signature');
+  });
+
+  it('requirements/:id/usage 接口不存在需求时返回 404，存在需求时返回结构化统计结果', async () => {
+    const missing = await requestJson('GET', '/api/agent-commander/requirements/nonexistent-id/usage');
+    expect(missing.status).toBe(404);
+
+    const reqId = 'req-usage-test-1';
+    const spy = vi.spyOn(persistenceManager, 'findRequirementTaskById').mockResolvedValueOnce({
+      id: reqId,
+      requirementName: '用量统计测试需求',
+      branchName: 'feat/usage-test',
+      projectList: [
+        {
+          projectName: 'demo-web',
+          repoPath: path.join(tempRootDirectory, 'repo', 'demo-web'),
+          worktreePath: path.join(tempRootDirectory, 'wt', 'demo-web')
+        }
+      ]
+    });
+
+    try {
+      const usageRes = await requestJson('GET', `/api/agent-commander/requirements/${encodeURIComponent(reqId)}/usage`);
+      expect(usageRes.status).toBe(200);
+      expect(usageRes.body.requirementTaskId).toBe(reqId);
+      expect(usageRes.body.summary).toBeTruthy();
+      expect(Array.isArray(usageRes.body.models)).toBe(true);
+      expect(Array.isArray(usageRes.body.sessions)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

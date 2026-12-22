@@ -5,7 +5,10 @@ import path from 'node:path';
 import { parseSessionTraceJsonl, computeCacheHitRate, stripAnsiCodes } from '../src/core/session-trace-parser.js';
 import {
   listSessionFilesForCwd,
+  readSessionContextForCwd,
   readSessionTraceForCwd,
+  readTerminalSessionBinding,
+  readUsageSummaryForDirectories,
   resolveContextWarningLevel
 } from '../src/core/agent-session-context.js';
 
@@ -778,5 +781,202 @@ describe('agent-session-context 多会话发现与 Trace 读取', () => {
     // 无真实 token 时才回退按轮数估算
     expect(resolveContextWarningLevel({ usedTokens: 0, maxTokens: 1000000, percent: 0, turns: 26 })).toBe('danger');
     expect(resolveContextWarningLevel({ usedTokens: 0, maxTokens: 1000000, percent: 0, turns: 16 })).toBe('warning');
+  });
+
+  it('readUsageSummaryForDirectories 能按需求多目录聚合全部会话与子 Agent，并按模型拆分积分与 Token', () => {
+    const fakeRoot = path.join(tempRoot, 'cb-usage-projects');
+    const dirA = path.join(fakeRoot, 'd-ws-req1-frontend');
+    const subDirA = path.join(dirA, 'sess-a', 'subagents');
+    fs.mkdirSync(subDirA, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(dirA, 'sess-a.jsonl'),
+      toJsonl([
+        { type: 'ai-title', title: '需求 A 主开发' },
+        { id: 'u1', type: 'message', role: 'user', timestamp: 1700002000000, content: [{ type: 'input_text', text: '开始开发' }] },
+        {
+          id: 'a1',
+          type: 'message',
+          role: 'assistant',
+          timestamp: 1700002005000,
+          content: [{ type: 'output_text', text: '好的' }],
+          providerData: {
+            conversationRequestId: 'req-a1',
+            messageId: 'msg-a1',
+            requestModelName: 'DeepSeek-V4.1-Flash',
+            rawUsage: {
+              prompt_tokens: 100000,
+              completion_tokens: 2000,
+              total_tokens: 102000,
+              prompt_cache_hit_tokens: 80000,
+              prompt_cache_miss_tokens: 20000,
+              credit: 10
+            }
+          }
+        }
+      ]),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(subDirA, 'agent-sub-a.jsonl'),
+      toJsonl([
+        {
+          id: 'su1',
+          type: 'message',
+          role: 'user',
+          timestamp: 1700002001000,
+          content: [{ type: 'input_text', text: '调研源码' }],
+          providerData: { agent: 'flowkit-analyst' }
+        },
+        { type: 'session-meta', storeId: 'agent-sub-a' },
+        {
+          id: 'sa1',
+          type: 'message',
+          role: 'assistant',
+          timestamp: 1700002004000,
+          content: [{ type: 'output_text', text: '调研完成' }],
+          providerData: {
+            conversationRequestId: 'sub-req-a1',
+            messageId: 'sub-msg-a1',
+            requestModelName: 'DeepSeek-V4-Pro',
+            agent: 'flowkit-analyst',
+            isSubAgent: true,
+            rawUsage: {
+              prompt_tokens: 50000,
+              completion_tokens: 1000,
+              total_tokens: 51000,
+              prompt_cache_hit_tokens: 40000,
+              prompt_cache_miss_tokens: 10000,
+              credit: 30
+            }
+          }
+        }
+      ]),
+      'utf8'
+    );
+
+    const res = readUsageSummaryForDirectories(
+      [
+        { label: 'frontend', path: 'D:\\ws\\req1\\frontend', isRoot: false },
+        { label: '需求工作区', path: 'D:\\ws\\req1', isRoot: true }
+      ],
+      { candidateRoots: [{ provider: 'codebuddy', root: fakeRoot }] }
+    );
+
+    // 去重后只算 1 个主会话 + 1 个子 Agent，且优先归属具体子项目 frontend
+    expect(res.summary.sessionCount).toBe(1);
+    expect(res.summary.subagentCount).toBe(1);
+    expect(res.summary.total.credit).toBe(40);
+    expect(res.summary.main.credit).toBe(10);
+    expect(res.summary.subagents.credit).toBe(30);
+    expect(res.summary.total.totalTokens).toBe(153000);
+    expect(res.summary.total.cacheHitRate).toBe(80);
+
+    // 模型按积分降序：DeepSeek-V4-Pro (30, 75%) > DeepSeek-V4.1-Flash (10, 25%)
+    expect(res.models).toHaveLength(2);
+    expect(res.models[0].model).toBe('DeepSeek-V4-Pro');
+    expect(res.models[0].credit).toBe(30);
+    expect(res.models[0].creditSharePercent).toBe(75);
+    expect(res.models[1].model).toBe('DeepSeek-V4.1-Flash');
+    expect(res.models[1].creditSharePercent).toBe(25);
+
+    expect(res.sessions[0].projectLabel).toBe('frontend');
+    expect(res.sessions[0].subagents).toHaveLength(1);
+    expect(res.sessions[0].subagents[0].agentName).toBe('flowkit-analyst');
+  });
+
+  it('同目录多终端通过 terminalAddress 绑定文件精准隔离会话，且未绑定旧终端自动避开已被占用会话', () => {
+    const localTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wtm-multi-term-'));
+    try {
+      const fakeRoot = path.join(localTmpDir, 'projects-multi-term');
+      const statusDir = path.join(localTmpDir, 'herdr-status');
+      const projDir = path.join(fakeRoot, 'd-ws-req-multi-app');
+      fs.mkdirSync(projDir, { recursive: true });
+      fs.mkdirSync(statusDir, { recursive: true });
+
+      const sessOldPath = path.join(projDir, 'sess-old-15.jsonl');
+      const sessNewPath = path.join(projDir, 'sess-new-2.jsonl');
+
+      fs.writeFileSync(
+        sessOldPath,
+        toJsonl([
+          { type: 'ai-title', title: '正式接口对接任务' },
+          { type: 'message', role: 'user', timestamp: 1700001000000, content: [{ type: 'input_text', text: '旧会话提问' }] },
+          {
+            type: 'message',
+            role: 'assistant',
+            timestamp: 1700001001000,
+            content: [{ type: 'output_text', text: '旧会话回复' }],
+            usage: { input_tokens: 80000, output_tokens: 500, total_tokens: 80500 }
+          }
+        ]),
+        'utf8'
+      );
+      fs.writeFileSync(
+        sessNewPath,
+        toJsonl([
+          { type: 'ai-title', title: '关于叮咚鸡的话题' },
+          { type: 'message', role: 'user', timestamp: 1700002000000, content: [{ type: 'input_text', text: '叮咚鸡' }] },
+          {
+            type: 'message',
+            role: 'assistant',
+            timestamp: 1700002001000,
+            content: [{ type: 'output_text', text: '叮咚鸡回复' }],
+            usage: { input_tokens: 20000, output_tokens: 200, total_tokens: 20200 }
+          }
+        ]),
+        'utf8'
+      );
+      // 让 sess-new-2 的 mtime 严格晚于 sess-old-15
+      const nowSec = Date.now() / 1000;
+      fs.utimesSync(sessOldPath, nowSec - 60, nowSec - 60);
+      fs.utimesSync(sessNewPath, nowSec, nowSec);
+
+      // 模拟 hook 写入 t5y 绑定到 sess-new-2
+      fs.writeFileSync(
+        path.join(statusDir, 't5y.meta.json'),
+        JSON.stringify({ terminalId: 't5y', sessionId: 'sess-new-2', transcriptPath: sessNewPath, cwd: 'D:\\ws\\req-multi\\app' }),
+        'utf8'
+      );
+
+      const bindingY = readTerminalSessionBinding('t5y', { statusDir });
+      expect(bindingY?.sessionId).toBe('sess-new-2');
+
+      // t5y 精准命中 sess-new-2
+      const traceY = readSessionTraceForCwd('D:\\ws\\req-multi\\app', {
+        terminalAddress: 't5y',
+        candidateRoots: [{ provider: 'codebuddy', root: fakeRoot }],
+        statusDir
+      });
+      expect(traceY.sessionContext?.sessionId).toBe('sess-new-2');
+      expect(traceY.trace?.turns[0]?.userPrompt).toBe('叮咚鸡');
+
+      // 即使 t5x 尚未触发新 hook，通过 excludeSessionIds 避开 t5y 占用的 sess-new-2，仍可正确回到 sess-old-15
+      const ctxXFallback = readSessionContextForCwd('D:\\ws\\req-multi\\app', {
+        terminalAddress: 't5x',
+        excludeSessionIds: new Set(['sess-new-2']),
+        candidateRoots: [{ provider: 'codebuddy', root: fakeRoot }],
+        statusDir
+      });
+      expect(ctxXFallback?.sessionId).toBe('sess-old-15');
+      expect(ctxXFallback?.title).toBe('正式接口对接任务');
+
+      // t5x 写入自己的 meta.json 后，更是直接 100% 精准锁定 sess-old-15
+      fs.writeFileSync(
+        path.join(statusDir, 't5x.meta.json'),
+        JSON.stringify({ terminalId: 't5x', sessionId: 'sess-old-15', transcriptPath: sessOldPath, cwd: 'D:\\ws\\req-multi\\app' }),
+        'utf8'
+      );
+      const traceX = readSessionTraceForCwd('D:\\ws\\req-multi\\app', {
+        terminalAddress: 't5x',
+        candidateRoots: [{ provider: 'codebuddy', root: fakeRoot }],
+        statusDir
+      });
+      expect(traceX.sessionContext?.sessionId).toBe('sess-old-15');
+      expect(traceX.trace?.turns[0]?.userPrompt).toBe('旧会话提问');
+    } finally {
+      fs.rmSync(localTmpDir, { recursive: true, force: true });
+    }
   });
 });

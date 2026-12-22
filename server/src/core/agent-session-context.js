@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   attachSubagentTracesToMainTrace,
-  parseSessionTraceJsonl
+  computeCacheHitRate,
+  parseSessionTraceJsonl,
+  summarizeSessionUsageJsonl
 } from './session-trace-parser.js';
 
 const MODEL_PREF_CACHE_TTL_MS = 30_000;
@@ -17,6 +19,7 @@ let cachedModelMeta = { value: null, expiresAt: 0 };
 const projectDirIndexCache = new Map(); // rootDir -> { entries: [{ name, normKey, fullPath }], expiresAt }
 const sessionFileParseCache = new Map(); // filePath -> { mtimeMs, size, parsed }
 const sessionTraceCache = new Map(); // filePath -> { mtimeMs, size, trace }
+const sessionUsageCache = new Map(); // filePath -> { mtimeMs, size, usage }
 const sessionHeadMetaCache = new Map(); // filePath -> { mtimeMs, size, title }
 
 /** 把路径归一化成只保留字母/数字/中文的比较键，兼容 CodeBuddy 与 Claude 的目录名编码差异 */
@@ -83,6 +86,39 @@ function loadCodeBuddyModelMeta() {
     }
   };
 
+  // 1) 先读取 ~/.codebuddy/models.json 中的自定义/路由模型默认上下文窗口
+  try {
+    const modelsJsonPath = path.join(cbHome, 'models.json');
+    if (fs.existsSync(modelsJsonPath)) {
+      const parsed = JSON.parse(fs.readFileSync(modelsJsonPath, 'utf8'));
+      const modelList = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.models)
+          ? parsed.models
+          : [];
+      for (const item of modelList) {
+        if (!item || typeof item !== 'object') continue;
+        const rawWindow =
+          item.contextWindow?.defaultLength ||
+          item.maxInputTokens ||
+          item.contextLength ||
+          0;
+        if (!rawWindow) continue;
+        if (typeof item.id === 'string' && item.id.trim()) {
+          const id = item.id.trim();
+          recordModelWindow(id, rawWindow);
+          recordModelWindow(`custom-local:${id}`, rawWindow);
+        }
+        if (typeof item.name === 'string' && item.name.trim()) {
+          recordModelWindow(item.name.trim(), rawWindow);
+        }
+      }
+    }
+  } catch {
+    // 忽略损坏配置
+  }
+
+  // 2) 再读取 settings.json 与 chat-model-preferences-v2.json（用户显式偏好优先级高于 models.json 默认值）
   try {
     const settingsPath = path.join(cbHome, 'settings.json');
     if (fs.existsSync(settingsPath)) {
@@ -146,8 +182,14 @@ export function extractModelNameFromTerminalOutput(terminalOutput) {
 
 function resolveModelContextWindow(modelName, modelWindowMap) {
   const key = String(modelName || '').trim().toLowerCase();
-  if (key && modelWindowMap.has(key)) {
-    return modelWindowMap.get(key);
+  if (key) {
+    if (modelWindowMap.has(key)) {
+      return modelWindowMap.get(key);
+    }
+    const strippedPrefix = key.replace(/^[a-z0-9_-]+:/, '');
+    if (strippedPrefix && strippedPrefix !== key && modelWindowMap.has(strippedPrefix)) {
+      return modelWindowMap.get(strippedPrefix);
+    }
   }
   // 常见主流模型兜底窗口
   if (key.includes('gemini-2.5') || key.includes('gemini-3') || key.includes('kimi-k') || key.includes('glm-5')) {
@@ -322,6 +364,78 @@ function findLatestSessionFileForCwd(cwd, candidateRoots) {
   return list[0] || null;
 }
 
+const DEFAULT_HERDR_STATUS_DIR = path.join(os.tmpdir(), 'herdr-codebuddy-status');
+const SAFE_TERMINAL_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * 读取由 herdr-codebuddy-hook 写入的终端 → 会话精准绑定元数据（<terminalId>.meta.json）。
+ * 解决同一工作目录下并行开启多个 Agent 终端时互相抢占最新 .jsonl 导致对话串台的问题。
+ */
+export function readTerminalSessionBinding(terminalAddress, { statusDir = DEFAULT_HERDR_STATUS_DIR } = {}) {
+  const id = String(terminalAddress || '').trim();
+  if (!id || !SAFE_TERMINAL_ID_PATTERN.test(id)) return null;
+  const metaPath = path.join(statusDir, `${id}.meta.json`);
+  try {
+    if (!fs.existsSync(metaPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '';
+    const transcriptPath = typeof raw.transcriptPath === 'string' ? raw.transcriptPath.trim() : '';
+    const cwd = typeof raw.cwd === 'string' ? raw.cwd.trim() : '';
+    if (!sessionId && !transcriptPath) return null;
+    return {
+      terminalId: id,
+      sessionId,
+      transcriptPath,
+      cwd,
+      updatedAt: Number(raw.updatedAt || 0)
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 为指定终端在同目录会话列表中解析最精确的目标会话：
+ * 1. 前端显式选择的 sessionId；
+ * 2. hook 写入的 terminalAddress -> sessionId/transcriptPath 精准绑定；
+ * 3. 若未绑定，则选同目录最新且未被其他活跃终端占用的会话（excludeSessionIds）；
+ * 4. 兜底返回最新会话。
+ */
+function pickSessionFileForTerminal(
+  sessionList,
+  { terminalAddress = '', sessionId = '', excludeSessionIds = null, statusDir = DEFAULT_HERDR_STATUS_DIR } = {}
+) {
+  if (!Array.isArray(sessionList) || sessionList.length === 0) {
+    return { targetMeta: null, boundByTerminal: false };
+  }
+  const requestedId = String(sessionId || '').trim();
+  if (requestedId) {
+    const exact = sessionList.find((item) => item.sessionId === requestedId);
+    if (exact) return { targetMeta: exact, boundByTerminal: false };
+  }
+
+  const binding = terminalAddress ? readTerminalSessionBinding(terminalAddress, { statusDir }) : null;
+  if (binding) {
+    if (binding.sessionId) {
+      const byId = sessionList.find((item) => item.sessionId === binding.sessionId);
+      if (byId) return { targetMeta: byId, boundByTerminal: true };
+    }
+    if (binding.transcriptPath) {
+      const normTranscript = normalizePathCompareKey(binding.transcriptPath);
+      const byPath = sessionList.find((item) => normalizePathCompareKey(item.filePath) === normTranscript);
+      if (byPath) return { targetMeta: byPath, boundByTerminal: true };
+    }
+  }
+
+  if (excludeSessionIds && excludeSessionIds.size > 0) {
+    const unclaimed = sessionList.find((item) => !excludeSessionIds.has(item.sessionId));
+    if (unclaimed) return { targetMeta: unclaimed, boundByTerminal: false };
+  }
+
+  return { targetMeta: sessionList[0], boundByTerminal: false };
+}
+
 /** 从单条 JSONL 对象提取当前上下文总 token 与模型名 */
 function extractUsageFromRecord(record) {
   if (!record || typeof record !== 'object') return null;
@@ -345,6 +459,9 @@ function extractUsageFromRecord(record) {
   if (usedTokens <= 0) return null;
 
   const model =
+    (typeof record.providerData?.requestModelId === 'string' && record.providerData.requestModelId.trim()) ||
+    (typeof record.providerData?.model === 'string' && record.providerData.model.trim()) ||
+    (typeof record.providerData?.requestModelName === 'string' && record.providerData.requestModelName.trim()) ||
     (typeof record.message?.model === 'string' && record.message.model.trim()) ||
     (typeof record.model === 'string' && record.model.trim()) ||
     '';
@@ -486,12 +603,22 @@ function parseSessionFileSnapshot(fileMeta) {
 }
 
 /**
- * 读取指定工作目录最近一次活跃 Agent 会话的真实上下文大小与轮数。
+ * 读取指定工作目录（优先按 terminalAddress 绑定会话）的真实上下文大小与轮数。
  * 若目录无对应 JSONL 会话或尚无 token 记录，返回 null（由前端降级展示）。
  */
-export function readSessionContextForCwd(cwd, { terminalOutput = '' } = {}) {
+export function readSessionContextForCwd(
+  cwd,
+  { terminalAddress = '', sessionId = '', excludeSessionIds = null, terminalOutput = '', candidateRoots, statusDir } = {}
+) {
   if (!cwd) return null;
-  const fileMeta = findLatestSessionFileForCwd(cwd);
+  const sessionList = listSessionFilesForCwd(cwd, { candidateRoots, limit: 20 });
+  if (sessionList.length === 0) return null;
+  const { targetMeta: fileMeta, boundByTerminal } = pickSessionFileForTerminal(sessionList, {
+    terminalAddress,
+    sessionId,
+    excludeSessionIds,
+    statusDir
+  });
   if (!fileMeta) return null;
 
   const parsed = parseSessionFileSnapshot(fileMeta);
@@ -530,6 +657,8 @@ export function readSessionContextForCwd(cwd, { terminalOutput = '' } = {}) {
     source: 'session-jsonl',
     provider: fileMeta.provider,
     sessionId: fileMeta.sessionId,
+    title: fileMeta.title || '',
+    boundByTerminal,
     model,
     usedTokens,
     maxTokens,
@@ -608,7 +737,16 @@ function readSubagentTracesForSession(sessionFilePath, sessionId, provider) {
  */
 export function readSessionTraceForCwd(
   cwd,
-  { sessionId = '', subagentId = '', maxTurns = 50, terminalOutput = '', candidateRoots } = {}
+  {
+    terminalAddress = '',
+    sessionId = '',
+    excludeSessionIds = null,
+    subagentId = '',
+    maxTurns = 50,
+    terminalOutput = '',
+    candidateRoots,
+    statusDir
+  } = {}
 ) {
   if (!cwd) {
     return { available: false, reason: 'missing-cwd', trace: null, activeSubagent: null, sessions: [], sessionContext: null };
@@ -619,10 +757,12 @@ export function readSessionTraceForCwd(
     return { available: false, reason: 'no-session-file', trace: null, activeSubagent: null, sessions: [], sessionContext: null };
   }
 
-  const requestedId = String(sessionId || '').trim();
-  const targetMeta = requestedId
-    ? sessionList.find((item) => item.sessionId === requestedId) || sessionList[0]
-    : sessionList[0];
+  const { targetMeta, boundByTerminal } = pickSessionFileForTerminal(sessionList, {
+    terminalAddress,
+    sessionId,
+    excludeSessionIds,
+    statusDir
+  });
 
   const sessionsPublic = sessionList.map((item) => ({
     sessionId: item.sessionId,
@@ -630,7 +770,8 @@ export function readSessionTraceForCwd(
     title: item.title || item.sessionId.slice(0, 8),
     size: item.size,
     updatedAt: item.updatedAt,
-    isLatest: item.sessionId === sessionList[0].sessionId
+    isLatest: item.sessionId === sessionList[0].sessionId,
+    isBound: boundByTerminal && item.sessionId === targetMeta.sessionId
   }));
 
   if (targetMeta.size > MAX_TRACE_FILE_BYTES) {
@@ -640,7 +781,13 @@ export function readSessionTraceForCwd(
       trace: null,
       activeSubagent: null,
       sessions: sessionsPublic,
-      sessionContext: readSessionContextForCwd(cwd, { terminalOutput })
+      sessionContext: readSessionContextForCwd(cwd, {
+        terminalAddress,
+        sessionId: targetMeta.sessionId,
+        terminalOutput,
+        candidateRoots,
+        statusDir
+      })
     };
   }
 
@@ -788,5 +935,459 @@ export function readSessionTraceForCwd(
       omittedTurns: allTurns.length - slicedTurns.length,
       turns: slicedTurns
     }
+  };
+}
+
+
+function roundUsageDecimal(value, digits = 4) {
+  const num = Number(value || 0);
+  if (!Number.isFinite(num)) return 0;
+  const factor = 10 ** digits;
+  return Math.round(num * factor) / factor;
+}
+
+/** 带 mtime+size 进程缓存读取单个 JSONL 的轻量用量统计 */
+function readCachedSessionUsage(filePath, stat, provider, sessionId) {
+  if (!filePath || !stat || stat.size <= 0 || stat.size > MAX_TRACE_FILE_BYTES) return null;
+  const cached = sessionUsageCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.usage;
+  }
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const usage = summarizeSessionUsageJsonl(content, { provider, sessionId });
+    sessionUsageCache.set(filePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      usage
+    });
+    return usage;
+  } catch {
+    return null;
+  }
+}
+
+/** 扫描单个主会话旗下的全部子 Agent 用量统计 */
+function readSubagentUsagesForSession(sessionFilePath, sessionId, provider) {
+  const subDir = path.join(path.dirname(sessionFilePath), sessionId, 'subagents');
+  let entries;
+  try {
+    if (!fs.existsSync(subDir)) return [];
+    entries = fs.readdirSync(subDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const list = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue;
+    const fp = path.join(subDir, ent.name);
+    let stat;
+    try {
+      stat = fs.statSync(fp);
+    } catch {
+      continue;
+    }
+    const subId = ent.name.replace(/\.jsonl$/i, '');
+    const usage = readCachedSessionUsage(fp, stat, provider, subId);
+    if (!usage) continue;
+    list.push({
+      subagentId: usage.storeId || subId,
+      agentName: usage.agentName || 'subagent',
+      model: usage.model || usage.models[0]?.model || '',
+      models: usage.models,
+      turns: usage.turns,
+      startedAt: usage.startedAt,
+      updatedAt: new Date(stat.mtimeMs).toISOString(),
+      size: stat.size,
+      summary: usage.summary
+    });
+  }
+  list.sort((a, b) => String(a.startedAt || a.updatedAt).localeCompare(String(b.startedAt || b.updatedAt)));
+  return list;
+}
+
+/**
+ * 按需统计指定一组工作目录（如单需求聚合目录 + 旗下全部项目 worktree）下的所有会话消耗：
+ * - 自动去重同一 JSONL 文件，优先归属具体子项目标签；
+ * - 完整聚合主会话 + 子 Agent 消耗，提供顶部总览、按模型拆分、以及按会话展开子 Agent 明细；
+ * - 仅在用户主动触发接口时调用，配合 mtime+size 缓存二次点击毫秒级响应。
+ */
+export function readUsageSummaryForDirectories(directoryTargets = [], { candidateRoots } = {}) {
+  const normalizedTargets = [];
+  const seenTargetKeys = new Set();
+  for (const rawTarget of Array.isArray(directoryTargets) ? directoryTargets : []) {
+    const dirPath = typeof rawTarget === 'string' ? rawTarget.trim() : String(rawTarget?.path || '').trim();
+    const normKey = normalizePathCompareKey(dirPath);
+    if (!normKey || seenTargetKeys.has(normKey)) continue;
+    seenTargetKeys.add(normKey);
+    normalizedTargets.push({
+      path: dirPath,
+      normKey,
+      label:
+        (typeof rawTarget === 'object' && rawTarget?.label ? String(rawTarget.label).trim() : '') ||
+        path.basename(dirPath) ||
+        dirPath,
+      isRoot: Boolean(typeof rawTarget === 'object' && rawTarget?.isRoot)
+    });
+  }
+
+  // 非 root 的具体子项目目录优先，确保同一文件优先标记为子项目名称而不是泛称的聚合根目录
+  normalizedTargets.sort((a, b) => Number(a.isRoot) - Number(b.isRoot));
+
+  const roots =
+    Array.isArray(candidateRoots) && candidateRoots.length > 0
+      ? candidateRoots
+      : getDefaultCandidateRoots();
+
+  const fileRecordByPath = new Map(); // lowerFilePath -> record
+  const dirSessionCountMap = new Map(); // target.normKey -> count
+
+  for (const target of normalizedTargets) {
+    let matchedCount = 0;
+    for (const { provider, root } of roots) {
+      const dirEntries = listProjectDirIndex(root);
+      const matchedDirs = dirEntries.filter((entry) => {
+        if (entry.normKey === target.normKey) return true;
+        if (target.isRoot && entry.normKey.startsWith(`${target.normKey}-`)) return true;
+        return false;
+      });
+
+      for (const dirEntry of matchedDirs) {
+        let files;
+        try {
+          files = fs.readdirSync(dirEntry.fullPath, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const fileEnt of files) {
+          if (!fileEnt.isFile() || !fileEnt.name.endsWith('.jsonl')) continue;
+          const fullFilePath = path.join(dirEntry.fullPath, fileEnt.name);
+          const dedupKey = fullFilePath.toLowerCase();
+          if (fileRecordByPath.has(dedupKey)) continue;
+          let stat;
+          try {
+            stat = fs.statSync(fullFilePath);
+          } catch {
+            continue;
+          }
+          if (stat.size <= 0) continue;
+
+          // 如果是通过聚合根目录前缀匹配到的子目录，尽量从目录后缀提取子项目名
+          let projectLabel = target.label;
+          if (target.isRoot && dirEntry.normKey !== target.normKey) {
+            const suffix = dirEntry.normKey.slice(target.normKey.length + 1);
+            if (suffix) projectLabel = suffix;
+          }
+
+          fileRecordByPath.set(dedupKey, {
+            provider,
+            filePath: fullFilePath,
+            sessionId: fileEnt.name.replace(/\.jsonl$/i, ''),
+            projectLabel,
+            targetPath: target.path,
+            stat
+          });
+          matchedCount += 1;
+        }
+      }
+    }
+    dirSessionCountMap.set(target.normKey, matchedCount);
+  }
+
+  const globalModelMap = new Map(); // modelKey -> bucket
+  const mergeModelBucket = (modelItem, isSubagent) => {
+    const modelLabel = String(modelItem.model || modelItem.modelId || '未知模型').trim() || '未知模型';
+    const modelId = String(modelItem.modelId || modelLabel).trim();
+    const key = modelId.toLowerCase();
+    let bucket = globalModelMap.get(key);
+    if (!bucket) {
+      bucket = {
+        model: modelLabel,
+        modelId,
+        modelCalls: 0,
+        mainCalls: 0,
+        subagentCalls: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 0,
+        cacheHitTokens: 0,
+        cacheMissTokens: 0,
+        cacheWriteTokens: 0,
+        credit: 0,
+        mainCredit: 0,
+        subagentCredit: 0,
+        hasCredit: false
+      };
+      globalModelMap.set(key, bucket);
+    }
+    bucket.modelCalls += Number(modelItem.modelCalls || 0);
+    if (isSubagent) bucket.subagentCalls += Number(modelItem.modelCalls || 0);
+    else bucket.mainCalls += Number(modelItem.modelCalls || 0);
+    bucket.inputTokens += Number(modelItem.inputTokens || 0);
+    bucket.outputTokens += Number(modelItem.outputTokens || 0);
+    bucket.thinkingTokens += Number(modelItem.thinkingTokens || 0);
+    bucket.totalTokens += Number(modelItem.totalTokens || 0);
+    bucket.cacheHitTokens += Number(modelItem.cacheHitTokens || 0);
+    bucket.cacheMissTokens += Number(modelItem.cacheMissTokens || 0);
+    bucket.cacheWriteTokens += Number(modelItem.cacheWriteTokens || 0);
+    if (modelItem.hasCredit) {
+      const c = Number(modelItem.credit || 0);
+      bucket.credit += c;
+      if (isSubagent) bucket.subagentCredit += c;
+      else bucket.mainCredit += c;
+      bucket.hasCredit = true;
+    }
+  };
+
+  let mainCredit = 0;
+  let mainHasCredit = false;
+  let mainInputTokens = 0;
+  let mainOutputTokens = 0;
+  let mainThinkingTokens = 0;
+  let mainTotalTokens = 0;
+  let mainCacheHitTokens = 0;
+  let mainCacheMissTokens = 0;
+  let mainModelCalls = 0;
+  let totalTurns = 0;
+
+  let subCredit = 0;
+  let subHasCredit = false;
+  let subInputTokens = 0;
+  let subOutputTokens = 0;
+  let subThinkingTokens = 0;
+  let subTotalTokens = 0;
+  let subCacheHitTokens = 0;
+  let subCacheMissTokens = 0;
+  let subModelCalls = 0;
+  let totalSubagentCount = 0;
+
+  const sessionDetails = [];
+
+  for (const rec of fileRecordByPath.values()) {
+    const mainUsage = readCachedSessionUsage(rec.filePath, rec.stat, rec.provider, rec.sessionId);
+    if (!mainUsage) continue;
+
+    const ms = mainUsage.summary;
+    const subUsages = readSubagentUsagesForSession(rec.filePath, rec.sessionId, rec.provider);
+
+    // 跳过完全空的 0 调用、0 轮次占位会话
+    if (ms.modelCalls === 0 && ms.totalTokens === 0 && mainUsage.turns === 0 && subUsages.length === 0) {
+      continue;
+    }
+
+    totalTurns += mainUsage.turns;
+    mainModelCalls += ms.modelCalls;
+    mainInputTokens += ms.inputTokens;
+    mainOutputTokens += ms.outputTokens;
+    mainThinkingTokens += ms.thinkingTokens;
+    mainTotalTokens += ms.totalTokens;
+    mainCacheHitTokens += ms.cacheHitTokens;
+    mainCacheMissTokens += ms.cacheMissTokens;
+    if (ms.hasCredit) {
+      mainCredit += ms.credit;
+      mainHasCredit = true;
+    }
+    for (const mItem of mainUsage.models) {
+      mergeModelBucket(mItem, false);
+    }
+
+    let sessSubCredit = 0;
+    let sessSubHasCredit = false;
+    let sessSubInput = 0;
+    let sessSubOutput = 0;
+    let sessSubThinking = 0;
+    let sessSubTotal = 0;
+    let sessSubCacheHit = 0;
+    let sessSubCacheMiss = 0;
+    let sessSubCalls = 0;
+    const sessionModelNames = new Set(mainUsage.models.map((m) => m.model).filter(Boolean));
+
+    const publicSubagents = subUsages.map((su) => {
+      const ss = su.summary;
+      totalSubagentCount += 1;
+      sessSubCalls += ss.modelCalls;
+      sessSubInput += ss.inputTokens;
+      sessSubOutput += ss.outputTokens;
+      sessSubThinking += ss.thinkingTokens;
+      sessSubTotal += ss.totalTokens;
+      sessSubCacheHit += ss.cacheHitTokens;
+      sessSubCacheMiss += ss.cacheMissTokens;
+      if (ss.hasCredit) {
+        sessSubCredit += ss.credit;
+        sessSubHasCredit = true;
+      }
+      for (const mItem of su.models) {
+        if (mItem.model) sessionModelNames.add(mItem.model);
+        mergeModelBucket(mItem, true);
+      }
+      return {
+        subagentId: su.subagentId,
+        agentName: su.agentName,
+        model: su.model,
+        models: su.models.map((m) => m.model),
+        turns: su.turns,
+        modelCalls: ss.modelCalls,
+        credit: roundUsageDecimal(ss.credit, 4),
+        hasCredit: ss.hasCredit,
+        inputTokens: ss.inputTokens,
+        outputTokens: ss.outputTokens,
+        thinkingTokens: ss.thinkingTokens,
+        totalTokens: ss.totalTokens,
+        cacheHitTokens: ss.cacheHitTokens,
+        cacheMissTokens: ss.cacheMissTokens,
+        cacheHitRate: ss.cacheHitRate,
+        updatedAt: su.updatedAt
+      };
+    });
+
+    subModelCalls += sessSubCalls;
+    subInputTokens += sessSubInput;
+    subOutputTokens += sessSubOutput;
+    subThinkingTokens += sessSubThinking;
+    subTotalTokens += sessSubTotal;
+    subCacheHitTokens += sessSubCacheHit;
+    subCacheMissTokens += sessSubCacheMiss;
+    if (sessSubHasCredit) {
+      subCredit += sessSubCredit;
+      subHasCredit = true;
+    }
+
+    const sessTotalInput = ms.inputTokens + sessSubInput;
+    const sessTotalOutput = ms.outputTokens + sessSubOutput;
+    const sessTotalThinking = ms.thinkingTokens + sessSubThinking;
+    const sessTotalTokens = ms.totalTokens + sessSubTotal;
+    const sessTotalCacheHit = ms.cacheHitTokens + sessSubCacheHit;
+    const sessTotalCacheMiss = ms.cacheMissTokens + sessSubCacheMiss;
+    const sessTotalHasCredit = Boolean(ms.hasCredit || sessSubHasCredit);
+    const sessTotalCredit = roundUsageDecimal((ms.hasCredit ? ms.credit : 0) + sessSubCredit, 4);
+
+    sessionDetails.push({
+      sessionId: rec.sessionId,
+      provider: mainUsage.provider || rec.provider,
+      title: normalizeCompactTitle(mainUsage.title || rec.sessionId.slice(0, 8), 80),
+      projectLabel: rec.projectLabel,
+      cwd: mainUsage.cwd || rec.targetPath,
+      startedAt: mainUsage.startedAt,
+      updatedAt: new Date(rec.stat.mtimeMs).toISOString(),
+      mtimeMs: rec.stat.mtimeMs,
+      size: rec.stat.size,
+      turns: mainUsage.turns,
+      models: Array.from(sessionModelNames),
+      total: {
+        credit: sessTotalCredit,
+        hasCredit: sessTotalHasCredit,
+        inputTokens: sessTotalInput,
+        outputTokens: sessTotalOutput,
+        thinkingTokens: sessTotalThinking,
+        totalTokens: sessTotalTokens,
+        cacheHitTokens: sessTotalCacheHit,
+        cacheMissTokens: sessTotalCacheMiss,
+        cacheHitRate: computeCacheHitRate(sessTotalCacheHit, sessTotalInput),
+        modelCalls: ms.modelCalls + sessSubCalls
+      },
+      main: {
+        credit: roundUsageDecimal(ms.credit, 4),
+        hasCredit: ms.hasCredit,
+        totalTokens: ms.totalTokens,
+        inputTokens: ms.inputTokens,
+        outputTokens: ms.outputTokens,
+        thinkingTokens: ms.thinkingTokens,
+        cacheHitRate: ms.cacheHitRate,
+        modelCalls: ms.modelCalls
+      },
+      subagentsSummary: {
+        count: publicSubagents.length,
+        credit: roundUsageDecimal(sessSubCredit, 4),
+        hasCredit: sessSubHasCredit,
+        totalTokens: sessSubTotal,
+        inputTokens: sessSubInput,
+        outputTokens: sessSubOutput,
+        thinkingTokens: sessSubThinking,
+        cacheHitRate: computeCacheHitRate(sessSubCacheHit, sessSubInput),
+        modelCalls: sessSubCalls
+      },
+      subagents: publicSubagents
+    });
+  }
+
+  sessionDetails.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const totalInputTokens = mainInputTokens + subInputTokens;
+  const totalOutputTokens = mainOutputTokens + subOutputTokens;
+  const totalThinkingTokens = mainThinkingTokens + subThinkingTokens;
+  const totalTokens = mainTotalTokens + subTotalTokens;
+  const totalCacheHitTokens = mainCacheHitTokens + subCacheHitTokens;
+  const totalCacheMissTokens = mainCacheMissTokens + subCacheMissTokens;
+  const totalHasCredit = Boolean(mainHasCredit || subHasCredit);
+  const totalCredit = roundUsageDecimal(mainCredit + subCredit, 4);
+
+  const models = Array.from(globalModelMap.values())
+    .map((b) => {
+      const creditVal = roundUsageDecimal(b.credit, 4);
+      const creditSharePercent =
+        totalCredit > 0 && b.hasCredit ? roundUsageDecimal((creditVal / totalCredit) * 100, 1) : 0;
+      const tokenSharePercent =
+        totalTokens > 0 ? roundUsageDecimal((b.totalTokens / totalTokens) * 100, 1) : 0;
+      return {
+        ...b,
+        credit: creditVal,
+        mainCredit: roundUsageDecimal(b.mainCredit, 4),
+        subagentCredit: roundUsageDecimal(b.subagentCredit, 4),
+        creditSharePercent,
+        tokenSharePercent,
+        cacheHitRate: computeCacheHitRate(b.cacheHitTokens, b.inputTokens)
+      };
+    })
+    .sort((a, b) => (b.credit - a.credit) || (b.totalTokens - a.totalTokens));
+
+  return {
+    scannedAt: new Date().toISOString(),
+    scannedDirectories: normalizedTargets.map((t) => ({
+      label: t.label,
+      path: t.path,
+      isRoot: t.isRoot,
+      sessionCount: dirSessionCountMap.get(t.normKey) || 0
+    })),
+    summary: {
+      sessionCount: sessionDetails.length,
+      subagentCount: totalSubagentCount,
+      totalTurns,
+      totalModelCalls: mainModelCalls + subModelCalls,
+      total: {
+        credit: totalCredit,
+        hasCredit: totalHasCredit,
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        thinkingTokens: totalThinkingTokens,
+        totalTokens,
+        cacheHitTokens: totalCacheHitTokens,
+        cacheMissTokens: totalCacheMissTokens,
+        cacheHitRate: computeCacheHitRate(totalCacheHitTokens, totalInputTokens)
+      },
+      main: {
+        credit: roundUsageDecimal(mainCredit, 4),
+        hasCredit: mainHasCredit,
+        totalTokens: mainTotalTokens,
+        inputTokens: mainInputTokens,
+        outputTokens: mainOutputTokens,
+        thinkingTokens: mainThinkingTokens,
+        cacheHitRate: computeCacheHitRate(mainCacheHitTokens, mainInputTokens),
+        modelCalls: mainModelCalls
+      },
+      subagents: {
+        credit: roundUsageDecimal(subCredit, 4),
+        hasCredit: subHasCredit,
+        totalTokens: subTotalTokens,
+        inputTokens: subInputTokens,
+        outputTokens: subOutputTokens,
+        thinkingTokens: subThinkingTokens,
+        cacheHitRate: computeCacheHitRate(subCacheHitTokens, subInputTokens),
+        modelCalls: subModelCalls
+      }
+    },
+    models,
+    sessions: sessionDetails.map(({ mtimeMs: _ignored, ...rest }) => rest)
   };
 }
