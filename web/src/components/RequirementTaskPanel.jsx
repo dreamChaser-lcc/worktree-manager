@@ -175,6 +175,30 @@ function buildRestoreIgnoredCopyText(restoredWorktreeList) {
   return summaryPartList.join('；');
 }
 
+/** 从已勾选的需求列表中提取去重后的关联项目名（保留首次出现的顺序与大小写） */
+function extractUniqueProjectNames(selectedTasks) {
+  const seenLowerSet = new Set();
+  const uniqueNameList = [];
+  for (const taskEntry of selectedTasks || []) {
+    for (const projectEntry of taskEntry?.projectList || []) {
+      const rawName =
+        String(projectEntry?.projectName || '').trim() ||
+        String(projectEntry?.repoPath || projectEntry?.worktreePath || '')
+          .replace(/[\\/]+$/, '')
+          .split(/[\\/]/)
+          .pop() ||
+        '';
+      const cleanedName = rawName.trim();
+      if (!cleanedName) continue;
+      const dedupeKey = cleanedName.toLowerCase();
+      if (seenLowerSet.has(dedupeKey)) continue;
+      seenLowerSet.add(dedupeKey);
+      uniqueNameList.push(cleanedName);
+    }
+  }
+  return uniqueNameList;
+}
+
 /** 需求任务面板：以需求为维度维护分支与多项目 worktree 列表，支持查看/编辑/删除/打开/工作区文件 */
 export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, workspaceLayoutEnabled }) {
   const [taskList, setTaskList] = useState([]);
@@ -234,6 +258,11 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
   const [remarkEditingTaskId, setRemarkEditingTaskId] = useState(null);
   const [remarkEditingText, setRemarkEditingText] = useState('');
   const [remarkSaving, setRemarkSaving] = useState(false);
+  // 「已提测」Tab 批量勾选汇总关联项目
+  const isTestedTab = activeStatusTab === 'tested';
+  const [selectedTestedTaskIdList, setSelectedTestedTaskIdList] = useState([]);
+  const [projectSummaryDialog, setProjectSummaryDialog] = useState(null);
+  const selectAllCheckboxRef = useRef(null);
   // 跨需求分支冲突：同一项目仓库在不同需求中关联了相同分支
   const conflictProjectKeySet = useMemo(() => buildConflictKeySet(taskList), [taskList]);
   // 明细弹窗当前展示的任务对象（随列表刷新自动取最新数据；任务被移除时弹窗自然关闭）
@@ -241,6 +270,64 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
     () => taskList.find((taskEntryItem) => taskEntryItem.id === detailDialogTaskId) || null,
     [taskList, detailDialogTaskId]
   );
+
+  // 切换离开「已提测」Tab 时清空勾选；在「已提测」刷新/翻页后仅保留当前列表内存在的已选项
+  useEffect(() => {
+    if (!isTestedTab) {
+      setSelectedTestedTaskIdList([]);
+      return;
+    }
+    const validIdSet = new Set(taskList.map((item) => item.id));
+    setSelectedTestedTaskIdList((prevList) => {
+      const filtered = prevList.filter((id) => validIdSet.has(id));
+      return filtered.length === prevList.length ? prevList : filtered;
+    });
+  }, [isTestedTab, taskList]);
+
+  const selectedTestedTaskIdSet = useMemo(
+    () => new Set(selectedTestedTaskIdList),
+    [selectedTestedTaskIdList]
+  );
+  const isAllTestedSelected =
+    isTestedTab && taskList.length > 0 && selectedTestedTaskIdList.length === taskList.length;
+  const isSomeTestedSelected =
+    isTestedTab &&
+    selectedTestedTaskIdList.length > 0 &&
+    selectedTestedTaskIdList.length < taskList.length;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = isSomeTestedSelected;
+    }
+  }, [isSomeTestedSelected]);
+
+  function handleToggleTestedTaskSelection(taskId) {
+    setSelectedTestedTaskIdList((prevList) =>
+      prevList.includes(taskId) ? prevList.filter((id) => id !== taskId) : [...prevList, taskId]
+    );
+  }
+
+  function handleToggleSelectAllTestedTasks() {
+    if (isAllTestedSelected) {
+      setSelectedTestedTaskIdList([]);
+    } else {
+      setSelectedTestedTaskIdList(taskList.map((item) => item.id));
+    }
+  }
+
+  function handleOpenProjectSummaryDialog() {
+    if (selectedTestedTaskIdList.length === 0) {
+      setActionMessage({ type: 'warning', text: '请先勾选至少一条已提测需求。' });
+      return;
+    }
+    const selectedTasks = taskList.filter((item) => selectedTestedTaskIdSet.has(item.id));
+    const uniqueProjectList = extractUniqueProjectNames(selectedTasks);
+    setProjectSummaryDialog({
+      selectedTaskCount: selectedTasks.length,
+      projectCount: uniqueProjectList.length,
+      text: uniqueProjectList.join('\n')
+    });
+  }
 
   function refreshTaskList() {
     fetchRequirementTaskPage({
@@ -806,6 +893,34 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
             </button>
           ))}
           <div className="status-tab-actions">
+            {isTestedTab ? (
+              <>
+                {selectedTestedTaskIdList.length > 0 ? (
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    onClick={() => setSelectedTestedTaskIdList([])}
+                  >
+                    清空勾选
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className={selectedTestedTaskIdList.length > 0 ? 'button-primary' : 'button-secondary'}
+                  disabled={selectedTestedTaskIdList.length === 0}
+                  title={
+                    selectedTestedTaskIdList.length > 0
+                      ? '汇总勾选需求涉及的关联项目（自动去重并换行展示）'
+                      : '请先在下方列表勾选需求'
+                  }
+                  onClick={handleOpenProjectSummaryDialog}
+                >
+                  {selectedTestedTaskIdList.length > 0
+                    ? `生成关联项目 (${selectedTestedTaskIdList.length})`
+                    : '生成关联项目'}
+                </button>
+              </>
+            ) : null}
             <button
               type="button"
               className="button-primary"
@@ -941,9 +1056,28 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
 
       {taskList.length > 0 ? (
         <div className="table-scroll">
-        <table className="record-table requirement-task-table">
+        <table
+          className={
+            isTestedTab
+              ? 'record-table requirement-task-table requirement-task-table-selectable'
+              : 'record-table requirement-task-table'
+          }
+        >
           <thead>
             <tr>
+              {isTestedTab ? (
+                <th className="requirement-select-col">
+                  <input
+                    ref={selectAllCheckboxRef}
+                    type="checkbox"
+                    className="requirement-row-checkbox"
+                    aria-label="全选当前页已提测需求"
+                    title={isAllTestedSelected ? '取消全选' : '全选当前页'}
+                    checked={isAllTestedSelected}
+                    onChange={handleToggleSelectAllTestedTasks}
+                  />
+                </th>
+              ) : null}
               <th>需求链接</th>
               <th>开发分支</th>
               <th>项目数</th>
@@ -954,7 +1088,26 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
           <tbody>
             {taskList.map((taskEntry) => (
               <React.Fragment key={taskEntry.id}>
-                <tr className={taskEntry.deletedAt ? 'requirement-deleted-row' : ''}>
+                <tr
+                  className={
+                    taskEntry.deletedAt
+                      ? 'requirement-deleted-row'
+                      : isTestedTab && selectedTestedTaskIdSet.has(taskEntry.id)
+                        ? 'requirement-selected-row'
+                        : ''
+                  }
+                >
+                  {isTestedTab ? (
+                    <td className="requirement-select-col">
+                      <input
+                        type="checkbox"
+                        className="requirement-row-checkbox"
+                        aria-label={`勾选需求 ${taskEntry.requirementName || taskEntry.branchName || taskEntry.id}`}
+                        checked={selectedTestedTaskIdSet.has(taskEntry.id)}
+                        onChange={() => handleToggleTestedTaskSelection(taskEntry.id)}
+                      />
+                    </td>
+                  ) : null}
                   <td className="requirement-link-cell">
                     <div className="requirement-name-row">
                       <a href={taskEntry.requirementUrl} target="_blank" rel="noreferrer">
@@ -1096,7 +1249,7 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                 {/* 备注行按需渲染：无备注且未在编辑时不占行，避免每条任务固定多一行 */}
                 {taskEntry.reservedContent || remarkEditingTaskId === taskEntry.id ? (
                 <tr className="remark-row">
-                  <td colSpan={5}>
+                  <td colSpan={isTestedTab ? 6 : 5}>
                     {remarkEditingTaskId === taskEntry.id ? (
                       <div className="remark-edit-area">
                         <textarea
@@ -1331,6 +1484,66 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
                 ) : (
                   '确认彻底删除'
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {projectSummaryDialog ? (
+        <div className="picker-overlay" onClick={() => setProjectSummaryDialog(null)}>
+          <div
+            className="picker-dialog tested-projects-summary-dialog"
+            onClick={(clickEvent) => clickEvent.stopPropagation()}
+          >
+            <div className="picker-toolbar">
+              <span className="picker-current-path">关联项目汇总</span>
+              <button
+                type="button"
+                className="button-secondary"
+                onClick={() => setProjectSummaryDialog(null)}
+              >
+                关闭
+              </button>
+            </div>
+            <div className="tested-projects-summary-body">
+              <div className="tested-projects-summary-meta">
+                已勾选 <strong>{projectSummaryDialog.selectedTaskCount}</strong> 条已提测需求，去重后共涉及{' '}
+                <strong>
+                  {projectSummaryDialog.text
+                    .split(/\r?\n/)
+                    .map((line) => line.trim())
+                    .filter(Boolean).length}
+                </strong>{' '}
+                个项目（每行一个，可直接编辑微调）：
+              </div>
+              <textarea
+                className="tested-projects-summary-textarea"
+                rows={Math.max(5, Math.min(14, projectSummaryDialog.text.split(/\r?\n/).length + 1))}
+                value={projectSummaryDialog.text}
+                placeholder="所选需求暂无关联项目"
+                onChange={(changeEvent) =>
+                  setProjectSummaryDialog((prev) =>
+                    prev ? { ...prev, text: changeEvent.target.value } : prev
+                  )
+                }
+              />
+            </div>
+            <div className="picker-footer">
+              <button
+                type="button"
+                className="button-secondary"
+                onClick={() => setProjectSummaryDialog(null)}
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                className="button-primary"
+                disabled={!projectSummaryDialog.text.trim()}
+                onClick={() => handleCopyText(projectSummaryDialog.text.trim(), '关联项目清单')}
+              >
+                一键复制
               </button>
             </div>
           </div>

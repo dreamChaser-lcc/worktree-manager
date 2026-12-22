@@ -4,6 +4,7 @@ import {
   fetchAgentCommanderOverview,
   fetchFlowkitHandoff,
   fetchHerdrTerminalOutput,
+  focusMainInHerdrTerminal,
   generateRequirementWorkspace,
   interruptHerdrTerminal,
   killHerdrTerminal,
@@ -186,6 +187,22 @@ const DISPATCH_ACTION_META = {
   handoff: { title: '♻️ 换新会话接力（Handoff）', placeholder: '可选：给新满血会话的额外补充指示...' }
 };
 
+const COMPOSER_HEIGHT_STORAGE_KEY = 'wtm.agentComposerHeight';
+const COMPOSER_DEFAULT_HEIGHT = 64;
+const COMPOSER_MIN_HEIGHT = 52;
+
+function readSavedComposerHeight() {
+  try {
+    const raw = Number(window.localStorage.getItem(COMPOSER_HEIGHT_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= COMPOSER_MIN_HEIGHT && raw <= 600) {
+      return Math.round(raw);
+    }
+  } catch {
+    // 忽略本地存储异常
+  }
+  return COMPOSER_DEFAULT_HEIGHT;
+}
+
 /**
  * Agent 聚变工作台（方案 A）：
  * 左侧需求状态筛选与需求列表；右侧单需求固定顶栏 + 3 个内联子 Tab
@@ -213,6 +230,80 @@ export function AgentCommanderPanel({
   const [terminalOutput, setTerminalOutput] = useState('');
   const [liveSessionContext, setLiveSessionContext] = useState(null);
   const [liveTerminalIsAgent, setLiveTerminalIsAgent] = useState(null); // null = 跟随 overview 元信息，boolean = /output 实时探测覆写
+  const [terminalSubagentFocus, setTerminalSubagentFocus] = useState(null); // { inSubagentFocus, targetAgent, reason }
+  // 输入框高度支持按住顶部边缘拖拽调节并持久化记忆，双击恢复默认高度；同时支持放大为大弹窗编辑器
+  const [composerHeight, setComposerHeight] = useState(readSavedComposerHeight);
+  const [resizingComposer, setResizingComposer] = useState(false);
+  const [expandedComposerMode, setExpandedComposerMode] = useState(null); // null | 'requirement' | 'steward'
+  const expandedComposerTextareaRef = useRef(null);
+
+  useEffect(() => {
+    if (!expandedComposerMode) return;
+    const timer = window.setTimeout(() => {
+      const el = expandedComposerTextareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    }, 20);
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setExpandedComposerMode(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [expandedComposerMode]);
+
+  function handleStartComposerResize(event) {
+    if (event.button !== undefined && event.button !== 0) return;
+    event.preventDefault();
+    const startY = event.clientY;
+    const startHeight = composerHeight;
+    const maxHeight = Math.max(260, Math.round(window.innerHeight * 0.55));
+    let latestHeight = startHeight;
+    setResizingComposer(true);
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'ns-resize';
+    document.body.style.userSelect = 'none';
+
+    const onPointerMove = (moveEvent) => {
+      const deltaY = startY - moveEvent.clientY;
+      const nextHeight = Math.max(COMPOSER_MIN_HEIGHT, Math.min(maxHeight, Math.round(startHeight + deltaY)));
+      latestHeight = nextHeight;
+      setComposerHeight(nextHeight);
+    };
+
+    const onPointerUp = () => {
+      window.removeEventListener('mousemove', onPointerMove);
+      window.removeEventListener('mouseup', onPointerUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setResizingComposer(false);
+      try {
+        window.localStorage.setItem(COMPOSER_HEIGHT_STORAGE_KEY, String(latestHeight));
+      } catch {
+        // 忽略本地存储异常
+      }
+    };
+
+    window.addEventListener('mousemove', onPointerMove);
+    window.addEventListener('mouseup', onPointerUp);
+  }
+
+  function handleResetComposerHeight() {
+    setComposerHeight(COMPOSER_DEFAULT_HEIGHT);
+    try {
+      window.localStorage.removeItem(COMPOSER_HEIGHT_STORAGE_KEY);
+    } catch {
+      // 忽略本地存储异常
+    }
+  }
   const activeTerminalAddressRef = useRef('');
   const [autoRefreshTerminal, setAutoRefreshTerminal] = useState(true);
   const [terminalRefreshNonce, setTerminalRefreshNonce] = useState(0);
@@ -501,6 +592,7 @@ export function AgentCommanderPanel({
         if (typeof res.isAgentTerminal === 'boolean') {
           setLiveTerminalIsAgent(res.isAgentTerminal);
         }
+        setTerminalSubagentFocus(res.subagentFocus || null);
         if (res.sessionContext !== undefined) {
           setLiveSessionContext(res.isAgentTerminal === false ? null : res.sessionContext || null);
         }
@@ -831,12 +923,19 @@ export function AgentCommanderPanel({
     setNoticeText('');
     await pending.run('commander-send', async () => {
       try {
-        await sendHerdrTerminalMessage(activeTerminal.address, payload);
+        const sendRes = await sendHerdrTerminalMessage(activeTerminal.address, payload, {
+          ensureMainFocus: Boolean(activeTerminalIsAgent)
+        });
         setQuickSendText('');
+        if (sendRes?.switchedFromSubagent) {
+          setTerminalSubagentFocus({ inSubagentFocus: false, targetAgent: '', reason: '' });
+        }
         setNoticeText(
           directed
             ? `已向终端 ${activeTerminal.address} 发送定向续聊指令（@${targetSubagent.agentName}）`
-            : `已发送到终端 ${activeTerminal.address}`
+            : sendRes?.switchedFromSubagent
+              ? `已自动从 @${sendRes.switchedFromSubagent} 切回主会话并发送指令`
+              : `已发送到终端 ${activeTerminal.address}`
         );
         window.setTimeout(() => {
           setTerminalRefreshNonce((v) => v + 1);
@@ -1330,7 +1429,15 @@ export function AgentCommanderPanel({
                     </pre>
                   )}
 
-                  <div className="agent-composer">
+                  <div className={resizingComposer ? 'agent-composer agent-composer-resizing' : 'agent-composer'}>
+                  <div
+                    className="agent-composer-resize-handle"
+                    title="按住向上拖动调高输入框，双击恢复默认高度"
+                    onMouseDown={handleStartComposerResize}
+                    onDoubleClick={handleResetComposerHeight}
+                  >
+                    <span className="agent-composer-resize-grip" />
+                  </div>
                   {stewardTargetSubagent ? (
                     <div className="agent-composer-target-bar">
                       <span className="agent-composer-target-label">
@@ -1351,6 +1458,7 @@ export function AgentCommanderPanel({
                     ref={stewardInputRef}
                     rows={2}
                     className="agent-composer-input"
+                    style={{ height: `${composerHeight}px` }}
                     placeholder={
                       !stewardActiveTerminalAddress
                         ? '请先在左侧拉起需求管家'
@@ -1390,6 +1498,15 @@ export function AgentCommanderPanel({
                       <span className="agent-composer-hint">Enter 发送 · Ctrl+Enter 换行</span>
                     </div>
                     <div className="agent-composer-actions">
+                      <button
+                        type="button"
+                        className="button-ghost agent-composer-btn"
+                        disabled={!stewardActiveTerminalAddress}
+                        onClick={() => setExpandedComposerMode('steward')}
+                        title="放大为大弹窗编辑，方便查看与编写长内容（Esc 收起并保留草稿）"
+                      >
+                        ⤢ 放大
+                      </button>
                       <button
                         type="button"
                         className="button-ghost agent-composer-btn"
@@ -1945,7 +2062,48 @@ export function AgentCommanderPanel({
                               onRequestFocusComposer={() => quickSendInputRef.current?.focus()}
                             />
 
-                            <div className="agent-composer">
+                            <div className={resizingComposer ? 'agent-composer agent-composer-resizing' : 'agent-composer'}>
+                            <div
+                              className="agent-composer-resize-handle"
+                              title="按住向上拖动调高输入框，双击恢复默认高度"
+                              onMouseDown={handleStartComposerResize}
+                              onDoubleClick={handleResetComposerHeight}
+                            >
+                              <span className="agent-composer-resize-grip" />
+                            </div>
+                            {activeTerminalIsAgent && !targetSubagent && terminalSubagentFocus?.inSubagentFocus ? (
+                              <div className="agent-composer-focus-warn">
+                                <span>
+                                  ⚠️ 检测到 Herdr 终端当前焦点停留在{' '}
+                                  <strong>@{terminalSubagentFocus.targetAgent || '子 Agent'}</strong>
+                                  ，发消息时会自动按 Esc 切回主会话
+                                </span>
+                                <button
+                                  type="button"
+                                  className="agent-composer-target-clear"
+                                  disabled={pending.isPending(`focus-main:${activeTerminal.address}`)}
+                                  onClick={() =>
+                                    pending.run(`focus-main:${activeTerminal.address}`, async () => {
+                                      try {
+                                        const focusRes = await focusMainInHerdrTerminal(activeTerminal.address);
+                                        if (focusRes?.inMain) {
+                                          setTerminalSubagentFocus({ inSubagentFocus: false, targetAgent: '', reason: '' });
+                                          setNoticeText('已切回主会话焦点');
+                                        } else {
+                                          setActionError('自动按 Esc 切回主会话未成功，请在 Herdr 中手动按 Esc 切回 main');
+                                        }
+                                      } catch (err) {
+                                        setActionError(err.message);
+                                      }
+                                    })
+                                  }
+                                >
+                                  {pending.isPending(`focus-main:${activeTerminal.address}`)
+                                    ? '切回中…'
+                                    : '一键切回主会话'}
+                                </button>
+                              </div>
+                            ) : null}
                             {activeTerminalIsAgent && targetSubagent ? (
                               <div className="agent-composer-target-bar">
                                 <span className="agent-composer-target-label">
@@ -1968,6 +2126,7 @@ export function AgentCommanderPanel({
                               ref={quickSendInputRef}
                               rows={2}
                               className="agent-composer-input"
+                              style={{ height: `${composerHeight}px` }}
                               placeholder={
                                 !activeTerminalIsAgent
                                   ? `向普通终端 ${activeTerminal.address} 发送命令（如 npm run dev、git status…）`
@@ -2017,6 +2176,14 @@ export function AgentCommanderPanel({
                                 <span className="agent-composer-hint">Enter 发送 · Ctrl+Enter 换行</span>
                               </div>
                               <div className="agent-composer-actions">
+                                <button
+                                  type="button"
+                                  className="button-ghost agent-composer-btn"
+                                  onClick={() => setExpandedComposerMode('requirement')}
+                                  title="放大为大弹窗编辑，方便查看与编写长内容（Esc 收起并保留草稿）"
+                                >
+                                  ⤢ 放大
+                                </button>
                                 <button
                                   type="button"
                                   className="button-ghost agent-composer-btn"
@@ -2227,6 +2394,143 @@ export function AgentCommanderPanel({
       ) : null}
 
       {/* 派发任务弹窗 */}
+      {expandedComposerMode ? (() => {
+        const isStewardModal = expandedComposerMode === 'steward';
+        const modalText = isStewardModal ? stewardChatInput : quickSendText;
+        const setModalText = isStewardModal ? setStewardChatInput : setQuickSendText;
+        const modalTargetSub = isStewardModal
+          ? stewardTargetSubagent
+          : activeTerminalIsAgent
+            ? targetSubagent
+            : null;
+        const clearModalTargetSub = isStewardModal
+          ? () => setStewardTargetSubagent(null)
+          : () => setTargetSubagent(null);
+        const modalSending = isStewardModal
+          ? pending.isPending('steward-send')
+          : pending.isPending('commander-send');
+        const modalDisabled = isStewardModal ? !stewardActiveTerminalAddress : !activeTerminal;
+        const modalLineCount = modalText ? modalText.split(/\r?\n/).length : 0;
+        const modalTitle = isStewardModal
+          ? '放大编辑 · 需求管家指令'
+          : `放大编辑 · ${selectedItem?.requirementName || '当前 Herdr 终端'}`;
+        const modalPlaceholder = isStewardModal
+          ? modalTargetSub
+            ? `直接向 @${modalTargetSub.agentName} 追问或提出修改意见（自动 resume 续聊）…`
+            : '直接回复需求管家（例如确认分支名、补充项目…）'
+          : !activeTerminalIsAgent
+            ? `向普通终端 ${activeTerminal?.address || ''} 发送命令（如 npm run dev、git status…）`
+            : modalTargetSub
+              ? `直接向 @${modalTargetSub.agentName} 追问或提出方案/代码调整意见（自动 resume 续聊）…`
+              : '向当前 Herdr 终端发送回复或指令…';
+
+        const handleModalSend = async (textToSend) => {
+          const trimmed = String(textToSend || '').trim();
+          if (!trimmed || modalDisabled || modalSending) return;
+          setExpandedComposerMode(null);
+          if (isStewardModal) {
+            await handleStewardChatSend(textToSend);
+          } else {
+            await handleQuickSend(textToSend);
+          }
+        };
+
+        return (
+          <div className="picker-overlay" onClick={() => setExpandedComposerMode(null)}>
+            <div
+              className="picker-dialog agent-composer-modal-dialog"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="picker-toolbar">
+                <span className="picker-current-path">{modalTitle}</span>
+                <div className="agent-composer-modal-top-meta">
+                  <span className="agent-composer-hint">
+                    {modalText.length} 字 · {modalLineCount} 行
+                  </span>
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    onClick={() => setExpandedComposerMode(null)}
+                  >
+                    收起 (Esc)
+                  </button>
+                </div>
+              </div>
+
+              {modalTargetSub ? (
+                <div className="agent-composer-target-bar">
+                  <span className="agent-composer-target-label">
+                    定向续聊 <strong>@{modalTargetSub.agentName}</strong>
+                    <code>{modalTargetSub.subagentId.slice(0, 14)}</code>
+                    <span className="agent-composer-target-hint">· 自动 resume 原班子 Agent 续聊</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="agent-composer-target-clear"
+                    onClick={clearModalTargetSub}
+                  >
+                    切回主 Agent ×
+                  </button>
+                </div>
+              ) : null}
+
+              <textarea
+                ref={expandedComposerTextareaRef}
+                className="agent-composer-modal-textarea"
+                placeholder={modalPlaceholder}
+                disabled={modalDisabled}
+                value={modalText}
+                onChange={(e) => setModalText(e.target.value)}
+                onKeyDown={(e) => handleChatInputKeyDown(e, modalText, setModalText, handleModalSend)}
+              />
+
+              <div className="agent-composer-bar agent-composer-modal-footer">
+                <div className="agent-composer-left">
+                  {!isStewardModal &&
+                  activeTerminalIsAgent &&
+                  !targetSubagent &&
+                  latestSubagentsByRole.length > 0 ? (
+                    <button
+                      type="button"
+                      className={
+                        autoReuseSubagents
+                          ? 'agent-quick-chip agent-quick-chip-reuse-on'
+                          : 'agent-quick-chip'
+                      }
+                      onClick={() => setAutoReuseSubagents((prev) => !prev)}
+                    >
+                      {autoReuseSubagents
+                        ? `🔁 自动复用子 Agent (${latestSubagentsByRole.length})`
+                        : '自动复用子 Agent: 关'}
+                    </button>
+                  ) : null}
+                  <span className="agent-composer-hint">
+                    Enter 发送 · Ctrl+Enter 换行 · Esc 收起（草稿自动保留）
+                  </span>
+                </div>
+                <div className="agent-composer-actions">
+                  <button
+                    type="button"
+                    className="button-secondary agent-composer-btn"
+                    onClick={() => setExpandedComposerMode(null)}
+                  >
+                    收起
+                  </button>
+                  <button
+                    type="button"
+                    className="button-primary agent-composer-btn"
+                    disabled={modalDisabled || modalSending || !modalText.trim()}
+                    onClick={() => handleModalSend(modalText)}
+                  >
+                    {modalSending ? '发送中…' : '发送 ↵'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })() : null}
+
       {dispatchDialog ? (
         <div className="commander-modal-overlay" role="presentation" onClick={() => setDispatchDialog(null)}>
           <div className="commander-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>

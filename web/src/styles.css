@@ -865,6 +865,31 @@
   width: 18%;
 }
 
+/* 「已提测」Tab 带勾选列（6 列）：避免沿用 5 列 nth-child 导致勾选列撑成 31%、右侧列整体错位 */
+.requirement-task-table-selectable th:nth-child(1) {
+  width: 32px;
+}
+
+.requirement-task-table-selectable th:nth-child(2) {
+  width: 30%;
+}
+
+.requirement-task-table-selectable th:nth-child(3) {
+  width: 22%;
+}
+
+.requirement-task-table-selectable th:nth-child(4) {
+  width: 7%;
+}
+
+.requirement-task-table-selectable th:nth-child(5) {
+  width: 21%;
+}
+
+.requirement-task-table-selectable th:nth-child(6) {
+  width: 17%;
+}
+
 /* 生命周期标签跟在需求名称下方一行，和条目同属一列，扫描时不用横向跳 */
 .requirement-status-row {
   display: flex;

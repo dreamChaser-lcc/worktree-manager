@@ -2626,13 +2626,45 @@ body {
   flex-shrink: 0;
 }
 
-.agent-composer:focus-within {
+.agent-composer:focus-within,
+.agent-composer-resizing {
   border-color: var(--color-accent);
   box-shadow: 0 0 0 3px var(--color-focus-ring);
 }
 
+.agent-composer-resize-handle {
+  height: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  background-color: transparent;
+  flex-shrink: 0;
+  transition: background-color 0.15s;
+}
+
+.agent-composer-resize-handle:hover,
+.agent-composer-resizing .agent-composer-resize-handle {
+  background-color: var(--color-surface-subtle);
+}
+
+.agent-composer-resize-grip {
+  width: 36px;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-border-strong);
+  transition: background-color 0.15s, width 0.15s;
+}
+
+.agent-composer-resize-handle:hover .agent-composer-resize-grip,
+.agent-composer-resizing .agent-composer-resize-grip {
+  width: 48px;
+  background-color: var(--color-accent);
+}
+
 .agent-composer-input {
   width: 100%;
+  box-sizing: border-box;
   border: none;
   outline: none;
   background: transparent;
@@ -2640,11 +2672,50 @@ body {
   font-family: var(--font-sans);
   font-size: var(--font-size-sm);
   line-height: 1.55;
-  padding: 10px 12px 6px;
+  padding: 6px 12px 6px;
   resize: none;
+  overflow-y: auto;
   min-height: 52px;
-  max-height: 160px;
+  max-height: 60vh;
+}
+
+.agent-composer-modal-dialog {
+  width: min(980px, 86vw);
+  height: min(72vh, 720px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.agent-composer-modal-top-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.agent-composer-modal-textarea {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
   box-sizing: border-box;
+  border: none;
+  outline: none;
+  resize: none;
+  padding: 14px 18px;
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-sm);
+  line-height: 1.65;
+  overflow-y: auto;
+}
+
+.agent-composer-modal-textarea::placeholder {
+  color: var(--color-text-muted);
+}
+
+.agent-composer-modal-footer {
+  flex-shrink: 0;
 }
 
 .agent-composer-input::placeholder {
@@ -5489,6 +5560,18 @@ body {
   color: var(--color-accent);
 }
 
+.agent-composer-focus-warn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--color-warning-border);
+  background-color: var(--color-warning-subtle);
+  font-size: 12px;
+  color: var(--color-warning);
+}
+
 .agent-quick-chip-reuse-on {
   border-color: var(--color-accent-border);
   background-color: var(--color-accent-subtle);
@@ -6045,4 +6128,80 @@ body {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--color-text-muted);
+}
+
+.usage-main-role-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 600;
+  background-color: var(--color-accent-subtle);
+  color: var(--color-accent);
+}
+
+.usage-main-detail-row {
+  background-color: var(--color-surface);
+}
+
+/* ==================== 已提测批量勾选与关联项目汇总弹窗 ==================== */
+.requirement-select-col {
+  width: 32px;
+  padding-left: 6px;
+  padding-right: 4px;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.requirement-row-checkbox {
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  accent-color: var(--color-accent);
+  vertical-align: middle;
+}
+
+.requirement-selected-row {
+  background-color: var(--color-accent-subtle);
+}
+
+.tested-projects-summary-dialog {
+  width: min(520px, 92vw);
+}
+
+.tested-projects-summary-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tested-projects-summary-meta {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  line-height: 1.5;
+}
+
+.tested-projects-summary-meta strong {
+  color: var(--color-text);
+}
+
+.tested-projects-summary-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-subtle);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.tested-projects-summary-textarea:focus {
+  outline: none;
+  border-color: var(--color-accent);
+  background-color: var(--color-surface);
 }

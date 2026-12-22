@@ -292,9 +292,17 @@ export function fetchHerdrTerminalTrace(address, { sessionId, subagentId, cwd, m
   );
 }
 
-/** Agent 指挥台：向 Herdr 终端发送消息（hc send） */
-export function sendHerdrTerminalMessage(address, text) {
-  return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/send`, { text });
+/** Agent 指挥台：向 Herdr 终端发送消息（hc send；支持发送前自动检测并切回主会话） */
+export function sendHerdrTerminalMessage(address, text, { ensureMainFocus = true } = {}) {
+  return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/send`, {
+    text,
+    ensureMainFocus
+  });
+}
+
+/** Agent 指挥台：向 Herdr 终端发送 Esc 切回主会话焦点 */
+export function focusMainInHerdrTerminal(address) {
+  return postJson(`/api/agent-commander/terminal/${encodeURIComponent(address)}/focus-main`, {});
 }
 
 /** Agent 指挥台：暂停/中断 Herdr 终端当前执行（hc interrupt，不关终端） */

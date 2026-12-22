@@ -344,7 +344,36 @@ export function RequirementUsageTab({ requirementItem }) {
               {sessions.map((sess) => {
                 const isExpanded = expandedSessions.has(sess.sessionId);
                 const hasSubs = Array.isArray(sess.subagents) && sess.subagents.length > 0;
+                const mainModels = Array.isArray(sess.mainModels) ? sess.mainModels : [];
+                const canExpandDetail = hasSubs || mainModels.length > 1;
                 const sTone = getCacheTone(sess.total?.cacheHitRate);
+                const mainRowItems =
+                  mainModels.length > 0
+                    ? mainModels
+                    : sess.main && (sess.main.modelCalls > 0 || sess.main.totalTokens > 0)
+                      ? [
+                          {
+                            model: sess.models?.[0] || '—',
+                            modelId: sess.models?.[0] || '',
+                            modelCalls: sess.main.modelCalls || 0,
+                            credit: sess.main.credit || 0,
+                            hasCredit: Boolean(sess.main.hasCredit),
+                            inputTokens: sess.main.inputTokens || 0,
+                            outputTokens: sess.main.outputTokens || 0,
+                            thinkingTokens: sess.main.thinkingTokens || 0,
+                            totalTokens: sess.main.totalTokens || 0,
+                            cacheHitRate: sess.main.cacheHitRate
+                          }
+                        ]
+                      : [];
+                const expandBtnLabel = (() => {
+                  const parts = [];
+                  if (mainRowItems.length > 1) parts.push(`主会话 ${mainRowItems.length} 模型`);
+                  else if (mainRowItems.length === 1 && hasSubs) parts.push('主会话');
+                  if (hasSubs) parts.push(`${sess.subagents.length} 个子 Agent`);
+                  const detailText = parts.join(' + ');
+                  return isExpanded ? `▴ 收起明细（${detailText}）` : `▾ 展开明细（${detailText}）`;
+                })();
                 return (
                   <div key={sess.sessionId} className="usage-session-card">
                     <div className="usage-session-head">
@@ -402,26 +431,24 @@ export function RequirementUsageTab({ requirementItem }) {
                         </span>
                       </div>
 
-                      {hasSubs ? (
+                      {canExpandDetail ? (
                         <button
                           type="button"
                           className="usage-expand-sub-btn"
                           onClick={() => toggleSessionExpand(sess.sessionId)}
                           aria-expanded={isExpanded}
                         >
-                          {isExpanded
-                            ? `▴ 收起 ${sess.subagents.length} 个子 Agent`
-                            : `▾ 展开 ${sess.subagents.length} 个子 Agent`}
+                          {expandBtnLabel}
                         </button>
                       ) : null}
                     </div>
 
-                    {hasSubs && isExpanded ? (
+                    {canExpandDetail && isExpanded ? (
                       <div className="usage-subagent-table-wrap">
                         <table className="usage-table usage-subagent-table">
                           <thead>
                             <tr>
-                              <th>子 Agent 角色</th>
+                              <th>角色 / 来源</th>
                               <th>使用模型</th>
                               <th>积分</th>
                               <th>Token（入 / 出 / 思）</th>
@@ -430,7 +457,44 @@ export function RequirementUsageTab({ requirementItem }) {
                             </tr>
                           </thead>
                           <tbody>
-                            {sess.subagents.map((sa) => {
+                            {mainRowItems.map((mm, idx) => {
+                              const mmTone = getCacheTone(mm.cacheHitRate);
+                              return (
+                                <tr key={`main-${mm.modelId || mm.model}-${idx}`} className="usage-main-detail-row">
+                                  <td>
+                                    <span className="usage-main-role-badge">主会话</span>
+                                  </td>
+                                  <td>
+                                    <span className="usage-model-name">{mm.model || '—'}</span>
+                                  </td>
+                                  <td>
+                                    <span className="usage-num-strong">
+                                      {mm.hasCredit ? `${formatCredit(mm.credit)} 分` : '—'}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <span className="usage-num-strong">{formatTokens(mm.totalTokens)}</span>
+                                    <span className="usage-cell-sub-inline">
+                                      （入 {formatTokens(mm.inputTokens)} / 出 {formatTokens(mm.outputTokens)}
+                                      {mm.thinkingTokens > 0 ? ` / 思 ${formatTokens(mm.thinkingTokens)}` : ''}）
+                                    </span>
+                                  </td>
+                                  <td>
+                                    <span className={`usage-num-strong trace-tone-${mmTone}`}>
+                                      {mm.cacheHitRate !== null && mm.cacheHitRate !== undefined
+                                        ? `${mm.cacheHitRate}%`
+                                        : '—'}
+                                    </span>
+                                  </td>
+                                  <td>
+                                    {mainRowItems.length === 1 && sess.turns > 0
+                                      ? `${sess.turns} 轮 / ${mm.modelCalls} 次`
+                                      : `${mm.modelCalls} 次`}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                            {(sess.subagents || []).map((sa) => {
                               const saTone = getCacheTone(sa.cacheHitRate);
                               return (
                                 <tr key={sa.subagentId}>
