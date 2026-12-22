@@ -4,7 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../src/app.js';
 import { persistenceManager } from '../src/storage/persistence-manager.js';
-import { detectHerdrTerminalAgentInfo } from '../src/core/herdr-agent-runner.js';
+import {
+  detectCodeBuddySubagentFocus,
+  detectHerdrTerminalAgentInfo
+} from '../src/core/herdr-agent-runner.js';
 import { startTestServer } from './helpers/test-server.js';
 
 let tempRootDirectory;
@@ -156,5 +159,36 @@ describe('Agent 指挥台接口', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('detectCodeBuddySubagentFocus 能准确区分主会话输入与停留在子 Agent 焦点的终端屏幕', () => {
+    const subagentPromptScreen = [
+      '────────────────────────────────────────────',
+      '> Message @flowkit-analyst-1...          @flowkit-analyst-1',
+      '────────────────────────────────────────────',
+      'custom-local:auto/gpt-6-astra high   bypass permissions on'
+    ].join('\n');
+    const r1 = detectCodeBuddySubagentFocus(subagentPromptScreen);
+    expect(r1.inSubagentFocus).toBe(true);
+    expect(r1.targetAgent).toBe('flowkit-analyst-1');
+
+    const pickerScreen = [
+      '↑/↓ to select · Enter to view · x to stop/clear',
+      '  • main',
+      '  1 flowkit-implementer agent running',
+      '> • flowkit-implementer @flowkit-implementer 修订代码'
+    ].join('\n');
+    const r2 = detectCodeBuddySubagentFocus(pickerScreen);
+    expect(r2.inSubagentFocus).toBe(true);
+    expect(r2.targetAgent).toBe('flowkit-implementer');
+
+    const mainScreen = [
+      '────────────────────────────────────────────',
+      '> 下一步                                     ↵ send',
+      '────────────────────────────────────────────',
+      'custom-local:auto/gpt-6.2-sol high · ← for agents'
+    ].join('\n');
+    const r3 = detectCodeBuddySubagentFocus(mainScreen);
+    expect(r3.inSubagentFocus).toBe(false);
   });
 });

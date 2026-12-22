@@ -15,7 +15,9 @@ import {
   buildAgentCliListWithAvailability,
   buildAgentCliListWithAvailabilityAsync,
   buildAgentLaunchArgv,
+  detectCodeBuddySubagentFocus,
   detectHerdrTerminalAgentInfo,
+  ensureHerdrTerminalMainFocus,
   inspectHerdrEnvironmentAsync,
   interruptHerdrTerminal,
   killHerdrTerminal,
@@ -1034,7 +1036,7 @@ export function registerAgentCommanderRoutes(router) {
 
     // 发送到已有活跃终端
     if (sessionMode === 'send' && body.terminalAddress) {
-      const sendResult = sendTextToHerdrTerminal(body.terminalAddress, taskPrompt);
+      const sendResult = await sendTextToHerdrTerminal(body.terminalAddress, taskPrompt, { ensureMainFocus: true });
       context.body = { ok: true, mode: 'send', ...sendResult, prompt: taskPrompt };
       return;
     }
@@ -1149,7 +1151,7 @@ export function registerAgentCommanderRoutes(router) {
 
     // 若指定了已运行的管家终端，直接通过 hc send 发送，避免重复开新终端
     if (reuseTerminalAddress) {
-      const sendResult = sendTextToHerdrTerminal(reuseTerminalAddress, stewardPrompt);
+      const sendResult = await sendTextToHerdrTerminal(reuseTerminalAddress, stewardPrompt, { ensureMainFocus: true });
       context.body = {
         ok: true,
         mode: 'send',
@@ -1245,11 +1247,13 @@ export function registerAgentCommanderRoutes(router) {
             terminalOutput: output
           })
         : null;
+    const subagentFocus = isAgentTerminal ? detectCodeBuddySubagentFocus(output) : { inSubagentFocus: false, targetAgent: '', reason: '' };
     context.body = {
       address,
       output,
       isAgentTerminal,
       agentKind: detected.agentKind,
+      subagentFocus,
       sessionContext
     };
   });
@@ -1338,7 +1342,12 @@ export function registerAgentCommanderRoutes(router) {
 
   router.post('/api/agent-commander/terminal/:address/send', async (context) => {
     const text = context.request.body?.text;
-    context.body = sendTextToHerdrTerminal(context.params.address, text);
+    const ensureMainFocus = context.request.body?.ensureMainFocus !== false;
+    context.body = await sendTextToHerdrTerminal(context.params.address, text, { ensureMainFocus });
+  });
+
+  router.post('/api/agent-commander/terminal/:address/focus-main', async (context) => {
+    context.body = await ensureHerdrTerminalMainFocus(context.params.address);
   });
 
   router.post('/api/agent-commander/terminal/:address/interrupt', async (context) => {

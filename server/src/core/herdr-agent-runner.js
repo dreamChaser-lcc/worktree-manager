@@ -492,7 +492,152 @@ export function readHerdrTerminalOutput(address, maxChars = 12000) {
 }
 
 /** 向运行中的终端发送文本并回车（hc send） */
-export function sendTextToHerdrTerminal(address, text) {
+const ANSI_CSI_PATTERN = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
+/**
+ * 探测 CodeBuddy CLI 终端当前输入焦点是否停留在某个子 Agent 视图或子 Agent 选择面板中。
+ * 当焦点停在子 Agent 上时，直接 hc send 会把主会话消息误发给该子 Agent。
+ */
+export function detectCodeBuddySubagentFocus(terminalOutput) {
+  const cleaned = String(terminalOutput || '').replace(ANSI_CSI_PATTERN, '');
+  if (!cleaned.trim()) {
+    return { inSubagentFocus: false, targetAgent: '', reason: '' };
+  }
+  const tailLines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-14);
+
+  for (let i = tailLines.length - 1; i >= 0; i -= 1) {
+    const line = tailLines[i];
+    // 1. 子 Agent 对话输入栏："> Message @flowkit-analyst-1...    @flowkit-analyst-1"
+    const msgPromptMatch = line.match(/^>\s*Message\s+@([A-Za-z0-9._-]+)/i);
+    if (msgPromptMatch) {
+      return {
+        inSubagentFocus: true,
+        targetAgent: msgPromptMatch[1].replace(/\.+$/, ''),
+        reason: 'subagent-message-prompt'
+      };
+    }
+    // 2. 子 Agent 输入栏末尾显式标出 @agent-name（且非普通正文）
+    const promptTailMatch = line.match(/^>.*\s@([A-Za-z0-9._-]+)\s*$/);
+    if (promptTailMatch && !/↵\s*send/i.test(line)) {
+      return {
+        inSubagentFocus: true,
+        targetAgent: promptTailMatch[1].replace(/\.+$/, ''),
+        reason: 'subagent-prompt-badge'
+      };
+    }
+  }
+
+  // 3. 子 Agent 选择列表面板（"↑/↓ to select · Enter to view"）且当前高亮行不是 main
+  const hasAgentPickerHint = tailLines.some((line) =>
+    /↑\/↓\s*to select\s*·\s*Enter to view/i.test(line)
+  );
+  if (hasAgentPickerHint) {
+    const selectedLine = tailLines.find((line) => /^[>❯]\s+\S+/.test(line) && !/^[>❯]\s+main\b/i.test(line));
+    if (selectedLine) {
+      const atMatch = selectedLine.match(/@([A-Za-z0-9._-]+)/);
+      return {
+        inSubagentFocus: true,
+        targetAgent: atMatch ? atMatch[1] : selectedLine.replace(/^[>❯]\s+/, '').slice(0, 32),
+        reason: 'subagent-picker-panel'
+      };
+    }
+  }
+
+  return { inSubagentFocus: false, targetAgent: '', reason: '' };
+}
+
+/** 向 Herdr 终端发送按键序列（hc keys <address> <keys...>） */
+export function sendKeysToHerdrTerminal(address, keys = ['esc']) {
+  const trimmedAddress = String(address || '').trim();
+  if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
+    throw new ValidationError(`非法的终端地址：${address}`);
+  }
+  const keyList = (Array.isArray(keys) ? keys : [keys])
+    .map((k) => String(k || '').trim())
+    .filter(Boolean);
+  if (keyList.length === 0) {
+    throw new ValidationError('按键列表不能为空');
+  }
+  const hcExecutable = resolveHcExecutable();
+  if (!hcExecutable) {
+    throw new ValidationError('未找到 hc（herdr-core）可执行文件，无法发送按键');
+  }
+  try {
+    execFileSync(hcExecutable, ['keys', trimmedAddress, ...keyList], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 8000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    return { sent: true, address: trimmedAddress, keys: keyList };
+  } catch (err) {
+    const message = String(err.stderr || err.message || '').trim();
+    throw new ValidationError(`向终端 ${trimmedAddress} 发送按键失败：${message}`);
+  }
+}
+
+/**
+ * 若检测到 CodeBuddy CLI 终端当前输入焦点停留在子 Agent 上，自动发送 Esc 退回主会话并复核屏幕。
+ */
+export async function ensureHerdrTerminalMainFocus(address, { maxAttempts = 3, delayMs = 240 } = {}) {
+  let screen = '';
+  try {
+    screen = readHerdrTerminalOutput(address, 2400);
+  } catch {
+    return { inMain: true, switched: false, previousAgent: '', remainingAgent: '', attempts: 0 };
+  }
+
+  let focus = detectCodeBuddySubagentFocus(screen);
+  if (!focus.inSubagentFocus) {
+    return { inMain: true, switched: false, previousAgent: '', remainingAgent: '', attempts: 0 };
+  }
+
+  const initialAgent = focus.targetAgent || 'subagent';
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      sendKeysToHerdrTerminal(address, ['esc']);
+    } catch {
+      return {
+        inMain: false,
+        switched: false,
+        previousAgent: initialAgent,
+        remainingAgent: focus.targetAgent || initialAgent,
+        attempts: attempt
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    try {
+      screen = readHerdrTerminalOutput(address, 2400);
+      focus = detectCodeBuddySubagentFocus(screen);
+      if (!focus.inSubagentFocus) {
+        return {
+          inMain: true,
+          switched: true,
+          previousAgent: initialAgent,
+          remainingAgent: '',
+          attempts: attempt
+        };
+      }
+    } catch {
+      // 容错重试
+    }
+  }
+
+  return {
+    inMain: false,
+    switched: false,
+    previousAgent: initialAgent,
+    remainingAgent: focus.targetAgent || initialAgent,
+    attempts: maxAttempts
+  };
+}
+
+/** 向 Herdr 终端发送消息（hc send），可选在发送前自动检测并按 Esc 切回主会话 */
+export async function sendTextToHerdrTerminal(address, text, { ensureMainFocus = false } = {}) {
   const trimmedAddress = String(address || '').trim();
   if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
     throw new ValidationError(`非法的终端地址：${address}`);
@@ -507,6 +652,21 @@ export function sendTextToHerdrTerminal(address, text) {
   if (!hcExecutable) {
     throw new ValidationError('未找到 hc（herdr-core）可执行文件，无法发送指令');
   }
+
+  let switchedFromSubagent = null;
+  if (ensureMainFocus) {
+    const focusRes = await ensureHerdrTerminalMainFocus(trimmedAddress);
+    if (!focusRes.inMain) {
+      const targetLabel = focusRes.remainingAgent ? `@${focusRes.remainingAgent}` : '子 Agent';
+      throw new ValidationError(
+        `检测到 Herdr 终端 ${trimmedAddress} 当前焦点停留在 ${targetLabel}，自动按 Esc 切回主会话未成功，已阻止发送以防误发；请先在 Herdr 中按 Esc 切回 main 后重试。`
+      );
+    }
+    if (focusRes.switched) {
+      switchedFromSubagent = focusRes.previousAgent || 'subagent';
+    }
+  }
+
   try {
     execFileSync(hcExecutable, ['send', trimmedAddress, messageText], {
       encoding: 'utf8',
@@ -514,7 +674,7 @@ export function sendTextToHerdrTerminal(address, text) {
       timeout: 12000,
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    return { sent: true, address: trimmedAddress };
+    return { sent: true, address: trimmedAddress, switchedFromSubagent };
   } catch (sendError) {
     const message = String(sendError.stderr || sendError.message || '').trim();
     throw new ValidationError(`向终端 ${trimmedAddress} 发送消息失败：${message}`);
