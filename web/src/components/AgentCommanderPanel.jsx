@@ -67,7 +67,13 @@ function previewLaunchCommand(cliItem, permissionMode, continueLastSession = fal
   const cmd = String(cliItem.command || '').trim();
   const base = cmd.split(/[\\/]/).pop().replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
   const extraArgs = Array.isArray(cliItem.args) ? cliItem.args : [];
-  const continueArgs = continueLastSession && (base === 'codebuddy' || base === 'claude') ? ['--continue'] : [];
+  const continueArgs = !continueLastSession
+    ? []
+    : base === 'codebuddy' || base === 'claude'
+      ? ['--continue']
+      : base === 'codex'
+        ? ['resume', '--last']
+        : [];
   let permArgs = [];
   if (permissionMode === 'bypass') {
     if (base === 'codebuddy') permArgs = ['--permission-mode', 'bypassPermissions'];
@@ -188,8 +194,18 @@ const DISPATCH_ACTION_META = {
 };
 
 const COMPOSER_HEIGHT_STORAGE_KEY = 'wtm.agentComposerHeight';
+const REQ_CLI_PREF_STORAGE_KEY = 'wtm.requirementAgentCliMap';
 const COMPOSER_DEFAULT_HEIGHT = 64;
 const COMPOSER_MIN_HEIGHT = 52;
+
+function readSavedReqCliPrefMap() {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(REQ_CLI_PREF_STORAGE_KEY) || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function readSavedComposerHeight() {
   try {
@@ -350,6 +366,8 @@ export function AgentCommanderPanel({
 
   // 派发弹窗状态
   const [dispatchDialog, setDispatchDialog] = useState(null);
+  // 按需求 ID 记忆各自偏好的 Agent CLI（不同需求可混用 CodeBuddy / Codex 并随时切换）
+  const [reqCliPrefMap, setReqCliPrefMap] = useState(readSavedReqCliPrefMap);
   // 工作台视图切换：tasks = 需求开发与修复；steward = 🤖 需求管家（全屏页面视图）
   const [workspaceMode, setWorkspaceMode] = useState('tasks');
   const [stewardCliId, setStewardCliId] = useState(
@@ -640,12 +658,41 @@ export function AgentCommanderPanel({
     [terminalOutput, activeTerminal, activeTerminalIsAgent, liveSessionContext]
   );
 
+  function resolvePreferredCliIdForRequirement(reqItem) {
+    const availableCliIds = new Set((overview?.agentCliList || []).map((c) => c.id));
+    const saved = reqItem?.id ? reqCliPrefMap[reqItem.id] : '';
+    if (saved && (availableCliIds.size === 0 || availableCliIds.has(saved))) {
+      return saved;
+    }
+    const activeKind = activeTerminal?.agentKind;
+    if (activeKind && availableCliIds.has(activeKind)) {
+      return activeKind;
+    }
+    return overview?.defaultAgentCliId || overview?.agentCliList?.[0]?.id || '';
+  }
+
+  function updateRequirementCliPref(reqId, nextCliId) {
+    if (!reqId || !nextCliId) return;
+    setReqCliPrefMap((prev) => {
+      if (prev[reqId] === nextCliId) return prev;
+      const next = { ...prev, [reqId]: nextCliId };
+      try {
+        window.localStorage.setItem(REQ_CLI_PREF_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // 忽略本地存储异常
+      }
+      return next;
+    });
+  }
+
+  const selectedRequirementCliId = resolvePreferredCliIdForRequirement(selectedItem);
+
   function openDispatch(action) {
     if (!selectedItem) return;
     setDispatchDialog({
       action,
       requirementTaskId: selectedItem.id,
-      cliId: overview?.defaultAgentCliId || overview?.agentCliList?.[0]?.id || '',
+      cliId: resolvePreferredCliIdForRequirement(selectedItem),
       permissionMode: 'bypass',
       continueLastSession: action !== 'handoff',
       targetFolder:
@@ -664,7 +711,7 @@ export function AgentCommanderPanel({
     if (!selectedItem) return;
     setActionError('');
     setNoticeText('');
-    const cliId = overview?.defaultAgentCliId || overview?.agentCliList?.[0]?.id || '';
+    const cliId = resolvePreferredCliIdForRequirement(selectedItem);
     const targetFolder =
       selectedItem.defaultFolder ||
       selectedItem.directoryOptions?.[0]?.path ||
@@ -704,6 +751,9 @@ export function AgentCommanderPanel({
     setNoticeText('');
     await pending.run('commander-dispatch', async () => {
       try {
+        if (dispatchDialog.requirementTaskId && dispatchDialog.cliId) {
+          updateRequirementCliPref(dispatchDialog.requirementTaskId, dispatchDialog.cliId);
+        }
         const result = await dispatchAgentTask(dispatchDialog);
         setDispatchDialog(null);
         setNoticeText(
@@ -1821,6 +1871,31 @@ export function AgentCommanderPanel({
 
                 {activeSubTab === 'terminal' ? (
                   <div className="agent-pane-actions">
+                    {cliList.length > 0 ? (
+                      <select
+                        className="agent-req-cli-select"
+                        value={selectedRequirementCliId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          updateRequirementCliPref(selectedItem.id, nextId);
+                          const chosen = cliList.find((c) => c.id === nextId);
+                          if (chosen) {
+                            setNoticeText(
+                              `当前需求默认 Agent 已切换为 ${chosen.label}（启动开发、恢复会话或换新会话接力时将自动使用）`
+                            );
+                          }
+                        }}
+                        title="按需求切换并记忆默认 Agent CLI（不同需求可分别选用 CodeBuddy / Codex）"
+                        aria-label="当前需求默认 Agent CLI"
+                      >
+                        {cliList.map((cli) => (
+                          <option key={cli.id} value={cli.id}>
+                            🤖 {cli.label}
+                            {cli.available ? '' : ' (未装)'}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
                     <button type="button" className="button-primary" onClick={() => openDispatch('fix')}>
                       🐛 派发修 Bug
                     </button>
@@ -2588,7 +2663,17 @@ export function AgentCommanderPanel({
                     setDispatchDialog({ ...dispatchDialog, continueLastSession: e.target.checked })
                   }
                 />
-                <span>复用该目录最近一次上下文（<code>--continue</code>，不每次新建上下文；接力清零时可取消）</span>
+                <span>
+                  复用该目录最近一次上下文（
+                  <code>
+                    {dispatchDialog.cliId === 'codex'
+                      ? 'resume --last'
+                      : dispatchDialog.cliId === 'codebuddy' || dispatchDialog.cliId === 'claude'
+                        ? '--continue'
+                        : '视 CLI 支持'}
+                  </code>
+                  ，不每次新建上下文；接力清零时可取消）
+                </span>
               </label>
 
               <div className="commander-cmd-preview">

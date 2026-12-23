@@ -5572,6 +5572,117 @@ body {
   color: var(--color-warning);
 }
 
+.agent-req-cli-select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+}
+
+.agent-req-cli-select:hover,
+.agent-req-cli-select:focus {
+  border-color: var(--color-accent);
+  outline: none;
+}
+
+/* 设置页：整合进 Agent CLI 卡片内的按 CLI 子角色模型配置 */
+.settings-flowkit-subblock {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--color-border);
+}
+
+.settings-flowkit-subhead {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-flowkit-cli-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.settings-flowkit-cli-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s, color 0.15s;
+}
+
+.settings-flowkit-cli-tab:hover {
+  border-color: var(--color-accent-border);
+  color: var(--color-accent);
+}
+
+.settings-flowkit-cli-tab-active {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-subtle);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+.settings-flowkit-cli-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-accent);
+  color: var(--color-surface);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.settings-flowkit-role-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.settings-flowkit-role-card {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  background-color: var(--color-surface-subtle);
+}
+
+.settings-flowkit-role-label {
+  margin-bottom: 4px;
+}
+
+.settings-flowkit-custom-input {
+  margin-top: 6px;
+}
+
+.settings-flowkit-role-hint {
+  margin-top: 4px;
+}
+
+.settings-flowkit-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
 .agent-quick-chip-reuse-on {
   border-color: var(--color-accent-border);
   background-color: var(--color-accent-subtle);
