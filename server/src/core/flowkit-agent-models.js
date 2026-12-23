@@ -208,49 +208,291 @@ export function detectAvailableAgentModelOptions({ codebuddyHomeDir, agentsDir }
   return [...localOptions, ...claudeAliasList];
 }
 
-/** 读取本机 flowkit 四角色模型配置（全空代表全部跟随主会话模型） */
-export function readFlowkitAgentModels({ configPath, agentsDir, codebuddyHomeDir } = {}) {
-  const resolvedConfigPath = resolveFlowkitConfigPath(configPath);
-  const resolvedAgentsDir = resolveCodeBuddyAgentsDir(agentsDir, codebuddyHomeDir);
+function resolveCodexHomeDir(customCodexDir) {
+  return customCodexDir || path.join(os.homedir(), '.codex');
+}
 
-  let savedMap = {};
-  if (fs.existsSync(resolvedConfigPath)) {
+function resolveClaudeHomeDir(customClaudeDir) {
+  return customClaudeDir || path.join(os.homedir(), '.claude');
+}
+
+function resolveFlowkitSourceAgentsDir() {
+  const repoAgentsDir = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../../ai-tools/flowkit/agents');
+  if (fs.existsSync(repoAgentsDir)) return repoAgentsDir;
+  const deployedCb = path.join(os.homedir(), '.codebuddy', 'flowkit', 'agents');
+  if (fs.existsSync(deployedCb)) return deployedCb;
+  return '';
+}
+
+function parseAgentMarkdownSource(mdContent) {
+  const text = String(mdContent || '');
+  const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  let name = '';
+  let description = '';
+  let body = text;
+  if (fmMatch) {
+    body = text.slice(fmMatch[0].length).trim();
+    for (const line of fmMatch[1].split(/\r?\n/)) {
+      const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+      if (!m) continue;
+      const key = m[1].trim().toLowerCase();
+      const val = m[2].trim().replace(/^["']|["']$/g, '');
+      if (key === 'name') name = val;
+      else if (key === 'description') description = val;
+    }
+  }
+  return { name, description, body };
+}
+
+function escapeTomlBasicString(value) {
+  return String(value || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '')
+    .replace(/\n/g, '\\n');
+}
+
+function formatTomlMultilineString(value) {
+  const safe = String(value || '').replace(/\r\n/g, '\n').replace(/"""/g, '\\"\\"\\"');
+  return `"""\n${safe}\n"""`;
+}
+
+/** 生成 Codex 原生子角色配置文件（~/.codex/agents/<role>.toml） */
+export function buildCodexAgentToml({ name, description, model = '', instructions = '' }) {
+  const lines = [
+    `name = "${escapeTomlBasicString(name)}"`,
+    `description = "${escapeTomlBasicString(description)}"`
+  ];
+  const cleanModel = sanitizeModelName(model);
+  if (cleanModel) {
+    lines.push(`model = "${escapeTomlBasicString(cleanModel)}"`);
+  }
+  lines.push(`developer_instructions = ${formatTomlMultilineString(instructions)}`);
+  return `${lines.join('\n')}\n`;
+}
+
+function readModelFromCodexAgentToml(tomlPath) {
+  if (!fs.existsSync(tomlPath)) return '';
+  try {
+    const text = fs.readFileSync(tomlPath, 'utf8');
+    const m = text.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m);
+    return m ? sanitizeModelName(m[1]) : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 从本机 ~/.codex/config.toml 与 agents/*.toml 检测可用 Codex 模型候选 */
+export function detectAvailableCodexModelOptions({ codexHomeDir } = {}) {
+  const codexHome = resolveCodexHomeDir(codexHomeDir);
+  const detectedMap = new Map();
+  let defaultModel = '';
+
+  const record = (rawId, isDefault = false) => {
+    const id = sanitizeModelName(rawId);
+    if (!id) return;
+    const prev = detectedMap.get(id) || { isDefault: false };
+    detectedMap.set(id, { isDefault: Boolean(isDefault || prev.isDefault) });
+  };
+
+  const cfgPath = path.join(codexHome, 'config.toml');
+  if (fs.existsSync(cfgPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(resolvedConfigPath, 'utf8'));
-      if (parsed && typeof parsed.agentModels === 'object' && parsed.agentModels !== null) {
-        savedMap = parsed.agentModels;
+      const cfgText = fs.readFileSync(cfgPath, 'utf8');
+      const m = cfgText.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m);
+      if (m && m[1]) {
+        defaultModel = sanitizeModelName(m[1]);
+        record(defaultModel, true);
       }
     } catch {
-      savedMap = {};
+      // 忽略
     }
   }
 
-  const models = {};
-  for (const roleItem of FLOWKIT_AGENT_ROLE_LIST) {
-    const fromConfig = sanitizeModelName(savedMap[roleItem.id]);
-    const fromDeployedFile = readModelFromDeployedAgentFile(path.join(resolvedAgentsDir, `${roleItem.id}.md`));
-    models[roleItem.id] = Object.prototype.hasOwnProperty.call(savedMap, roleItem.id) ? fromConfig : fromDeployedFile;
+  const codexAgentsDir = path.join(codexHome, 'agents');
+  if (fs.existsSync(codexAgentsDir)) {
+    try {
+      for (const ent of fs.readdirSync(codexAgentsDir, { withFileTypes: true })) {
+        if (!ent.isFile() || !ent.name.endsWith('.toml')) continue;
+        const used = readModelFromCodexAgentToml(path.join(codexAgentsDir, ent.name));
+        if (used) record(used, used === defaultModel);
+      }
+    } catch {
+      // 忽略
+    }
   }
+
+  const presets = ['gpt-5.3-codex', 'gpt-5.2-codex', 'gpt-5', 'o3'];
+  const localOptions = Array.from(detectedMap.entries())
+    .sort(([a, ma], [b, mb]) => (ma.isDefault !== mb.isDefault ? (ma.isDefault ? -1 : 1) : a.localeCompare(b)))
+    .map(([id, meta]) => ({
+      value: id,
+      label: meta.isDefault ? `${id}（Codex 当前默认）` : id,
+      group: '本机已检测模型（Codex）',
+      isDefault: meta.isDefault
+    }));
+
+  const presetOptions = presets
+    .filter((id) => !detectedMap.has(id))
+    .map((id) => ({
+      value: id,
+      label: `${id}（Codex 常用模型）`,
+      group: 'Codex 常用模型'
+    }));
+
+  return [...localOptions, ...presetOptions];
+}
+
+function syncCodexAgentTomlFiles(normalizedModels, { codexHomeDir } = {}) {
+  const codexHome = resolveCodexHomeDir(codexHomeDir);
+  if (!fs.existsSync(codexHome)) return [];
+  const codexAgentsDir = path.join(codexHome, 'agents');
+  const codexFlowkitRoot = path.join(codexHome, 'flowkit');
+  const srcAgentsDir = resolveFlowkitSourceAgentsDir();
+  fs.mkdirSync(codexAgentsDir, { recursive: true });
+
+  const updatedFiles = [];
+  for (const roleItem of FLOWKIT_AGENT_ROLE_LIST) {
+    const targetTomlPath = path.join(codexAgentsDir, `${roleItem.id}.toml`);
+    const srcMdPath = srcAgentsDir ? path.join(srcAgentsDir, `${roleItem.id}.md`) : '';
+    let meta = {
+      name: roleItem.id,
+      description: roleItem.hint || roleItem.label,
+      body: `You are ${roleItem.id}. Follow the flowkit workflow rules in ${codexFlowkitRoot}.`
+    };
+    if (srcMdPath && fs.existsSync(srcMdPath)) {
+      try {
+        const rawMd = fs.readFileSync(srcMdPath, 'utf8').replaceAll('${CLAUDE_PLUGIN_ROOT}', codexFlowkitRoot);
+        const parsed = parseAgentMarkdownSource(rawMd);
+        meta = {
+          name: parsed.name || roleItem.id,
+          description: parsed.description || meta.description,
+          body: parsed.body || meta.body
+        };
+      } catch {
+        // 容错回退
+      }
+    }
+    const nextToml = buildCodexAgentToml({
+      name: meta.name,
+      description: meta.description,
+      model: normalizedModels[roleItem.id] || '',
+      instructions: meta.body
+    });
+    const prevToml = fs.existsSync(targetTomlPath) ? fs.readFileSync(targetTomlPath, 'utf8') : '';
+    if (nextToml !== prevToml) {
+      fs.writeFileSync(targetTomlPath, nextToml, 'utf8');
+    }
+    updatedFiles.push(targetTomlPath);
+  }
+  return updatedFiles;
+}
+
+/** 读取本机 flowkit 四角色模型配置（支持按不同 Agent CLI 独立配置，向后兼容旧扁平结构） */
+export function readFlowkitAgentModels({ configPath, agentsDir, codebuddyHomeDir, codexHomeDir, claudeHomeDir } = {}) {
+  const resolvedConfigPath = resolveFlowkitConfigPath(configPath);
+  const resolvedCbAgentsDir = resolveCodeBuddyAgentsDir(agentsDir, codebuddyHomeDir);
+  const resolvedCodexHome = resolveCodexHomeDir(codexHomeDir);
+  const resolvedCodexAgentsDir = path.join(resolvedCodexHome, 'agents');
+  const resolvedClaudeAgentsDir = path.join(resolveClaudeHomeDir(claudeHomeDir), 'agents');
+
+  let parsedConfig = {};
+  if (fs.existsSync(resolvedConfigPath)) {
+    try {
+      parsedConfig = JSON.parse(fs.readFileSync(resolvedConfigPath, 'utf8')) || {};
+    } catch {
+      parsedConfig = {};
+    }
+  }
+
+  const savedByCli =
+    parsedConfig.agentModelsByCli && typeof parsedConfig.agentModelsByCli === 'object'
+      ? parsedConfig.agentModelsByCli
+      : {};
+  const legacySavedMap =
+    parsedConfig.agentModels && typeof parsedConfig.agentModels === 'object'
+      ? parsedConfig.agentModels
+      : {};
+
+  const cbSaved = savedByCli.codebuddy && typeof savedByCli.codebuddy === 'object' ? savedByCli.codebuddy : legacySavedMap;
+  const codexSaved = savedByCli.codex && typeof savedByCli.codex === 'object' ? savedByCli.codex : {};
+  const claudeSaved = savedByCli.claude && typeof savedByCli.claude === 'object' ? savedByCli.claude : {};
+
+  const readCliModels = (savedMap, fileReader) => {
+    const result = {};
+    for (const roleItem of FLOWKIT_AGENT_ROLE_LIST) {
+      const fromConfig = sanitizeModelName(savedMap[roleItem.id]);
+      const fromFile = fileReader(roleItem.id);
+      result[roleItem.id] = Object.prototype.hasOwnProperty.call(savedMap, roleItem.id) ? fromConfig : fromFile;
+    }
+    return result;
+  };
+
+  const cbModels = readCliModels(cbSaved, (roleId) =>
+    readModelFromDeployedAgentFile(path.join(resolvedCbAgentsDir, `${roleId}.md`))
+  );
+  const codexModels = readCliModels(codexSaved, (roleId) =>
+    readModelFromCodexAgentToml(path.join(resolvedCodexAgentsDir, `${roleId}.toml`))
+  );
+  const claudeModels = readCliModels(claudeSaved, (roleId) =>
+    readModelFromDeployedAgentFile(path.join(resolvedClaudeAgentsDir, `${roleId}.md`))
+  );
+
+  const cbAvailable = detectAvailableAgentModelOptions({ codebuddyHomeDir, agentsDir: resolvedCbAgentsDir });
+  const codexAvailable = detectAvailableCodexModelOptions({ codexHomeDir: resolvedCodexHome });
+  const claudeAvailable = [
+    { value: 'sonnet', label: 'sonnet（Claude Code 均衡主力）', group: 'Claude Code 常用别名' },
+    { value: 'opus', label: 'opus（Claude Code 深度推理）', group: 'Claude Code 常用别名' },
+    { value: 'haiku', label: 'haiku（Claude Code 快速轻量）', group: 'Claude Code 常用别名' }
+  ];
+
+  const byCli = {
+    codebuddy: {
+      cliId: 'codebuddy',
+      label: 'CodeBuddy CLI',
+      models: cbModels,
+      availableModels: cbAvailable,
+      agentsDir: resolvedCbAgentsDir,
+      agentsDeployed: FLOWKIT_AGENT_ROLE_LIST.some((r) => fs.existsSync(path.join(resolvedCbAgentsDir, `${r.id}.md`)))
+    },
+    codex: {
+      cliId: 'codex',
+      label: 'Codex CLI',
+      models: codexModels,
+      availableModels: codexAvailable,
+      agentsDir: resolvedCodexAgentsDir,
+      agentsDeployed: FLOWKIT_AGENT_ROLE_LIST.some((r) => fs.existsSync(path.join(resolvedCodexAgentsDir, `${r.id}.toml`)))
+    },
+    claude: {
+      cliId: 'claude',
+      label: 'Claude Code',
+      models: claudeModels,
+      availableModels: claudeAvailable,
+      agentsDir: resolvedClaudeAgentsDir,
+      agentsDeployed: FLOWKIT_AGENT_ROLE_LIST.some((r) => fs.existsSync(path.join(resolvedClaudeAgentsDir, `${r.id}.md`)))
+    }
+  };
 
   return {
     roles: FLOWKIT_AGENT_ROLE_LIST,
-    models,
-    availableModels: detectAvailableAgentModelOptions({ codebuddyHomeDir, agentsDir: resolvedAgentsDir }),
-    agentsDir: resolvedAgentsDir,
-    agentsDeployed: FLOWKIT_AGENT_ROLE_LIST.some((roleItem) =>
-      fs.existsSync(path.join(resolvedAgentsDir, `${roleItem.id}.md`))
-    )
+    models: cbModels,
+    availableModels: cbAvailable,
+    agentsDir: resolvedCbAgentsDir,
+    agentsDeployed: byCli.codebuddy.agentsDeployed,
+    supportedClis: ['codebuddy', 'codex', 'claude'],
+    byCli
   };
 }
 
 /**
- * 保存本机 flowkit 四角色模型配置：
- * 1. 写入本机 ~/.flowkit/config.json 的 agentModels（保留原有 workspaceDir 等其他字段）；
- * 2. 同步更新本机 ~/.codebuddy/agents/flowkit-*.md 的 frontmatter `model:` 行（绝不修改仓库源码）。
+ * 保存本机 flowkit 四角色模型配置（支持按 CLI 独立保存并同步落盘到对应 CLI 的 agents 目录）：
+ * - 兼容旧格式：saveFlowkitAgentModels({ 'flowkit-analyst': '...' })（默认写入 codebuddy）
+ * - 支持新格式：saveFlowkitAgentModels({ cliId: 'codex', models: { ... } }) 或 { byCli: { codebuddy: {...}, codex: {...} } }
  */
-export function saveFlowkitAgentModels(inputModels = {}, { configPath, agentsDir } = {}) {
+export function saveFlowkitAgentModels(inputPayload = {}, { configPath, agentsDir, codexHomeDir, claudeHomeDir } = {}) {
   const resolvedConfigPath = resolveFlowkitConfigPath(configPath);
-  const resolvedAgentsDir = resolveCodeBuddyAgentsDir(agentsDir);
+  const resolvedCbAgentsDir = resolveCodeBuddyAgentsDir(agentsDir);
+  const resolvedClaudeAgentsDir = path.join(resolveClaudeHomeDir(claudeHomeDir), 'agents');
 
   let configObject = {};
   if (fs.existsSync(resolvedConfigPath)) {
@@ -261,33 +503,82 @@ export function saveFlowkitAgentModels(inputModels = {}, { configPath, agentsDir
     }
   }
 
-  const normalizedModels = {};
-  for (const roleItem of FLOWKIT_AGENT_ROLE_LIST) {
-    const rawVal =
-      inputModels && VALID_ROLE_ID_SET.has(roleItem.id) ? inputModels[roleItem.id] : '';
-    normalizedModels[roleItem.id] = sanitizeModelName(rawVal);
+  const existingByCli =
+    configObject.agentModelsByCli && typeof configObject.agentModelsByCli === 'object'
+      ? { ...configObject.agentModelsByCli }
+      : {};
+  if (!existingByCli.codebuddy && configObject.agentModels && typeof configObject.agentModels === 'object') {
+    existingByCli.codebuddy = { ...configObject.agentModels };
   }
 
-  configObject.agentModels = normalizedModels;
+  const normalizeRoleMap = (rawMap) => {
+    const normalized = {};
+    for (const roleItem of FLOWKIT_AGENT_ROLE_LIST) {
+      const rawVal = rawMap && VALID_ROLE_ID_SET.has(roleItem.id) ? rawMap[roleItem.id] : '';
+      normalized[roleItem.id] = sanitizeModelName(rawVal);
+    }
+    return normalized;
+  };
+
+  const targetCliSet = new Set();
+  if (inputPayload && typeof inputPayload.cliId === 'string' && inputPayload.models && typeof inputPayload.models === 'object') {
+    const cliKey = inputPayload.cliId.trim().toLowerCase();
+    if (['codebuddy', 'codex', 'claude'].includes(cliKey)) {
+      existingByCli[cliKey] = normalizeRoleMap(inputPayload.models);
+      targetCliSet.add(cliKey);
+    }
+  } else if (inputPayload && inputPayload.byCli && typeof inputPayload.byCli === 'object') {
+    for (const cliKey of ['codebuddy', 'codex', 'claude']) {
+      if (inputPayload.byCli[cliKey] && typeof inputPayload.byCli[cliKey] === 'object') {
+        existingByCli[cliKey] = normalizeRoleMap(inputPayload.byCli[cliKey]);
+        targetCliSet.add(cliKey);
+      }
+    }
+  } else {
+    existingByCli.codebuddy = normalizeRoleMap(inputPayload || {});
+    targetCliSet.add('codebuddy');
+  }
+
+  configObject.agentModelsByCli = existingByCli;
+  if (existingByCli.codebuddy) {
+    configObject.agentModels = existingByCli.codebuddy;
+  }
+
   fs.mkdirSync(path.dirname(resolvedConfigPath), { recursive: true });
   fs.writeFileSync(resolvedConfigPath, `${JSON.stringify(configObject, null, 2)}\n`, 'utf8');
 
   const updatedFiles = [];
-  if (fs.existsSync(resolvedAgentsDir)) {
+  const syncMarkdownAgents = (dirPath, modelMap) => {
+    if (!fs.existsSync(dirPath)) return;
     for (const roleItem of FLOWKIT_AGENT_ROLE_LIST) {
-      const targetAgentPath = path.join(resolvedAgentsDir, `${roleItem.id}.md`);
+      const targetAgentPath = path.join(dirPath, `${roleItem.id}.md`);
       if (!fs.existsSync(targetAgentPath)) continue;
       const originalText = fs.readFileSync(targetAgentPath, 'utf8');
-      const nextText = applyModelToAgentFrontmatter(originalText, normalizedModels[roleItem.id]);
+      const nextText = applyModelToAgentFrontmatter(originalText, modelMap[roleItem.id]);
       if (nextText !== originalText) {
         fs.writeFileSync(targetAgentPath, nextText, 'utf8');
       }
       updatedFiles.push(targetAgentPath);
     }
+  };
+
+  if (targetCliSet.has('codebuddy') && existingByCli.codebuddy) {
+    syncMarkdownAgents(resolvedCbAgentsDir, existingByCli.codebuddy);
+  }
+  if (targetCliSet.has('codex') && existingByCli.codex) {
+    updatedFiles.push(...syncCodexAgentTomlFiles(existingByCli.codex, { codexHomeDir }));
+  }
+  if (targetCliSet.has('claude') && existingByCli.claude) {
+    syncMarkdownAgents(resolvedClaudeAgentsDir, existingByCli.claude);
   }
 
   return {
-    ...readFlowkitAgentModels({ configPath: resolvedConfigPath, agentsDir: resolvedAgentsDir }),
+    ...readFlowkitAgentModels({
+      configPath: resolvedConfigPath,
+      agentsDir: resolvedCbAgentsDir,
+      codexHomeDir,
+      claudeHomeDir
+    }),
     updatedFiles
   };
 }

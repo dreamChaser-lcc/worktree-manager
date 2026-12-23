@@ -169,7 +169,12 @@ export function registerSettingsRoutes(router) {
       noticeList.push('Agent CLI 配置已保存并生效。');
     }
     if (hasFlowkitAgentModelsUpdate) {
-      noticeList.push('flowkit 子角色本机模型配置已保存并同步到 ~/.codebuddy/agents/（未改动仓库源码）。');
+      const targetCli = requestData.flowkitAgentModels?.cliId;
+      noticeList.push(
+        targetCli
+          ? `flowkit（${targetCli}）子角色本机模型配置已保存并同步落盘（未改动仓库源码）。`
+          : 'flowkit 子角色本机模型配置已保存并同步落盘（未改动仓库源码）。'
+      );
     }
     const updatedAgentCliSettings = persistenceManager.getAgentCliSettings();
     const updatedAgentCliList = buildAgentCliListWithAvailability(updatedAgentCliSettings.agentCliList);

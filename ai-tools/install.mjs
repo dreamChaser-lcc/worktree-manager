@@ -165,8 +165,13 @@ function installMcpDependencies() {
 }
 
 /** 把 skill / 角色文件里的插件目录变量替换成已部署的 flowkit 目录后写出（可选注入本机配置的 model 字段） */
-function writeMarkdownWithResolvedRoot(sourceFilePath, targetFilePath, modelOverride = '') {
-  let fileContent = readFileSync(sourceFilePath, 'utf8').replaceAll(flowkitPluginRootToken, flowkitRuntimeDirectory);
+function writeMarkdownWithResolvedRoot(
+  sourceFilePath,
+  targetFilePath,
+  modelOverride = '',
+  resolvedRootDirectory = flowkitRuntimeDirectory
+) {
+  let fileContent = readFileSync(sourceFilePath, 'utf8').replaceAll(flowkitPluginRootToken, resolvedRootDirectory);
   const cleanModel = typeof modelOverride === 'string' ? modelOverride.replace(/[\r\n]/g, '').trim() : '';
   if (cleanModel) {
     const fmMatch = fileContent.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/);
@@ -264,6 +269,67 @@ function deployFlowkitPlugin() {
 
   if (!process.exitCode) {
     console.log(`  skill 和角色文件里的 ${flowkitPluginRootToken} 已替换为 ${flowkitRuntimeDirectory}`);
+  }
+
+  // 若本机已安装 Codex CLI（存在 ~/.codex 目录），同步部署 Flowkit 副本、8 个 Skill 与 4 个角色 .toml 到 ~/.codex/
+  const userCodexDirectory = path.join(os.homedir(), '.codex');
+  if (existsSync(userCodexDirectory)) {
+    const codexFlowkitRuntimeDir = path.join(userCodexDirectory, 'flowkit');
+    const codexSkillsDir = path.join(userCodexDirectory, 'skills');
+    const codexAgentsDir = path.join(userCodexDirectory, 'agents');
+    rmSync(codexFlowkitRuntimeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
+    cpSync(flowkitPluginSourceDirectory, codexFlowkitRuntimeDir, { recursive: true });
+    for (const skillName of flowkitSkillNameList) {
+      const sourceDirectory = path.join(flowkitSkillSourceDirectory, skillName);
+      const targetDirectory = path.join(codexSkillsDir, skillName);
+      if (!existsSync(path.join(sourceDirectory, 'SKILL.md'))) continue;
+      rmSync(targetDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
+      cpSync(sourceDirectory, targetDirectory, { recursive: true });
+      writeMarkdownWithResolvedRoot(
+        path.join(sourceDirectory, 'SKILL.md'),
+        path.join(targetDirectory, 'SKILL.md'),
+        '',
+        codexFlowkitRuntimeDir
+      );
+    }
+
+    // 同步 4 个 Flowkit 角色到 ~/.codex/agents/flowkit-*.toml（保留 ~/.flowkit/config.json 中为 codex 配置的模型）
+    let codexAgentModels = {};
+    try {
+      const fkCfgPath = process.env.FLOWKIT_CONFIG || path.join(os.homedir(), '.flowkit', 'config.json');
+      if (existsSync(fkCfgPath)) {
+        const fkCfg = JSON.parse(readFileSync(fkCfgPath, 'utf8'));
+        if (fkCfg?.agentModelsByCli?.codex && typeof fkCfg.agentModelsByCli.codex === 'object') {
+          codexAgentModels = fkCfg.agentModelsByCli.codex;
+        }
+      }
+    } catch {
+      codexAgentModels = {};
+    }
+    mkdirSync(codexAgentsDir, { recursive: true });
+    const escToml = (s) => String(s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '').replace(/\n/g, '\\n');
+    for (const agentName of flowkitAgentNameList) {
+      const srcMd = path.join(flowkitPluginSourceDirectory, 'agents', `${agentName}.md`);
+      if (!existsSync(srcMd)) continue;
+      const rawMd = readFileSync(srcMd, 'utf8').replaceAll(flowkitPluginRootToken, codexFlowkitRuntimeDir);
+      const fmMatch = rawMd.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+      let desc = agentName;
+      let body = rawMd;
+      if (fmMatch) {
+        body = rawMd.slice(fmMatch[0].length).trim();
+        const dm = fmMatch[1].match(/^description\s*:\s*(.*)$/m);
+        if (dm) desc = dm[1].trim().replace(/^["']|["']$/g, '');
+      }
+      const configuredModel = typeof codexAgentModels[agentName] === 'string' ? codexAgentModels[agentName].replace(/[\r\n]/g, '').trim() : '';
+      const tomlLines = [
+        `name = "${escToml(agentName)}"`,
+        `description = "${escToml(desc)}"`
+      ];
+      if (configuredModel) tomlLines.push(`model = "${escToml(configuredModel)}"`);
+      tomlLines.push(`developer_instructions = """\n${body.replace(/\r\n/g, '\n').replace(/"""/g, '\\"\\"\\"')}\n"""`);
+      writeFileSync(path.join(codexAgentsDir, `${agentName}.toml`), `${tomlLines.join('\n')}\n`, 'utf8');
+    }
+    console.log(`✓ 已同步部署 Flowkit（${flowkitSkillNameList.length} 个 Skill + ${flowkitAgentNameList.length} 个角色）→ ${userCodexDirectory}`);
   }
 }
 
