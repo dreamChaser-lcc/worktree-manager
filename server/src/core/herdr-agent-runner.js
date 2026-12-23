@@ -63,6 +63,9 @@ export function resolveAgentContinueArgs(commandText, continueLastSession = fals
   if (baseName === 'codebuddy' || baseName === 'claude') {
     return ['--continue'];
   }
+  if (baseName === 'codex') {
+    return ['resume', '--last'];
+  }
   return [];
 }
 
@@ -71,7 +74,7 @@ export function buildAgentLaunchArgv(cliItem, permissionMode = 'bypass', { conti
   const baseCommand = String(cliItem?.command || '').trim();
   const customArgs = Array.isArray(cliItem?.args) ? cliItem.args.map((item) => String(item)) : [];
   const alreadyHasContinueFlag = customArgs.some((arg) =>
-    ['-c', '--continue', '--resume'].includes(arg)
+    ['-c', '--continue', '--resume', 'resume'].includes(arg)
   );
   const alreadyHasPermissionFlag = customArgs.some((arg) =>
     ['--permission-mode', '--dangerously-skip-permissions', '-y', '--yolo', '--full-auto', '--dangerously-bypass-approvals-and-sandbox'].includes(arg)
@@ -330,7 +333,7 @@ const SHELL_PROCESS_NAME_SET = new Set([
   'node.exe'
 ]);
 const AGENT_TAB_HINT_PATTERN = /(codebuddy|claude|codex|gemini|opencode|需求开发|缺陷修复|需求调整|接力会话|恢复会话|需求管家)/i;
-const AGENT_SCREEN_SIGNATURE_PATTERN = /(bypass permissions on|ctrl\+o to expand|Worked for \d+|CodeBuddy Code|Claude Code|for agents|deepseek-v|glm-5|kimi-k|minimax-m|claude-(?:sonnet|opus|haiku))/i;
+const AGENT_SCREEN_SIGNATURE_PATTERN = /(bypass permissions on|ctrl\+o to expand|Worked for \d+|CodeBuddy Code|Claude Code|OpenAI Codex|codex-cli|context left|for agents|deepseek-v|glm-5|kimi-k|minimax-m|gpt-[56]|claude-(?:sonnet|opus|haiku))/i;
 
 /**
  * 综合 Herdr 元数据（paneApp / agent 进程 / turn / labels / tabName）与可选终端屏幕输出，
@@ -636,8 +639,35 @@ export async function ensureHerdrTerminalMainFocus(address, { maxAttempts = 3, d
   };
 }
 
-/** 向 Herdr 终端发送消息（hc send），可选在发送前自动检测并按 Esc 切回主会话 */
-export async function sendTextToHerdrTerminal(address, text, { ensureMainFocus = false } = {}) {
+/**
+ * 检测 Codex TUI（ratatui）是否在 hc send 粘贴后吞掉了尾部 Enter，导致消息仍滞留在 `› <text>` 输入行未提交。
+ */
+export function hasUnsubmittedCodexDraft(terminalOutput, sentText) {
+  const cleaned = String(terminalOutput || '').replace(ANSI_CSI_PATTERN, '');
+  const needle = String(sentText || '')
+    .replace(/\r?\n+/g, ' ')
+    .trim()
+    .slice(0, 16);
+  if (!cleaned.trim() || !needle) return false;
+  const tailLines = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-10);
+
+  // 取最后一条以 Codex 提示符 `›` 或 `>` 开头的输入行
+  for (let i = tailLines.length - 1; i >= 0; i -= 1) {
+    const line = tailLines[i];
+    if (/^[›>]\s*/.test(line)) {
+      const draftBody = line.replace(/^[›>]\s*/, '').trim();
+      return Boolean(draftBody && draftBody.includes(needle));
+    }
+  }
+  return false;
+}
+
+/** 向 Herdr 终端发送消息（hc send），可选在发送前自动检测并按 Esc 切回主会话，并在 Codex 吞掉回车时自动补发 Enter */
+export async function sendTextToHerdrTerminal(address, text, { ensureMainFocus = false, agentKind = '' } = {}) {
   const trimmedAddress = String(address || '').trim();
   if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
     throw new ValidationError(`非法的终端地址：${address}`);
@@ -654,7 +684,13 @@ export async function sendTextToHerdrTerminal(address, text, { ensureMainFocus =
   }
 
   let switchedFromSubagent = null;
+  let preScreen = '';
   if (ensureMainFocus) {
+    try {
+      preScreen = readHerdrTerminalOutput(trimmedAddress, 2400);
+    } catch {
+      preScreen = '';
+    }
     const focusRes = await ensureHerdrTerminalMainFocus(trimmedAddress);
     if (!focusRes.inMain) {
       const targetLabel = focusRes.remainingAgent ? `@${focusRes.remainingAgent}` : '子 Agent';
@@ -674,11 +710,29 @@ export async function sendTextToHerdrTerminal(address, text, { ensureMainFocus =
       timeout: 12000,
       stdio: ['ignore', 'pipe', 'pipe']
     });
-    return { sent: true, address: trimmedAddress, switchedFromSubagent };
   } catch (sendError) {
     const message = String(sendError.stderr || sendError.message || '').trim();
     throw new ValidationError(`向终端 ${trimmedAddress} 发送消息失败：${message}`);
   }
+
+  // Codex TUI 在 bracketed paste 结束瞬间常吞掉 hc send 紧跟的 Enter，导致文本滞留输入框未提交；
+  // 延迟 200ms 复核输入行，若文本仍在 `›` 输入行内则精准补发一次 enter。
+  const isCodexTarget =
+    String(agentKind || '').toLowerCase() === 'codex' ||
+    /OpenAI Codex|codex-cli/i.test(preScreen);
+  if (isCodexTarget) {
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    try {
+      const postScreen = readHerdrTerminalOutput(trimmedAddress, 1800);
+      if (hasUnsubmittedCodexDraft(postScreen, messageText)) {
+        sendKeysToHerdrTerminal(trimmedAddress, ['enter']);
+      }
+    } catch {
+      // 容错忽略，不影响主流程返回
+    }
+  }
+
+  return { sent: true, address: trimmedAddress, switchedFromSubagent };
 }
 
 /** 结束某个终端进程（hc kill） */

@@ -228,8 +228,95 @@ function listProjectDirIndex(projectsRootDir) {
 function getDefaultCandidateRoots() {
   return [
     { provider: 'codebuddy', root: path.join(os.homedir(), '.codebuddy', 'projects') },
-    { provider: 'claude', root: path.join(os.homedir(), '.claude', 'projects') }
+    { provider: 'claude', root: path.join(os.homedir(), '.claude', 'projects') },
+    { provider: 'codex', root: path.join(os.homedir(), '.codex', 'sessions') }
   ];
+}
+
+const codexSessionIndexCache = new Map(); // rootDir -> { expiresAt, entries }
+
+/** 扫描 ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl 并从首行 session_meta 提取 cwd/sessionId（带 10s 缓存） */
+function listCodexSessionIndex(codexSessionsRoot) {
+  const now = Date.now();
+  const cached = codexSessionIndexCache.get(codexSessionsRoot);
+  if (cached && cached.expiresAt > now) {
+    return cached.entries;
+  }
+  const entries = [];
+  if (fs.existsSync(codexSessionsRoot)) {
+    const walk = (dir, depth = 0) => {
+      if (depth > 4) return;
+      let dirents;
+      try {
+        dirents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of dirents) {
+        const fullPath = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          walk(fullPath, depth + 1);
+          continue;
+        }
+        if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue;
+        let stat;
+        try {
+          stat = fs.statSync(fullPath);
+        } catch {
+          continue;
+        }
+        if (stat.size <= 0) continue;
+        let cwd = '';
+        let sessionId = ent.name.replace(/\.jsonl$/i, '');
+        try {
+          const readLen = Math.min(stat.size, 4096);
+          const buf = Buffer.alloc(readLen);
+          const fd = fs.openSync(fullPath, 'r');
+          try {
+            fs.readSync(fd, buf, 0, readLen, 0);
+          } finally {
+            fs.closeSync(fd);
+          }
+          const headStr = buf.toString('utf8').split(/\r?\n/)[0] || '';
+          if (headStr.includes('"session_meta"')) {
+            // session_meta 单行常因 base_instructions 超过 4KB，优先用 JSON 字符串字段安全提取 cwd 与 id
+            const cwdMatch = headStr.match(/"cwd"\s*:\s*("(?:\\.|[^"\\])*")/);
+            if (cwdMatch) {
+              try {
+                cwd = JSON.parse(cwdMatch[1]);
+              } catch {
+                // 忽略
+              }
+            }
+            const idMatch = headStr.match(/"(?:session_id|id)"\s*:\s*("(?:\\.|[^"\\])*")/);
+            if (idMatch) {
+              try {
+                sessionId = JSON.parse(idMatch[1]) || sessionId;
+              } catch {
+                // 忽略
+              }
+            }
+          }
+        } catch {
+          // 忽略坏行
+        }
+        if (!cwd) continue;
+        entries.push({
+          provider: 'codex',
+          filePath: fullPath,
+          sessionId,
+          cwd,
+          normKey: normalizePathCompareKey(cwd),
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          updatedAt: new Date(stat.mtimeMs).toISOString()
+        });
+      }
+    };
+    walk(codexSessionsRoot, 0);
+  }
+  codexSessionIndexCache.set(codexSessionsRoot, { entries, expiresAt: now + PROJECT_DIR_INDEX_TTL_MS });
+  return entries;
 }
 
 /** 紧凑清理单行标题摘要 */
@@ -303,6 +390,32 @@ function readSessionFilePreviewTitle(filePath, mtimeMs, size) {
             }
           }
         }
+      } else if (
+        !firstUserPrompt &&
+        obj.type === 'response_item' &&
+        obj.payload?.type === 'message' &&
+        obj.payload?.role === 'user'
+      ) {
+        const content = obj.payload.content;
+        const extractCodexFirst = (raw) => {
+          const cleaned = normalizeCompactTitle(raw);
+          if (cleaned && !cleaned.startsWith('<') && !cleaned.startsWith('# AGENTS.md instructions')) {
+            return cleaned;
+          }
+          return '';
+        };
+        if (typeof content === 'string') {
+          const c = extractCodexFirst(content);
+          if (c) firstUserPrompt = c;
+        } else if (Array.isArray(content)) {
+          for (const item of content) {
+            const c = extractCodexFirst(item?.text || item?.content || '');
+            if (c) {
+              firstUserPrompt = c;
+              break;
+            }
+          }
+        }
       }
     }
     if (!title && firstUserPrompt) {
@@ -315,8 +428,8 @@ function readSessionFilePreviewTitle(filePath, mtimeMs, size) {
   return title;
 }
 
-/** 列出指定工作目录下的全部 .jsonl 会话文件（按最近修改时间倒序） */
-export function listSessionFilesForCwd(cwd, { candidateRoots, limit = 20 } = {}) {
+/** 列出指定工作目录下的全部 .jsonl 会话文件（按最近修改时间倒序；支持 CodeBuddy / Claude / Codex） */
+export function listSessionFilesForCwd(cwd, { candidateRoots, limit = 20, preferredProvider = '' } = {}) {
   const targetNormKey = normalizePathCompareKey(cwd);
   if (!targetNormKey) return [];
 
@@ -324,8 +437,30 @@ export function listSessionFilesForCwd(cwd, { candidateRoots, limit = 20 } = {})
     ? candidateRoots
     : getDefaultCandidateRoots();
 
+  const normProvider = String(preferredProvider || '').trim().toLowerCase();
+  const effectiveRoots =
+    normProvider && ['codebuddy', 'claude', 'codex'].includes(normProvider)
+      ? roots.filter((r) => r.provider === normProvider)
+      : roots;
+  const activeRoots = effectiveRoots.length > 0 ? effectiveRoots : roots;
+
   const matches = [];
-  for (const { provider, root } of roots) {
+  for (const { provider, root } of activeRoots) {
+    if (provider === 'codex') {
+      const codexEntries = listCodexSessionIndex(root);
+      for (const entry of codexEntries) {
+        if (entry.normKey !== targetNormKey) continue;
+        matches.push({
+          provider: 'codex',
+          filePath: entry.filePath,
+          sessionId: entry.sessionId,
+          mtimeMs: entry.mtimeMs,
+          size: entry.size,
+          updatedAt: entry.updatedAt
+        });
+      }
+      continue;
+    }
     const dirEntries = listProjectDirIndex(root);
     const matchedDir = dirEntries.find((entry) => entry.normKey === targetNormKey);
     if (!matchedDir) continue;
@@ -436,9 +571,34 @@ function pickSessionFileForTerminal(
   return { targetMeta: sessionList[0], boundByTerminal: false };
 }
 
-/** 从单条 JSONL 对象提取当前上下文总 token 与模型名 */
+/** 从单条 JSONL 对象提取当前上下文总 token 与模型名（兼容 CodeBuddy / Claude / Codex） */
 function extractUsageFromRecord(record) {
   if (!record || typeof record !== 'object') return null;
+
+  // Codex CLI: token_usage_record
+  if (record.type === 'token_usage_record' && record.payload?.usage) {
+    const u = record.payload.usage;
+    const inputTokens = Number(u.input_tokens || 0);
+    const outputTokens = Number(u.output_tokens || 0);
+    const totalTokens = Number(u.total_tokens || 0) || inputTokens + outputTokens;
+    const cacheRead = Number(u.cached_input_tokens || 0);
+    if (totalTokens <= 0) return null;
+    const model = typeof record.payload.model === 'string' ? record.payload.model.trim() : '';
+    return { usedTokens: totalTokens, inputTokens, outputTokens, cacheRead, model, contextWindow: 0 };
+  }
+
+  // Codex CLI: event_msg (token_count)
+  if (record.type === 'event_msg' && record.payload?.type === 'token_count' && record.payload?.info?.last_token_usage) {
+    const u = record.payload.info.last_token_usage;
+    const inputTokens = Number(u.input_tokens || 0);
+    const outputTokens = Number(u.output_tokens || 0);
+    const totalTokens = Number(u.total_tokens || 0) || inputTokens + outputTokens;
+    const cacheRead = Number(u.cached_input_tokens || 0);
+    const contextWindow = Number(record.payload.info.model_context_window || 0);
+    if (totalTokens <= 0) return null;
+    return { usedTokens: totalTokens, inputTokens, outputTokens, cacheRead, model: '', contextWindow };
+  }
+
   const usage = record.message?.usage || record.usage || null;
   if (!usage || typeof usage !== 'object') return null;
 
@@ -608,10 +768,18 @@ function parseSessionFileSnapshot(fileMeta) {
  */
 export function readSessionContextForCwd(
   cwd,
-  { terminalAddress = '', sessionId = '', excludeSessionIds = null, terminalOutput = '', candidateRoots, statusDir } = {}
+  {
+    terminalAddress = '',
+    sessionId = '',
+    excludeSessionIds = null,
+    terminalOutput = '',
+    preferredProvider = '',
+    candidateRoots,
+    statusDir
+  } = {}
 ) {
   if (!cwd) return null;
-  const sessionList = listSessionFilesForCwd(cwd, { candidateRoots, limit: 20 });
+  const sessionList = listSessionFilesForCwd(cwd, { candidateRoots, limit: 20, preferredProvider });
   if (sessionList.length === 0) return null;
   const { targetMeta: fileMeta, boundByTerminal } = pickSessionFileForTerminal(sessionList, {
     terminalAddress,
@@ -635,7 +803,10 @@ export function readSessionContextForCwd(
     modelMeta.workspaceModelMap.get(cwdKey) ||
     modelMeta.globalDefaultModel ||
     '';
-  const maxTokens = resolveModelContextWindow(model, modelMeta.modelWindowMap);
+  const maxTokens =
+    parsed.latestUsage?.contextWindow > 0
+      ? parsed.latestUsage.contextWindow
+      : resolveModelContextWindow(model, modelMeta.modelWindowMap);
   const usedTokens = parsed.latestUsage?.usedTokens || 0;
   const percent =
     usedTokens > 0 && maxTokens > 0
@@ -744,6 +915,7 @@ export function readSessionTraceForCwd(
     subagentId = '',
     maxTurns = 50,
     terminalOutput = '',
+    preferredProvider = '',
     candidateRoots,
     statusDir
   } = {}
@@ -752,7 +924,7 @@ export function readSessionTraceForCwd(
     return { available: false, reason: 'missing-cwd', trace: null, activeSubagent: null, sessions: [], sessionContext: null };
   }
 
-  const sessionList = listSessionFilesForCwd(cwd, { candidateRoots, limit: 20 });
+  const sessionList = listSessionFilesForCwd(cwd, { candidateRoots, limit: 20, preferredProvider });
   if (sessionList.length === 0) {
     return { available: false, reason: 'no-session-file', trace: null, activeSubagent: null, sessions: [], sessionContext: null };
   }
@@ -837,7 +1009,10 @@ export function readSessionTraceForCwd(
     modelMeta.workspaceModelMap.get(cwdKey) ||
     modelMeta.globalDefaultModel ||
     '';
-  const maxTokens = resolveModelContextWindow(model, modelMeta.modelWindowMap);
+  const maxTokens =
+    enrichedTrace.modelContextWindow > 0
+      ? enrichedTrace.modelContextWindow
+      : resolveModelContextWindow(model, modelMeta.modelWindowMap);
   const usedTokens = enrichedTrace.summary?.latestContextTokens || 0;
   const percent =
     usedTokens > 0 && maxTokens > 0
@@ -1046,6 +1221,39 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
   for (const target of normalizedTargets) {
     let matchedCount = 0;
     for (const { provider, root } of roots) {
+      if (provider === 'codex') {
+        const codexEntries = listCodexSessionIndex(root);
+        for (const entry of codexEntries) {
+          const isMatch =
+            entry.normKey === target.normKey ||
+            (target.isRoot && entry.normKey.startsWith(`${target.normKey}-`));
+          if (!isMatch) continue;
+          const dedupKey = entry.filePath.toLowerCase();
+          if (fileRecordByPath.has(dedupKey)) continue;
+          let stat;
+          try {
+            stat = fs.statSync(entry.filePath);
+          } catch {
+            continue;
+          }
+          if (stat.size <= 0) continue;
+          let projectLabel = target.label;
+          if (target.isRoot && entry.normKey !== target.normKey) {
+            const suffix = entry.normKey.slice(target.normKey.length + 1);
+            if (suffix) projectLabel = suffix;
+          }
+          fileRecordByPath.set(dedupKey, {
+            provider: 'codex',
+            filePath: entry.filePath,
+            sessionId: entry.sessionId,
+            projectLabel,
+            targetPath: target.path,
+            stat
+          });
+          matchedCount += 1;
+        }
+        continue;
+      }
       const dirEntries = listProjectDirIndex(root);
       const matchedDirs = dirEntries.filter((entry) => {
         if (entry.normKey === target.normKey) return true;

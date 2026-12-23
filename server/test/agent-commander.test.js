@@ -5,8 +5,10 @@ import path from 'node:path';
 import { createApp } from '../src/app.js';
 import { persistenceManager } from '../src/storage/persistence-manager.js';
 import {
+  buildAgentLaunchArgv,
   detectCodeBuddySubagentFocus,
-  detectHerdrTerminalAgentInfo
+  detectHerdrTerminalAgentInfo,
+  hasUnsubmittedCodexDraft
 } from '../src/core/herdr-agent-runner.js';
 import { startTestServer } from './helpers/test-server.js';
 
@@ -190,5 +192,42 @@ describe('Agent 指挥台接口', () => {
     ].join('\n');
     const r3 = detectCodeBuddySubagentFocus(mainScreen);
     expect(r3.inSubagentFocus).toBe(false);
+  });
+
+  it('buildAgentLaunchArgv 正确拼装 Codex CLI 的普通启动与 resume --last 参数', () => {
+    const codexCli = { id: 'codex', command: 'codex', args: [] };
+    expect(buildAgentLaunchArgv(codexCli, 'bypass', { continueLastSession: false })).toEqual([
+      'codex',
+      '--dangerously-bypass-approvals-and-sandbox'
+    ]);
+    expect(buildAgentLaunchArgv(codexCli, 'bypass', { continueLastSession: true })).toEqual([
+      'codex',
+      'resume',
+      '--last',
+      '--dangerously-bypass-approvals-and-sandbox'
+    ]);
+    expect(buildAgentLaunchArgv(codexCli, 'acceptEdits', { continueLastSession: true })).toEqual([
+      'codex',
+      'resume',
+      '--last',
+      '--full-auto'
+    ]);
+  });
+
+  it('hasUnsubmittedCodexDraft 能准确检测 Codex 输入行中滞留未提交的草稿', () => {
+    const stuckScreen = [
+      '• 哈喽～ 今天有什么需要我帮忙的？',
+      '› 请帮我看一下这个接口报错原因',
+      '  vz/gpt-6.2-astra high · D:\\ws'
+    ].join('\n');
+    expect(hasUnsubmittedCodexDraft(stuckScreen, '请帮我看一下这个接口报错原因')).toBe(true);
+
+    const submittedScreen = [
+      '› 请帮我看一下这个接口报错原因',
+      '• 好的，我来查一下',
+      '› ',
+      '  vz/gpt-6.2-astra high · D:\\ws'
+    ].join('\n');
+    expect(hasUnsubmittedCodexDraft(submittedScreen, '请帮我看一下这个接口报错原因')).toBe(false);
   });
 });

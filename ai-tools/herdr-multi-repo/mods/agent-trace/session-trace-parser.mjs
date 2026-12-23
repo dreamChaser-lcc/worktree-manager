@@ -949,6 +949,22 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     return currentTurn;
   };
 
+  let codexContextWindow = 0;
+  let codexLatestModel = '';
+
+  const isCodexInjectedUserText = (text) => {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return true;
+    return (
+      trimmed.startsWith('# AGENTS.md instructions') ||
+      trimmed.startsWith('<environment_context>') ||
+      trimmed.startsWith('<INSTRUCTIONS>') ||
+      trimmed.startsWith('<permissions instructions>') ||
+      trimmed.startsWith('<collaboration_mode>') ||
+      trimmed.startsWith('<skills_instructions>')
+    );
+  };
+
   for (let i = 0; i < lines.length; i += 1) {
     const rawLine = lines[i].trim();
     if (!rawLine) continue;
@@ -1308,6 +1324,199 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
         }
         if (ts > targetTurn.endedAt) targetTurn.endedAt = ts;
       }
+      continue;
+    }
+
+    // 3. 识别 Codex CLI rollout-*.jsonl 事件格式
+    if (
+      record.type === 'session_meta' ||
+      record.type === 'response_item' ||
+      record.type === 'token_usage_record' ||
+      record.type === 'event_msg' ||
+      record.type === 'turn_context'
+    ) {
+      if (!detectedProvider) detectedProvider = 'codex';
+      const payload = record.payload && typeof record.payload === 'object' ? record.payload : {};
+
+      if (record.type === 'session_meta') {
+        if (!detectedSessionId && (payload.id || payload.session_id)) {
+          detectedSessionId = String(payload.id || payload.session_id);
+        }
+        if (!sessionCwd && payload.cwd) sessionCwd = String(payload.cwd);
+        continue;
+      }
+
+      if (record.type === 'turn_context') {
+        if (!sessionCwd && payload.cwd) sessionCwd = String(payload.cwd);
+        if (payload.model) codexLatestModel = String(payload.model);
+        continue;
+      }
+
+      if (record.type === 'event_msg') {
+        if (payload.type === 'token_count' && payload.info) {
+          const cw = toSafeNumber(payload.info.model_context_window);
+          if (cw > 0) codexContextWindow = cw;
+        } else if (payload.type === 'thread_settings_applied' && payload.thread_settings?.model) {
+          codexLatestModel = String(payload.thread_settings.model);
+        } else if (payload.type === 'task_complete') {
+          if (currentTurn) {
+            const dur = toSafeNumber(payload.duration_ms);
+            if (dur > 0) currentTurn.durationMs = dur;
+            if (!currentTurn.assistantReply && typeof payload.last_agent_message === 'string' && payload.last_agent_message.trim()) {
+              currentTurn.assistantReply = payload.last_agent_message.trim();
+            }
+            currentTurn._hasTurnMetrics = true;
+            currentTurn.status = 'completed';
+            if (ts > currentTurn.endedAt) currentTurn.endedAt = ts;
+          }
+        }
+        continue;
+      }
+
+      if (record.type === 'token_usage_record') {
+        const targetTurn = currentTurn || startNewTurn(ts, '');
+        const u = payload.usage && typeof payload.usage === 'object' ? payload.usage : null;
+        if (u) {
+          const modelStr = String(payload.model || codexLatestModel || '').trim();
+          if (modelStr) codexLatestModel = modelStr;
+          const inputTokens = toSafeNumber(u.input_tokens);
+          const outputTokens = toSafeNumber(u.output_tokens);
+          const thinkingTokens = toSafeNumber(u.reasoning_output_tokens);
+          const totalTokens = toSafeNumber(u.total_tokens) || inputTokens + outputTokens;
+          const cacheHitTokens = toSafeNumber(u.cached_input_tokens);
+          const cacheWriteTokens = toSafeNumber(u.cache_write_input_tokens);
+          const cacheMissTokens = Math.max(0, inputTokens - cacheHitTokens);
+          const stepKey = payload.response_id || `codex-usage-${i}`;
+          const step =
+            targetTurn.steps[targetTurn.steps.length - 1] ||
+            ensureStepInTurn(targetTurn, stepKey, { timestamp: ts, model: modelStr });
+          if (!step.model && modelStr) step.model = modelStr;
+          step.usage = {
+            inputTokens,
+            outputTokens,
+            thinkingTokens,
+            totalTokens,
+            cacheHitTokens,
+            cacheMissTokens,
+            cacheWriteTokens,
+            cacheHitRate: computeCacheHitRate(cacheHitTokens, inputTokens),
+            credit: 0,
+            hasCredit: false,
+            durationMs: 0,
+            ttftMs: 0,
+            finishReason: '',
+            model: modelStr,
+            modelId: modelStr
+          };
+          if (ts > targetTurn.endedAt) targetTurn.endedAt = ts;
+        }
+        continue;
+      }
+
+      if (record.type === 'response_item') {
+        if (payload.type === 'message' && payload.role === 'user') {
+          const promptText = extractUserPromptText(payload.content);
+          if (!promptText || isCodexInjectedUserText(promptText)) {
+            continue;
+          }
+          if (currentTurn && currentTurn.status === 'running' && (currentTurn.steps.length > 0 || currentTurn.assistantReply)) {
+            currentTurn.status = 'completed';
+          }
+          startNewTurn(ts, promptText);
+          continue;
+        }
+
+        if (payload.type === 'reasoning' || payload.type === 'magpie_reasoning') {
+          const targetTurn = currentTurn || startNewTurn(ts, '');
+          if (!targetTurn._hasTurnMetrics) targetTurn.status = 'running';
+          const stepKey = payload.id || `codex-step-${targetTurn.steps.length + 1}`;
+          const step = ensureStepInTurn(targetTurn, stepKey, { timestamp: ts, model: codexLatestModel });
+          const summaryParts = Array.isArray(payload.summary)
+            ? payload.summary.map((s) => (typeof s === 'string' ? s : s?.text || '')).filter(Boolean)
+            : [];
+          const contentText = extractPlainTextFromContent(payload.content);
+          const reasoningText = [...summaryParts, contentText].filter(Boolean).join('\n').trim();
+          if (reasoningText) {
+            step.reasoning = step.reasoning ? `${step.reasoning}\n${reasoningText}` : reasoningText;
+          }
+          if (ts > targetTurn.endedAt) targetTurn.endedAt = ts;
+          continue;
+        }
+
+        if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
+          const targetTurn = currentTurn || startNewTurn(ts, '');
+          if (!targetTurn._hasTurnMetrics) targetTurn.status = 'running';
+          const stepKey = payload.id || `codex-call-${targetTurn.steps.length + 1}`;
+          const step =
+            (targetTurn.steps.length > 0 && !targetTurn.steps[targetTurn.steps.length - 1].assistantText
+              ? targetTurn.steps[targetTurn.steps.length - 1]
+              : null) || ensureStepInTurn(targetTurn, stepKey, { timestamp: ts, model: codexLatestModel });
+          const rawArgs = payload.arguments !== undefined ? payload.arguments : payload.input;
+          const parsedInput = tryParseObject(rawArgs);
+          const toolCall = {
+            callId: payload.call_id || payload.id || `codex-tc-${step.toolCalls.length + 1}`,
+            name: String(payload.name || 'Tool'),
+            summary: buildToolArgumentsSummary(payload.name, parsedInput || rawArgs, ''),
+            argumentsText: formatToolArgumentsDetail(rawArgs),
+            status: 'running',
+            resultTitle: '',
+            resultOutput: '',
+            resultTruncated: false,
+            resultTotalChars: 0,
+            durationMs: 0,
+            _requestedAt: ts,
+            _rawInput: parsedInput,
+            _fileMeta: null,
+            _sourceMessageId: '',
+            _sourceRequestId: ''
+          };
+          step.toolCalls.push(toolCall);
+          if (toolCall.callId) toolCallById.set(toolCall.callId, toolCall);
+          if (ts > targetTurn.endedAt) targetTurn.endedAt = ts;
+          continue;
+        }
+
+        if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
+          const matchedCall = payload.call_id ? toolCallById.get(payload.call_id) : null;
+          if (matchedCall) {
+            const rawOut =
+              typeof payload.output === 'string'
+                ? payload.output
+                : extractPlainTextFromContent(payload.output) || JSON.stringify(payload.output || '');
+            const truncated = truncateText(stripAnsiCodes(rawOut), MAX_TOOL_OUTPUT_CHARS);
+            matchedCall.status = 'completed';
+            matchedCall.resultOutput = truncated.text;
+            matchedCall.resultTruncated = truncated.truncated;
+            matchedCall.resultTotalChars = truncated.totalChars;
+            if (ts > 0 && matchedCall._requestedAt > 0 && ts >= matchedCall._requestedAt) {
+              matchedCall.durationMs = ts - matchedCall._requestedAt;
+            }
+          }
+          if (currentTurn && ts > currentTurn.endedAt) currentTurn.endedAt = ts;
+          continue;
+        }
+
+        if (payload.type === 'message' && payload.role === 'assistant') {
+          const targetTurn = currentTurn || startNewTurn(ts, '');
+          const stepKey = payload.id || `codex-msg-${i}`;
+          const step =
+            (targetTurn.steps.length > 0 && !targetTurn.steps[targetTurn.steps.length - 1].assistantText
+              ? targetTurn.steps[targetTurn.steps.length - 1]
+              : null) || ensureStepInTurn(targetTurn, stepKey, { timestamp: ts, model: codexLatestModel });
+          const replyText = extractPlainTextFromContent(payload.content).trim();
+          if (replyText) {
+            step.assistantText = step.assistantText ? `${step.assistantText}\n\n${replyText}` : replyText;
+            targetTurn.assistantReply = targetTurn.assistantReply
+              ? `${targetTurn.assistantReply}\n\n${replyText}`
+              : replyText;
+          }
+          if (payload.phase === 'final_answer' || payload.status === 'completed') {
+            targetTurn.status = 'completed';
+          }
+          if (ts > targetTurn.endedAt) targetTurn.endedAt = ts;
+          continue;
+        }
+      }
     }
   }
 
@@ -1525,8 +1734,9 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     agentColor: detectedAgentColor,
     title: sessionTitle,
     cwd: sessionCwd,
-    model: latestModel,
-    modelId: latestModelId,
+    model: latestModel || codexLatestModel,
+    modelId: latestModelId || codexLatestModel,
+    modelContextWindow: codexContextWindow || 0,
     totalTurns: finalizedTurns.length,
     omittedTurns: finalizedTurns.length - slicedTurns.length,
     summary: {
@@ -2003,6 +2213,22 @@ export function summarizeSessionUsageJsonl(jsonlText, options = {}) {
     }
   };
 
+  let codexContextWindow = 0;
+  let codexLatestModel = '';
+
+  const isCodexInjectedUserText = (text) => {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return true;
+    return (
+      trimmed.startsWith('# AGENTS.md instructions') ||
+      trimmed.startsWith('<environment_context>') ||
+      trimmed.startsWith('<INSTRUCTIONS>') ||
+      trimmed.startsWith('<permissions instructions>') ||
+      trimmed.startsWith('<collaboration_mode>') ||
+      trimmed.startsWith('<skills_instructions>')
+    );
+  };
+
   for (let i = 0; i < lines.length; i += 1) {
     const rawLine = lines[i].trim();
     if (!rawLine) continue;
@@ -2100,6 +2326,63 @@ export function summarizeSessionUsageJsonl(jsonlText, options = {}) {
       if (usage) {
         const stepKey = record.message.id || record.uuid || `claude-${i}`;
         recordUsage(stepKey, usage);
+      }
+      continue;
+    }
+
+    // Codex CLI rollout-*.jsonl 格式
+    if (record.type === 'session_meta' && record.payload) {
+      if (!detectedProvider) detectedProvider = 'codex';
+      if (!detectedSessionId && (record.payload.id || record.payload.session_id)) {
+        detectedSessionId = String(record.payload.id || record.payload.session_id);
+      }
+      if (!sessionCwd && record.payload.cwd) sessionCwd = String(record.payload.cwd);
+      continue;
+    }
+    if (record.type === 'response_item' && record.payload?.type === 'message' && record.payload?.role === 'user') {
+      if (!detectedProvider) detectedProvider = 'codex';
+      const promptText = extractUserPromptText(record.payload.content);
+      const trimmed = String(promptText || '').trim();
+      if (
+        trimmed &&
+        !trimmed.startsWith('# AGENTS.md instructions') &&
+        !trimmed.startsWith('<environment_context>') &&
+        !trimmed.startsWith('<INSTRUCTIONS>') &&
+        !trimmed.startsWith('<permissions instructions>') &&
+        !trimmed.startsWith('<collaboration_mode>') &&
+        !trimmed.startsWith('<skills_instructions>')
+      ) {
+        turns += 1;
+        if (!firstUserPrompt) firstUserPrompt = trimmed;
+      }
+      continue;
+    }
+    if (record.type === 'token_usage_record' && record.payload?.usage) {
+      if (!detectedProvider) detectedProvider = 'codex';
+      const u = record.payload.usage;
+      const modelStr = String(record.payload.model || '').trim();
+      const inputTokens = toSafeNumber(u.input_tokens);
+      const outputTokens = toSafeNumber(u.output_tokens);
+      const thinkingTokens = toSafeNumber(u.reasoning_output_tokens);
+      const totalTokens = toSafeNumber(u.total_tokens) || inputTokens + outputTokens;
+      const cacheHitTokens = toSafeNumber(u.cached_input_tokens);
+      const cacheWriteTokens = toSafeNumber(u.cache_write_input_tokens);
+      const cacheMissTokens = Math.max(0, inputTokens - cacheHitTokens);
+      if (totalTokens > 0 || inputTokens > 0 || outputTokens > 0) {
+        const stepKey = record.payload.response_id || `codex-usage-${i}`;
+        recordUsage(stepKey, {
+          inputTokens,
+          outputTokens,
+          thinkingTokens,
+          totalTokens,
+          cacheHitTokens,
+          cacheMissTokens,
+          cacheWriteTokens,
+          credit: 0,
+          hasCredit: false,
+          model: modelStr,
+          modelId: modelStr
+        });
       }
     }
   }

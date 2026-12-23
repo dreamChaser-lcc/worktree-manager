@@ -355,6 +355,112 @@ describe('session-trace-parser 纯解析引擎', () => {
     expect(completedParsed.turns[0].status).toBe('completed');
   });
 
+  it('能完整解析 Codex CLI rollout-*.jsonl 的思考链路、工具调用、Token 与上下文窗口', () => {
+    const codexJsonl = toJsonl([
+      {
+        timestamp: '2026-12-23T03:40:06.490Z',
+        type: 'session_meta',
+        payload: { id: 'codex-sess-1', cwd: 'D:\\ws\\codex-demo' }
+      },
+      {
+        timestamp: '2026-12-23T03:40:06.620Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '# AGENTS.md instructions\n忽略这段系统注入' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:07.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '帮我检查接口定义' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:08.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'magpie_reasoning',
+          summary: [{ type: 'summary_text', text: '先查找接口文件' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:09.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'function_call',
+          call_id: 'call_codex_1',
+          name: 'shell_command',
+          arguments: JSON.stringify({ command: 'ls src/api' })
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:09.500Z',
+        type: 'response_item',
+        payload: {
+          type: 'function_call_output',
+          call_id: 'call_codex_1',
+          output: 'user.js\norder.js'
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:10.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          phase: 'final_answer',
+          content: [{ type: 'output_text', text: '接口定义已检查完成。' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:10.100Z',
+        type: 'token_usage_record',
+        payload: {
+          response_id: 'resp_1',
+          model: 'gpt-6.3-astra',
+          usage: {
+            input_tokens: 10000,
+            cached_input_tokens: 4000,
+            output_tokens: 120,
+            reasoning_output_tokens: 50,
+            total_tokens: 10120
+          }
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:10.200Z',
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: { model_context_window: 875900 }
+        }
+      },
+      {
+        timestamp: '2026-12-23T03:40:10.300Z',
+        type: 'event_msg',
+        payload: { type: 'task_complete', duration_ms: 3300 }
+      }
+    ]);
+
+    const parsed = parseSessionTraceJsonl(codexJsonl, { provider: 'codex', sessionId: 'codex-sess-1' });
+    expect(parsed.provider).toBe('codex');
+    expect(parsed.model).toBe('gpt-6.3-astra');
+    expect(parsed.modelContextWindow).toBe(875900);
+    expect(parsed.turns).toHaveLength(1);
+    expect(parsed.turns[0].userPrompt).toBe('帮我检查接口定义');
+    expect(parsed.turns[0].assistantReply).toBe('接口定义已检查完成。');
+    expect(parsed.turns[0].status).toBe('completed');
+    expect(parsed.turns[0].durationMs).toBe(3300);
+    expect(parsed.summary.totalTokens).toBe(10120);
+    expect(parsed.summary.cacheHitRate).toBe(40);
+  });
+
   it('能透视展开 CodeBuddy PTC/REPL 子工具（ptc-execution）并精准计算 Edit 增删行数与语义动作摘要', () => {
     const ptcJsonl = toJsonl([
       {

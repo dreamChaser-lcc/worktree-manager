@@ -294,7 +294,8 @@ function matchTerminalsForRequirement(allTerminals, requirementRecord, workspace
     }
     const sessionContext = readSessionContextForCwd(terminalItem.cwd, {
       terminalAddress: terminalItem.address,
-      excludeSessionIds
+      excludeSessionIds,
+      preferredProvider: agentKind
     });
     const rawTabName = String(terminalItem.tabName || '').trim();
     const compactSessionTitle = sessionContext?.title
@@ -452,24 +453,32 @@ async function runFlowkitHandoff({ taskId, cwd }) {
 }
 
 /** 构造派发给 Agent CLI 的首条指令文本 */
-function buildDispatchPrompt({ action, requirementRecord, flowkitTask, userPrompt, handoffPromptText }) {
+function buildDispatchPrompt({ action, requirementRecord, flowkitTask, userPrompt, handoffPromptText, cliId = '' }) {
   const requirementName = requirementRecord.requirementName || requirementRecord.id;
   const branchName = requirementRecord.branchName || '';
   const extraText = String(userPrompt || '').trim();
+  const isCodex = String(cliId || '').trim().toLowerCase() === 'codex';
+  const skillTrigger = (skillName) =>
+    isCodex
+      ? `$${skillName}（请务必先读取并严格遵循 ~/.codex/skills/${skillName}/SKILL.md 与 $flowkit 工作流规则执行，不要跳过 Flowkit 阶段）`
+      : `/${skillName}`;
 
   if (action === 'resume') {
     return extraText;
   }
 
   if (action === 'handoff') {
-    const parts = [handoffPromptText || `请继续处理需求「${requirementName}」（分支 ${branchName}）。`];
+    const codexHeader = isCodex && flowkitTask ? `${skillTrigger('flowkit')}\n\n` : '';
+    const parts = [
+      `${codexHeader}${handoffPromptText || `请继续处理需求「${requirementName}」（分支 ${branchName}）。`}`
+    ];
     if (extraText) parts.push('', '本次补充指示：', extraText);
     return parts.join('\n');
   }
 
   if (action === 'start') {
     return [
-      `/fk-start 关联平台需求「${requirementName}」（平台任务ID: ${requirementRecord.id}，分支: ${branchName}）`,
+      `${skillTrigger('fk-start')} 关联平台需求「${requirementName}」（平台任务ID: ${requirementRecord.id}，分支: ${branchName}）`,
       extraText ? `需求说明：\n${extraText}` : '请先读取平台需求关联的项目与知识库，开始 P0/P1 需求分析与调研。'
     ].join('\n\n');
   }
@@ -477,14 +486,17 @@ function buildDispatchPrompt({ action, requirementRecord, flowkitTask, userPromp
   if (action === 'fix') {
     const taskRef = flowkitTask ? `（已有 flowkit 任务：${flowkitTask.taskId}）` : '';
     return [
-      `/fk-fix 针对需求「${requirementName}」${taskRef} 开启或继续缺陷修复轮次`,
+      `${skillTrigger('fk-fix')} 针对需求「${requirementName}」${taskRef} 开启或继续缺陷修复轮次`,
       extraText ? `缺陷信息：\n${extraText}` : '请读取任务已有资料与项目画像，开始静态定位与归属判定。'
     ].join('\n\n');
   }
 
-  // adjust: 需求调整
+  // adjust: 需求调整（若该需求尚未建 flowkit 任务，则自动引导走 fk-start；已有任务则继续走 flowkit）
+  const adjustHeader = flowkitTask
+    ? `${isCodex ? `${skillTrigger('flowkit')}\n\n` : ''}${handoffPromptText || `请按 flowkit 工作流针对需求「${requirementName}」（分支 ${branchName}）进行需求调整。`}`
+    : `${skillTrigger('fk-start')} 关联平台需求「${requirementName}」（平台任务ID: ${requirementRecord.id}，分支: ${branchName}），并按以下调整说明启动需求流程。`;
   return [
-    handoffPromptText ? handoffPromptText : `请针对需求「${requirementName}」（分支 ${branchName}）进行需求调整。`,
+    adjustHeader,
     '',
     '## 本次需求调整说明',
     extraText || '请先汇报当前进度并询问需要调整的具体内容。'
@@ -1026,22 +1038,7 @@ export function registerAgentCommanderRoutes(router) {
       }
     }
 
-    const taskPrompt = buildDispatchPrompt({
-      action,
-      requirementRecord,
-      flowkitTask: matchedFlowkit,
-      userPrompt,
-      handoffPromptText
-    });
-
-    // 发送到已有活跃终端
-    if (sessionMode === 'send' && body.terminalAddress) {
-      const sendResult = await sendTextToHerdrTerminal(body.terminalAddress, taskPrompt, { ensureMainFocus: true });
-      context.body = { ok: true, mode: 'send', ...sendResult, prompt: taskPrompt };
-      return;
-    }
-
-    // 挑选 Agent CLI
+    // 提前解析目标 CLI，确保 buildDispatchPrompt 可按 CLI 适配 Skill 触发语法（如 Codex 的 $fk-start）
     const agentCliSettings = persistenceManager.getAgentCliSettings();
     const agentCliList = buildAgentCliListWithAvailability(agentCliSettings.agentCliList);
     const chosenCli =
@@ -1049,6 +1046,31 @@ export function registerAgentCommanderRoutes(router) {
       agentCliList.find((item) => item.id === agentCliSettings.defaultAgentCliId) ||
       agentCliList.find((item) => item.available) ||
       agentCliList[0];
+
+    const targetTerminalMeta = body.terminalAddress ? terminalMetaCache.get(body.terminalAddress) : null;
+    const effectiveCliId =
+      sessionMode === 'send' && targetTerminalMeta?.agentKind
+        ? targetTerminalMeta.agentKind
+        : chosenCli?.id || body.cliId || '';
+
+    const taskPrompt = buildDispatchPrompt({
+      action,
+      requirementRecord,
+      flowkitTask: matchedFlowkit,
+      userPrompt,
+      handoffPromptText,
+      cliId: effectiveCliId
+    });
+
+    // 发送到已有活跃终端
+    if (sessionMode === 'send' && body.terminalAddress) {
+      const sendResult = await sendTextToHerdrTerminal(body.terminalAddress, taskPrompt, {
+        ensureMainFocus: true,
+        agentKind: targetTerminalMeta?.agentKind || effectiveCliId
+      });
+      context.body = { ok: true, mode: 'send', ...sendResult, prompt: taskPrompt };
+      return;
+    }
 
     if (!chosenCli) {
       throw new ValidationError('没有可用的 Agent CLI 配置，请先在设置页添加');
@@ -1244,7 +1266,8 @@ export function registerAgentCommanderRoutes(router) {
         ? readSessionContextForCwd(cachedCwd, {
             terminalAddress: address,
             excludeSessionIds,
-            terminalOutput: output
+            terminalOutput: output,
+            preferredProvider: detected.agentKind
           })
         : null;
     const subagentFocus = isAgentTerminal ? detectCodeBuddySubagentFocus(output) : { inSubagentFocus: false, targetAgent: '', reason: '' };
@@ -1330,7 +1353,8 @@ export function registerAgentCommanderRoutes(router) {
       sessionId,
       excludeSessionIds,
       subagentId,
-      maxTurns
+      maxTurns,
+      preferredProvider: cachedMeta?.agentKind || ''
     });
     context.body = {
       address,
@@ -1341,9 +1365,14 @@ export function registerAgentCommanderRoutes(router) {
   });
 
   router.post('/api/agent-commander/terminal/:address/send', async (context) => {
+    const address = String(context.params.address || '').trim();
     const text = context.request.body?.text;
     const ensureMainFocus = context.request.body?.ensureMainFocus !== false;
-    context.body = await sendTextToHerdrTerminal(context.params.address, text, { ensureMainFocus });
+    const cachedMeta = terminalMetaCache.get(address);
+    context.body = await sendTextToHerdrTerminal(address, text, {
+      ensureMainFocus,
+      agentKind: cachedMeta?.agentKind || ''
+    });
   });
 
   router.post('/api/agent-commander/terminal/:address/focus-main', async (context) => {
