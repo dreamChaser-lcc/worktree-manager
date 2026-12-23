@@ -614,7 +614,9 @@ function TraceTurnCard({
               )}
               <strong className="trace-act-worked">
                 {turn.status === 'running'
-                  ? '正在执行'
+                  ? turn.durationMs > 0
+                    ? `正在执行 ${formatDuration(turn.durationMs)}`
+                    : '正在执行'
                   : turn.durationMs > 0
                     ? `已执行 ${formatDuration(turn.durationMs)}`
                     : '执行完成'}

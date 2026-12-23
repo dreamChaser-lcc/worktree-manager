@@ -1112,6 +1112,7 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
 
       if (record.type === 'reasoning') {
         const targetTurn = resolveTurnForRequest(reqId, ts);
+        if (!targetTurn._hasTurnMetrics) targetTurn.status = 'running';
         const stepKey = pd.messageId || (reqId ? `${reqId}:step-${pd.stepSeq || targetTurn.steps.length + 1}` : record.id);
         const step = ensureStepInTurn(targetTurn, stepKey, {
           stepSeq: pd.stepSeq,
@@ -1130,6 +1131,7 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
 
       if (record.type === 'function_call') {
         const targetTurn = resolveTurnForRequest(reqId, ts);
+        if (!targetTurn._hasTurnMetrics) targetTurn.status = 'running';
         const stepKey = pd.messageId || (reqId ? `${reqId}:step-${pd.stepSeq || targetTurn.steps.length + 1}` : record.id);
         const usage = extractStepUsage(record);
         const step = ensureStepInTurn(targetTurn, stepKey, {
@@ -1466,8 +1468,10 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
 
     const isLastRaw = rawTurn === turns[turns.length - 1];
     const hasPendingTool = finalizedSteps.some((s) => s.toolCalls.some((tc) => tc.status === 'running'));
+    // 只有收到 turn-metrics 或最终回复之后不再有新推理/工具调用时才判为 completed；
+    // 若模型在轮次中途输出过过渡文本后又继续调用工具，仍必须保持 running
     const status =
-      isLastRaw && (rawTurn.status === 'running' || hasPendingTool) && !rawTurn._hasTurnMetrics && !rawTurn.assistantReply
+      isLastRaw && !rawTurn._hasTurnMetrics && (rawTurn.status === 'running' || hasPendingTool)
         ? 'running'
         : 'completed';
 

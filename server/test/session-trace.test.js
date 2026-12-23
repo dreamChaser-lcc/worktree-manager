@@ -292,6 +292,69 @@ describe('session-trace-parser 纯解析引擎', () => {
     expect(parsed.turns[2].steps[0].reasoning).toContain('第3轮思考');
   });
 
+  it('轮次中途输出过渡 assistant 文本后若继续推理或调工具，应保持 running 而非提前打勾完成', () => {
+    const reqId = 'req-mid-reply-1';
+    const jsonl = toJsonl([
+      {
+        id: 'u1',
+        type: 'message',
+        role: 'user',
+        timestamp: 1700002000000,
+        providerData: { conversationRequestId: reqId },
+        content: [{ type: 'input_text', text: '请修改组件并验证' }]
+      },
+      {
+        id: 'a-mid',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        timestamp: 1700002005000,
+        providerData: { conversationRequestId: reqId, messageId: 'm1', stepSeq: 1 },
+        content: [{ type: 'output_text', text: '我先读取 useSocketMsg.js 核对广播逻辑。' }]
+      },
+      {
+        id: 'fc-after-mid',
+        type: 'function_call',
+        callId: 'call_read_after_mid',
+        name: 'Read',
+        arguments: JSON.stringify({ file_path: 'src/hooks/useSocketMsg.js' }),
+        timestamp: 1700002010000,
+        providerData: { conversationRequestId: reqId, messageId: 'm2', stepSeq: 2 }
+      }
+    ]);
+
+    const runningParsed = parseSessionTraceJsonl(jsonl, { provider: 'codebuddy', sessionId: 'agent-mid-1' });
+    expect(runningParsed.turns).toHaveLength(1);
+    expect(runningParsed.turns[0].status).toBe('running');
+
+    // 工具返回且输出最终回复（不再有后续工具）后，状态变为 completed
+    const completedJsonl =
+      jsonl +
+      '\n' +
+      toJsonl([
+        {
+          id: 'fr-after-mid',
+          type: 'function_call_result',
+          callId: 'call_read_after_mid',
+          name: 'Read',
+          status: 'completed',
+          timestamp: 1700002012000,
+          output: { type: 'text', text: 'ok' }
+        },
+        {
+          id: 'a-final',
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          timestamp: 1700002015000,
+          providerData: { conversationRequestId: reqId, messageId: 'm3', stepSeq: 3 },
+          content: [{ type: 'output_text', text: '全部修改完成。' }]
+        }
+      ]);
+    const completedParsed = parseSessionTraceJsonl(completedJsonl, { provider: 'codebuddy', sessionId: 'agent-mid-1' });
+    expect(completedParsed.turns[0].status).toBe('completed');
+  });
+
   it('能透视展开 CodeBuddy PTC/REPL 子工具（ptc-execution）并精准计算 Edit 增删行数与语义动作摘要', () => {
     const ptcJsonl = toJsonl([
       {
