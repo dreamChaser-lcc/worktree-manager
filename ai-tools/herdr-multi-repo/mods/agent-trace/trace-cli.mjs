@@ -5,8 +5,9 @@
  * 特点：
  * - 零第三方依赖，直接复用同目录的 session-trace-parser.js；
  * - 完全不依赖 worktree-manager 平台后端运行；
- * - 兼容 CodeBuddy CLI（~/.codebuddy/projects）与 Claude Code（~/.claude/projects）；
- * - 支持多仓工作区父目录智能匹配（若当前 cwd 在需求根目录，可自动匹配旗下子仓库的活跃会话）。
+ * - 兼容 CodeBuddy CLI（~/.codebuddy/projects）、Codex CLI（~/.codex/sessions）与 Claude Code（~/.claude/projects）；
+ * - 支持多仓工作区父目录智能匹配（若当前 cwd 在需求根目录，可自动匹配旗下子仓库的活跃会话）；
+ * - 支持 CodeBuddy（subagents/*.jsonl）与 Codex（parent_thread_id）子代理自动挂载。
  *
  * 用法：node trace-cli.mjs <cwd> [sessionId] [maxTurns] [subagentId]
  */
@@ -40,6 +41,19 @@ function normalizeCompactTitle(rawText, maxLen = 48) {
   return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen)}…` : oneLine;
 }
 
+function isCodexInjectedUserText(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return true;
+  return (
+    trimmed.startsWith('# AGENTS.md instructions') ||
+    trimmed.startsWith('<environment_context>') ||
+    trimmed.startsWith('<INSTRUCTIONS>') ||
+    trimmed.startsWith('<permissions instructions>') ||
+    trimmed.startsWith('<collaboration_mode>') ||
+    trimmed.startsWith('<skills_instructions>')
+  );
+}
+
 function readPreviewTitle(filePath, size) {
   try {
     const readLen = Math.min(size, HEAD_META_READ_BYTES);
@@ -64,7 +78,23 @@ function readPreviewTitle(filePath, size) {
       if (obj.type === 'ai-title' && typeof obj.title === 'string' && obj.title.trim()) {
         return normalizeCompactTitle(obj.title);
       }
-      if (!firstPrompt && obj.type === 'message' && obj.role === 'user') {
+      if (!firstPrompt && obj.type === 'response_item' && obj.payload?.type === 'message' && obj.payload?.role === 'user') {
+        const content = obj.payload.content;
+        if (typeof content === 'string') {
+          const cleaned = normalizeCompactTitle(content);
+          if (cleaned && !isCodexInjectedUserText(cleaned)) firstPrompt = cleaned;
+        } else if (Array.isArray(content)) {
+          for (const item of content) {
+            const raw = String(item?.text || item?.content || '').trim();
+            if (!raw || isCodexInjectedUserText(raw)) continue;
+            const cleaned = normalizeCompactTitle(raw);
+            if (cleaned) {
+              firstPrompt = cleaned;
+              break;
+            }
+          }
+        }
+      } else if (!firstPrompt && obj.type === 'message' && obj.role === 'user') {
         const content = obj.content;
         if (typeof content === 'string') {
           const cleaned = normalizeCompactTitle(content);
@@ -100,6 +130,120 @@ function readPreviewTitle(filePath, size) {
   } catch {
     return '';
   }
+}
+
+let cachedCodexEntries = null;
+
+function listCodexSessionEntries() {
+  if (cachedCodexEntries) return cachedCodexEntries;
+  const codexRoot = path.join(os.homedir(), '.codex', 'sessions');
+  const entries = [];
+  if (!fs.existsSync(codexRoot)) {
+    cachedCodexEntries = entries;
+    return entries;
+  }
+
+  const parseJsonStringField = (head, fieldRegex) => {
+    const m = head.match(fieldRegex);
+    if (!m) return '';
+    try {
+      return String(JSON.parse(`"${m[1]}"`) || '').trim();
+    } catch {
+      return '';
+    }
+  };
+
+  const walk = (dirPath, depth) => {
+    if (depth > 4) return;
+    let items;
+    try {
+      items = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      const fullPath = path.join(dirPath, item.name);
+      if (item.isDirectory()) {
+        walk(fullPath, depth + 1);
+        continue;
+      }
+      if (!item.isFile() || !item.name.endsWith('.jsonl')) continue;
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.size <= 0) continue;
+        const readLen = Math.min(stat.size, 8192);
+        const buf = Buffer.alloc(readLen);
+        const fd = fs.openSync(fullPath, 'r');
+        try {
+          fs.readSync(fd, buf, 0, readLen, 0);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const firstLine = buf.toString('utf8').split(/\r?\n/)[0] || '';
+        if (!firstLine.includes('"session_meta"')) continue;
+
+        let cwdVal = '';
+        let sidVal = '';
+        let parentSessionId = '';
+        let isSubagent = false;
+        let agentName = '';
+
+        try {
+          const parsed = JSON.parse(firstLine);
+          if (parsed?.type === 'session_meta' && parsed.payload) {
+            cwdVal = String(parsed.payload.cwd || '').trim();
+            sidVal = String(parsed.payload.id || parsed.payload.session_id || '').trim();
+            const sub = parsed.payload.source?.subagent?.thread_spawn;
+            if (sub || parsed.payload.thread_source === 'subagent') {
+              isSubagent = true;
+              parentSessionId = String(sub?.parent_thread_id || '').trim();
+              const rawPath = String(sub?.agent_path || parsed.payload.agent_path || '').trim();
+              const lastSeg = rawPath ? rawPath.split('/').filter(Boolean).pop() : '';
+              agentName = (lastSeg ? lastSeg.replace(/_/g, '-') : '') || String(sub?.agent_nickname || parsed.payload.agent_nickname || '').trim();
+            }
+          }
+        } catch {
+          cwdVal = parseJsonStringField(firstLine, /"cwd"\s*:\s*"((?:\\.|[^"\\])*)"/);
+          sidVal =
+            parseJsonStringField(firstLine, /"id"\s*:\s*"((?:\\.|[^"\\])*)"/) ||
+            parseJsonStringField(firstLine, /"session_id"\s*:\s*"((?:\\.|[^"\\])*)"/);
+          parentSessionId = parseJsonStringField(firstLine, /"parent_thread_id"\s*:\s*"((?:\\.|[^"\\])*)"/);
+          if (parentSessionId || firstLine.includes('"thread_spawn"') || firstLine.includes('"thread_source":"subagent"')) {
+            isSubagent = true;
+            const rawPath = parseJsonStringField(firstLine, /"agent_path"\s*:\s*"((?:\\.|[^"\\])*)"/);
+            const lastSeg = rawPath ? rawPath.split('/').filter(Boolean).pop() : '';
+            agentName =
+              (lastSeg ? lastSeg.replace(/_/g, '-') : '') ||
+              parseJsonStringField(firstLine, /"agent_nickname"\s*:\s*"((?:\\.|[^"\\])*)"/);
+          }
+        }
+
+        if (!cwdVal) continue;
+        const normKey = normalizePathCompareKey(cwdVal);
+        if (!normKey) continue;
+        const fallbackSid = item.name.replace(/\.jsonl$/i, '').replace(/^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-/, '');
+        entries.push({
+          provider: 'codex',
+          filePath: fullPath,
+          sessionId: sidVal || fallbackSid,
+          parentSessionId,
+          isSubagent,
+          agentName,
+          cwd: cwdVal,
+          normKey,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          updatedAt: new Date(stat.mtimeMs).toISOString()
+        });
+      } catch {
+        // 忽略单个文件异常
+      }
+    }
+  };
+
+  walk(codexRoot, 0);
+  cachedCodexEntries = entries;
+  return entries;
 }
 
 function collectSessionFiles(cwd, limit = 15) {
@@ -159,6 +303,24 @@ function collectSessionFiles(cwd, limit = 15) {
     }
   }
 
+  // 同时扫描 Codex CLI 本地会话（排除子代理文件，避免污染主会话列表）
+  for (const entry of listCodexSessionEntries()) {
+    if (entry.isSubagent) continue;
+    const isExact = entry.normKey === targetNormKey;
+    const isChild = !isExact && entry.normKey.startsWith(`${targetNormKey}-`);
+    if (!isExact && !isChild) continue;
+    const item = {
+      provider: 'codex',
+      filePath: entry.filePath,
+      sessionId: entry.sessionId,
+      mtimeMs: entry.mtimeMs,
+      size: entry.size,
+      updatedAt: entry.updatedAt
+    };
+    if (isExact) exactMatches.push(item);
+    else childMatches.push(item);
+  }
+
   const chosen = exactMatches.length > 0 ? exactMatches : childMatches;
   chosen.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return chosen.slice(0, limit).map((item) => ({
@@ -168,6 +330,33 @@ function collectSessionFiles(cwd, limit = 15) {
 }
 
 function readSubagentEntries(sessionFilePath, sessionId, provider) {
+  if (provider === 'codex') {
+    const matchedChildren = listCodexSessionEntries()
+      .filter((entry) => entry.isSubagent && entry.parentSessionId === sessionId)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const results = [];
+    for (const child of matchedChildren) {
+      if (child.size <= 0 || child.size > MAX_TRACE_FILE_BYTES) continue;
+      try {
+        const content = fs.readFileSync(child.filePath, 'utf8');
+        const trace = parseSessionTraceJsonl(content, { provider: 'codex', sessionId: child.sessionId });
+        if (!trace.agentName && child.agentName) {
+          trace.agentName = child.agentName;
+        }
+        results.push({
+          subagentId: child.sessionId,
+          fileName: path.basename(child.filePath),
+          mtimeMs: child.mtimeMs,
+          updatedAt: child.updatedAt,
+          trace
+        });
+      } catch {
+        // 跳过单个损坏文件
+      }
+    }
+    return results;
+  }
+
   const subDir = path.join(path.dirname(sessionFilePath), sessionId, 'subagents');
   let entries;
   try {

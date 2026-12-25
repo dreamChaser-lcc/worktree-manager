@@ -66,12 +66,25 @@ function fmtSessionTime(iso) {
   return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+function calcNetTok(metrics) {
+  if (!metrics) return 0;
+  if (typeof metrics.netTokens === "number" && Number.isFinite(metrics.netTokens)) {
+    return Math.max(0, metrics.netTokens);
+  }
+  const miss = Number(metrics.cacheMissTokens || 0);
+  const out = Number(metrics.outputTokens || 0);
+  if (miss > 0 || out > 0) return Math.max(0, miss + out);
+  const input = Number(metrics.inputTokens || 0);
+  const hit = Number(metrics.cacheHitTokens || 0);
+  return Math.max(0, Math.max(0, input - hit) + out);
+}
+
 function isStepSpike(step) {
   const u = step?.usage;
   if (!u) return false;
   return Boolean(
     (u.cacheHitRate !== null && u.cacheHitRate < 50 && u.inputTokens >= 10_000) ||
-      (u.hasCredit && u.credit >= 5)
+      (u.hasCredit ? u.credit >= 5 : calcNetTok(u) >= 50_000)
   );
 }
 
@@ -466,15 +479,42 @@ export default class AgentTrace extends View {
           .bg(t.raised)
           .child(
             v_flex()
-              .w(170)
+              .w(210)
               .gap(2)
-              .child(div().text_size(10.5).text_color(t.dim).child("本轮总积分"))
               .child(
                 div()
-                  .text_size(15)
-                  .font_semibold()
-                  .text_color(m.credit >= 20 ? warnColor : t.foreground)
-                  .child(m.hasCredit ? `${fmtCredit(m.credit)} 积分` : "—")
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .child(m.hasCredit ? "本轮总积分" : "本轮净新消耗 (未命中+出)")
+              )
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(
+                    div()
+                      .text_size(15)
+                      .font_semibold()
+                      .text_color(
+                        m.hasCredit
+                          ? m.credit >= 20
+                            ? warnColor
+                            : t.foreground
+                          : calcNetTok(m) >= 150_000
+                            ? warnColor
+                            : t.foreground
+                      )
+                      .child(m.hasCredit ? `${fmtCredit(m.credit)} 积分` : fmtTok(calcNetTok(m)))
+                  )
+                  .when(!m.hasCredit && calcNetTok(m) > 0, (r) =>
+                    r.child(
+                      div()
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .truncate()
+                        .child(`未命中 ${fmtTok(m.cacheMissTokens)} · 出 ${fmtTok(m.outputTokens)}`)
+                    )
+                  )
               )
           )
           .child(
@@ -706,6 +746,16 @@ export default class AgentTrace extends View {
                                       .font_semibold()
                                       .text_color(spike ? warnColor : t.foreground)
                                       .child(`${fmtCredit(u.credit)} 积分`)
+                                  )
+                                )
+                                .when(!u?.hasCredit && calcNetTok(u) > 0, (r) =>
+                                  r.child(
+                                    div()
+                                      .flex_none()
+                                      .text_size(11)
+                                      .font_semibold()
+                                      .text_color(spike ? warnColor : t.foreground)
+                                      .child(`净 ${fmtTok(calcNetTok(u))}`)
                                   )
                                 )
                             )
@@ -1214,6 +1264,23 @@ export default class AgentTrace extends View {
                       )
                   )
                 )
+                .when(!summary.hasCredit && calcNetTok(summary) > 0, (row) =>
+                  row.child(
+                    div()
+                      .px(7)
+                      .py(2)
+                      .rounded(99)
+                      .bg(alphaBg(t.accent, "24"))
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(t.accent)
+                      .child(
+                        hasSubCost
+                          ? `净新 ${fmtTok(calcNetTok(summary))} (主 ${fmtTok(calcNetTok(combined.main))} / 子 ${fmtTok(calcNetTok(combined.subagents))})`
+                          : `${viewingSub ? "子净新" : "净新"} ${fmtTok(calcNetTok(summary))}`
+                      )
+                  )
+                )
                 .child(
                   div()
                     .px(7)
@@ -1222,7 +1289,11 @@ export default class AgentTrace extends View {
                     .bg(t.background)
                     .text_size(11)
                     .text_color(t.muted)
-                    .child(`累计 ${fmtTok(summary.totalTokens)} tok`)
+                    .child(
+                      !summary.hasCredit && hasSubCost
+                        ? `累计 ${fmtTok(summary.totalTokens)} tok (主 ${fmtTok(combined.main.totalTokens)} / 子 ${fmtTok(combined.subagents.totalTokens)})`
+                        : `累计 ${fmtTok(summary.totalTokens)} tok`
+                    )
                 )
                 .when(summary.cacheHitRate !== null && summary.cacheHitRate !== undefined, (row) =>
                   row.child(
@@ -1270,14 +1341,22 @@ export default class AgentTrace extends View {
                       .child(
                         combined?.main?.hasCredit
                           ? `主会话 · ${fmtCredit(combined.main.credit)}分`
-                          : "主会话"
+                          : combined?.main && calcNetTok(combined.main) > 0
+                            ? `主会话 · 净${fmtTok(calcNetTok(combined.main))}`
+                            : "主会话"
                       )
                   )
                   .children(
                     subagents.map((sa, idx) => {
                       const active = this.activeSubagentId === sa.subagentId;
                       const dup = subagents.filter((x) => x.agentName === sa.agentName).length > 1;
-                      const label = `${sa.status === "running" ? "● " : "✓ "}@${sa.agentName}${dup ? ` #${idx + 1}` : ""}${sa.turnsCount > 1 ? ` ${sa.turnsCount}轮` : ""}${sa.summary?.hasCredit ? ` · ${fmtCredit(sa.summary.credit)}分` : ""}`;
+                      const saNet = calcNetTok(sa.summary);
+                      const costSeg = sa.summary?.hasCredit
+                        ? ` · ${fmtCredit(sa.summary.credit)}分`
+                        : saNet > 0
+                          ? ` · 净${fmtTok(saNet)}`
+                          : "";
+                      const label = `${sa.status === "running" ? "● " : "✓ "}@${sa.agentName}${dup ? ` #${idx + 1}` : ""}${sa.turnsCount > 1 ? ` ${sa.turnsCount}轮` : ""}${costSeg}`;
                       return div()
                         .id(`at-sub-pill-${sa.subagentId}`)
                         .px(8)
@@ -1461,8 +1540,8 @@ export default class AgentTrace extends View {
                     .text_color(t.dim)
                     .child(
                       this.reason === "remote-not-supported"
-                        ? "Trace 面板目前直接读取本机 ~/.codebuddy 与 ~/.claude 会话 JSONL。"
-                        : `检测目录：${this.cwd || "(未聚焦终端)"}\n在当前终端运行 CodeBuddy / Claude Code 并产生对话后，这里会自动展示每轮思考链路、积分与缓存命中率。`
+                        ? "Trace 面板目前直接读取本机 ~/.codebuddy、~/.codex 与 ~/.claude 会话 JSONL。"
+                        : `检测目录：${this.cwd || "(未聚焦终端)"}\n在当前终端运行 CodeBuddy / Codex CLI / Claude Code 并产生对话后，这里会自动展示每轮思考链路、积分/净新 Token 与缓存命中率。`
                     )
                 )
             )
@@ -1870,6 +1949,15 @@ export default class AgentTrace extends View {
                                     .font_semibold()
                                     .text_color(m.credit >= 20 ? warnColor : t.foreground)
                                     .child(`${fmtCredit(m.credit)} 积分`)
+                                )
+                              )
+                              .when(!m.hasCredit && calcNetTok(m) > 0, (r) =>
+                                r.child(
+                                  div()
+                                    .text_size(11)
+                                    .font_semibold()
+                                    .text_color(calcNetTok(m) >= 150_000 ? warnColor : t.accent)
+                                    .child(`净新 ${fmtTok(calcNetTok(m))}`)
                                 )
                               )
                               .when(m.totalTokens > 0, (r) =>
