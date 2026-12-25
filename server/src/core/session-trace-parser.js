@@ -587,17 +587,26 @@ function buildToolDisplayMeta(toolCall) {
     };
   }
 
-  // 6. 子 Agent 调用 / 交互提问 / Skill / 纯 JS REPL
-  if (lower === 'agent' || lower === 'task') {
+  // 6. 子 Agent 调用（含 CodeBuddy/Claude 的 Agent/Task 与 Codex 的 spawn_agent/followup_task）/ 交互提问 / Skill / 纯 JS REPL
+  if (lower === 'agent' || lower === 'task' || lower === 'spawn_agent' || lower === 'followup_task') {
     const isRefWrapper = Boolean(input && input.state === 'available' && input.ref && !input.prompt && !input.description);
+    const rawCodexRole =
+      (typeof input.task_name === 'string' && input.task_name.trim()) ||
+      (typeof input.agent_type === 'string' && input.agent_type.trim()) ||
+      (typeof input.target === 'string' && input.target.trim().split('/').filter(Boolean).pop()) ||
+      '';
     const subType =
       (typeof input.subagent_type === 'string' && input.subagent_type.trim()) ||
       (typeof toolCall._subagentType === 'string' && toolCall._subagentType.trim()) ||
+      (rawCodexRole ? rawCodexRole.replace(/_/g, '-') : '') ||
       '';
-    const desc = (typeof input.description === 'string' && input.description.trim()) || '';
-    const isResume = Boolean(typeof input.resume === 'string' && input.resume.trim());
+    const rawMsgDesc =
+      (typeof input.description === 'string' && input.description.trim()) ||
+      (typeof input.message === 'string' && input.message.trim().split(/\r?\n/)[0].trim()) ||
+      '';
+    const isResume = lower === 'followup_task' || Boolean(typeof input.resume === 'string' && input.resume.trim());
     const cleanSummary = isRefWrapper ? '' : toolCall.summary;
-    const rawTarget = desc || subType || cleanSummary || '子 Agent 任务';
+    const rawTarget = rawMsgDesc || subType || cleanSummary || '子 Agent 任务';
     const detailParts = [];
     if (subType && subType !== rawTarget) detailParts.push(subType);
     if (isResume) detailParts.push('续聊');
@@ -951,6 +960,20 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
 
   let codexContextWindow = 0;
   let codexLatestModel = '';
+  let codexOwnThreadId = '';
+  let codexParentThreadId = '';
+  let codexOwnAgentPath = '';
+  let skippingCodexForkPrefix = false;
+
+  const extractCodexAgentMessagePrompt = (content) => {
+    const raw = extractUserPromptText(content);
+    if (!raw) return '';
+    const payloadIdx = raw.indexOf('\nPayload:\n');
+    if (payloadIdx >= 0) {
+      return raw.slice(payloadIdx + '\nPayload:\n'.length).trim() || raw;
+    }
+    return raw;
+  };
 
   const isCodexInjectedUserText = (text) => {
     const trimmed = String(text || '').trim();
@@ -1339,11 +1362,52 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
       const payload = record.payload && typeof record.payload === 'object' ? record.payload : {};
 
       if (record.type === 'session_meta') {
-        if (!detectedSessionId && (payload.id || payload.session_id)) {
-          detectedSessionId = String(payload.id || payload.session_id);
+        const metaId = String(payload.id || payload.session_id || '');
+        const subMeta = payload.source?.subagent?.thread_spawn;
+        if (!codexOwnThreadId && (subMeta || payload.thread_source === 'subagent')) {
+          detectedIsSubAgent = true;
+          codexOwnThreadId = metaId;
+          codexParentThreadId = String(subMeta?.parent_thread_id || '');
+          if (!detectedSessionId && metaId) detectedSessionId = metaId;
+          if (!sessionCwd && payload.cwd) sessionCwd = String(payload.cwd);
+          const rawPath = String(subMeta?.agent_path || payload.agent_path || '').trim();
+          if (rawPath) codexOwnAgentPath = rawPath;
+          const lastSeg = rawPath ? rawPath.split('/').filter(Boolean).pop() : '';
+          const normRole = lastSeg ? lastSeg.replace(/_/g, '-') : '';
+          if (!detectedAgentName && (normRole || subMeta?.agent_nickname || payload.agent_nickname)) {
+            detectedAgentName = normRole || String(subMeta?.agent_nickname || payload.agent_nickname);
+          }
+          continue;
+        }
+        // Codex 子代理 fork_context 会在 L1 内嵌父会话 session_meta 及全量父历史，标记跳过直至子代理自身轮次开始
+        if (detectedIsSubAgent && codexParentThreadId && metaId === codexParentThreadId) {
+          skippingCodexForkPrefix = true;
+          continue;
+        }
+        if (!detectedSessionId && metaId) {
+          detectedSessionId = metaId;
         }
         if (!sessionCwd && payload.cwd) sessionCwd = String(payload.cwd);
         continue;
+      }
+
+      if (skippingCodexForkPrefix) {
+        const isOwnStart =
+          (record.type === 'event_msg' &&
+            payload.type === 'thread_settings_applied' &&
+            payload.thread_id &&
+            payload.thread_id === codexOwnThreadId) ||
+          (record.type === 'response_item' &&
+            payload.type === 'agent_message' &&
+            codexOwnAgentPath &&
+            payload.recipient === codexOwnAgentPath) ||
+          (record.type === 'token_usage_record' &&
+            payload.thread_id &&
+            payload.thread_id === codexOwnThreadId);
+        if (!isOwnStart) {
+          continue;
+        }
+        skippingCodexForkPrefix = false;
       }
 
       if (record.type === 'turn_context') {
@@ -1414,6 +1478,16 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
       }
 
       if (record.type === 'response_item') {
+        if (payload.type === 'agent_message') {
+          const promptText = extractCodexAgentMessagePrompt(payload.content);
+          if (!promptText) continue;
+          if (currentTurn && currentTurn.status === 'running' && (currentTurn.steps.length > 0 || currentTurn.assistantReply)) {
+            currentTurn.status = 'completed';
+          }
+          startNewTurn(ts, promptText);
+          continue;
+        }
+
         if (payload.type === 'message' && payload.role === 'user') {
           const promptText = extractUserPromptText(payload.content);
           if (!promptText || isCodexInjectedUserText(promptText)) {
@@ -1530,7 +1604,11 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
   /** 将原始工具对象清理并附加语义 display 元数据 */
   const finalizeToolCall = (rawTc, containerResultText = '') => {
     const lowerName = String(rawTc.name || '').toLowerCase();
-    const isAgentTool = lowerName === 'agent' || lowerName === 'task';
+    const isAgentTool =
+      lowerName === 'agent' ||
+      lowerName === 'task' ||
+      lowerName === 'spawn_agent' ||
+      lowerName === 'followup_task';
     let subagentId = '';
     let subagentType = '';
     let isSubagentResume = false;
@@ -1538,16 +1616,26 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
     if (isAgentTool) {
       const inputObj = rawTc._rawInput && typeof rawTc._rawInput === 'object' ? rawTc._rawInput : {};
       const resumeArg = typeof inputObj.resume === 'string' ? inputObj.resume.trim() : '';
-      isSubagentResume = Boolean(resumeArg);
+      isSubagentResume = lowerName === 'followup_task' || Boolean(resumeArg);
       const linkMeta = rawTc._sourceMessageId ? subagentLinkByMessageId.get(rawTc._sourceMessageId) : null;
+      const codexOutputIdMatch = String(rawTc.resultOutput || '').match(
+        /"(?:agent_id|thread_id|id)"\s*:\s*"([0-9a-f]{8}-[0-9a-f-]{20,})"/i
+      );
       subagentId =
         extractAgentIdFromText(rawTc.resultOutput) ||
         extractAgentIdFromText(containerResultText) ||
+        (codexOutputIdMatch ? codexOutputIdMatch[1] : '') ||
         resumeArg ||
         linkMeta?.subagentId ||
         '';
+      const rawCodexRole =
+        (typeof inputObj.task_name === 'string' && inputObj.task_name.trim()) ||
+        (typeof inputObj.agent_type === 'string' && inputObj.agent_type.trim()) ||
+        (typeof inputObj.target === 'string' && inputObj.target.trim().split('/').filter(Boolean).pop()) ||
+        '';
       subagentType =
         (typeof inputObj.subagent_type === 'string' && inputObj.subagent_type.trim()) ||
+        (rawCodexRole ? rawCodexRole.replace(/_/g, '-') : '') ||
         linkMeta?.memberName ||
         '';
       if (subagentType) {
@@ -1939,7 +2027,7 @@ export function attachSubagentTracesToMainTrace(mainTrace, subagentEntries = [])
         const candidates = entryList.filter((cand) => {
           if (act.subagentType && cand._agentName && cand._agentName !== act.subagentType) return false;
           if (actReqId && cand._rootRequestId && cand._rootRequestId !== actReqId) return false;
-          if (actStart > 0 && cand._firstStartMs > 0) {
+          if (!act.isSubagentResume && actStart > 0 && cand._firstStartMs > 0) {
             const diff = cand._firstStartMs - actStart;
             if (diff < -5000 || diff > 120_000) return false;
           }
@@ -2008,7 +2096,7 @@ export function attachSubagentTracesToMainTrace(mainTrace, subagentEntries = [])
           subagentId: brief.subagentId,
           agentName: brief.agentName,
           model: brief.model,
-          status: act.status === 'running' ? 'running' : 'completed',
+          status: act.status === 'running' || brief.status === 'running' ? 'running' : 'completed',
           turnsCount: brief.turnsCount,
           stepCount: brief.stepCount,
           toolCallCount: brief.toolCallCount,
@@ -2104,7 +2192,12 @@ export function attachSubagentTracesToMainTrace(mainTrace, subagentEntries = [])
         hasCredit: Boolean(mainSummary.hasCredit),
         totalTokens: toSafeNumber(mainSummary.totalTokens),
         inputTokens: toSafeNumber(mainSummary.inputTokens),
-        cacheHitRate: mainSummary.cacheHitRate ?? null
+        outputTokens: toSafeNumber(mainSummary.outputTokens),
+        thinkingTokens: toSafeNumber(mainSummary.thinkingTokens),
+        cacheHitTokens: toSafeNumber(mainSummary.cacheHitTokens),
+        cacheMissTokens: toSafeNumber(mainSummary.cacheMissTokens),
+        cacheHitRate: mainSummary.cacheHitRate ?? null,
+        modelCalls: toSafeNumber(mainSummary.modelCalls)
       },
       subagents: {
         count: subagentBriefs.length,
@@ -2215,6 +2308,20 @@ export function summarizeSessionUsageJsonl(jsonlText, options = {}) {
 
   let codexContextWindow = 0;
   let codexLatestModel = '';
+  let codexOwnThreadId = '';
+  let codexParentThreadId = '';
+  let codexOwnAgentPath = '';
+  let skippingCodexForkPrefix = false;
+
+  const extractCodexAgentMessagePrompt = (content) => {
+    const raw = extractUserPromptText(content);
+    if (!raw) return '';
+    const payloadIdx = raw.indexOf('\nPayload:\n');
+    if (payloadIdx >= 0) {
+      return raw.slice(payloadIdx + '\nPayload:\n'.length).trim() || raw;
+    }
+    return raw;
+  };
 
   const isCodexInjectedUserText = (text) => {
     const trimmed = String(text || '').trim();
@@ -2333,10 +2440,49 @@ export function summarizeSessionUsageJsonl(jsonlText, options = {}) {
     // Codex CLI rollout-*.jsonl 格式
     if (record.type === 'session_meta' && record.payload) {
       if (!detectedProvider) detectedProvider = 'codex';
-      if (!detectedSessionId && (record.payload.id || record.payload.session_id)) {
-        detectedSessionId = String(record.payload.id || record.payload.session_id);
+      const metaId = String(record.payload.id || record.payload.session_id || '');
+      const subMeta = record.payload.source?.subagent?.thread_spawn;
+      if (!codexOwnThreadId && (subMeta || record.payload.thread_source === 'subagent')) {
+        isSubAgent = true;
+        codexOwnThreadId = metaId;
+        codexParentThreadId = String(subMeta?.parent_thread_id || '');
+        if (!detectedSessionId && metaId) detectedSessionId = metaId;
+        if (!sessionCwd && record.payload.cwd) sessionCwd = String(record.payload.cwd);
+        const rawPath = String(subMeta?.agent_path || record.payload.agent_path || '').trim();
+        if (rawPath) codexOwnAgentPath = rawPath;
+        const lastSeg = rawPath ? rawPath.split('/').filter(Boolean).pop() : '';
+        const normRole = lastSeg ? lastSeg.replace(/_/g, '-') : '';
+        if (!detectedAgentName && (normRole || subMeta?.agent_nickname || record.payload.agent_nickname)) {
+          detectedAgentName = normRole || String(subMeta?.agent_nickname || record.payload.agent_nickname);
+        }
+        continue;
       }
+      if (isSubAgent && codexParentThreadId && metaId === codexParentThreadId) {
+        skippingCodexForkPrefix = true;
+        continue;
+      }
+      if (!detectedSessionId && metaId) detectedSessionId = metaId;
       if (!sessionCwd && record.payload.cwd) sessionCwd = String(record.payload.cwd);
+      continue;
+    }
+    if (skippingCodexForkPrefix) {
+      const p = record.payload || {};
+      const isOwnStart =
+        (record.type === 'event_msg' && p.type === 'thread_settings_applied' && p.thread_id === codexOwnThreadId) ||
+        (record.type === 'response_item' && p.type === 'agent_message' && codexOwnAgentPath && p.recipient === codexOwnAgentPath) ||
+        (record.type === 'token_usage_record' && p.thread_id === codexOwnThreadId);
+      if (!isOwnStart) continue;
+      skippingCodexForkPrefix = false;
+    }
+    if (record.type === 'response_item' && record.payload?.type === 'agent_message') {
+      if (!detectedProvider) detectedProvider = 'codex';
+      const raw = extractUserPromptText(record.payload.content);
+      const idx = raw.indexOf('\nPayload:\n');
+      const promptText = (idx >= 0 ? raw.slice(idx + '\nPayload:\n'.length) : raw).trim();
+      if (promptText) {
+        turns += 1;
+        if (!firstUserPrompt) firstUserPrompt = promptText;
+      }
       continue;
     }
     if (record.type === 'response_item' && record.payload?.type === 'message' && record.payload?.role === 'user') {

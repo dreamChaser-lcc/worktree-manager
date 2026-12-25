@@ -2,7 +2,12 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseSessionTraceJsonl, computeCacheHitRate, stripAnsiCodes } from '../src/core/session-trace-parser.js';
+import {
+  parseSessionTraceJsonl,
+  summarizeSessionUsageJsonl,
+  computeCacheHitRate,
+  stripAnsiCodes
+} from '../src/core/session-trace-parser.js';
 import {
   listSessionFilesForCwd,
   readSessionContextForCwd,
@@ -459,6 +464,130 @@ describe('session-trace-parser 纯解析引擎', () => {
     expect(parsed.turns[0].durationMs).toBe(3300);
     expect(parsed.summary.totalTokens).toBe(10120);
     expect(parsed.summary.cacheHitRate).toBe(40);
+  });
+
+  it('能精准跳过 Codex 子代理 fork_context 内嵌的父会话历史（含前序子代理消息），仅保留自身轮次与用量', () => {
+    const codexSubJsonl = toJsonl([
+      {
+        timestamp: '2026-12-23T07:52:34.000Z',
+        type: 'session_meta',
+        payload: {
+          id: 'codex-sub-tester',
+          cwd: 'D:\\ws\\codex-demo',
+          source: {
+            subagent: {
+              thread_spawn: {
+                parent_thread_id: 'codex-parent-1',
+                agent_path: '/root/flowkit_tester',
+                agent_nickname: 'Tester'
+              }
+            }
+          }
+        }
+      },
+      // L1: fork_context 内嵌的父会话 session_meta 及完整父历史
+      {
+        timestamp: '2026-12-23T07:00:00.000Z',
+        type: 'session_meta',
+        payload: { id: 'codex-parent-1', cwd: 'D:\\ws\\codex-demo' }
+      },
+      {
+        timestamp: '2026-12-23T07:00:05.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: '父会话第1轮：请立即读取需求文档' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T07:05:00.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'agent_message',
+          sender: '/root',
+          recipient: '/root/flowkit_analyst',
+          content: [{ type: 'input_text', text: 'Header\nPayload:\n父历史中派给其他子代理的旧消息' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T07:10:00.000Z',
+        type: 'token_usage_record',
+        payload: {
+          thread_id: 'codex-parent-1',
+          response_id: 'resp_parent_1',
+          model: 'gpt-6.1-sol',
+          usage: { input_tokens: 999999, cached_input_tokens: 0, output_tokens: 500, total_tokens: 1000499 }
+        }
+      },
+      {
+        timestamp: '2026-12-23T07:52:33.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          phase: 'final_answer',
+          content: [{ type: 'output_text', text: '父会话回复：我会进入 P5，由独立测试角色生成用例。' }]
+        }
+      },
+      // 以下才是 flowkit_tester 自身真正的开始
+      {
+        timestamp: '2026-12-23T07:52:35.000Z',
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_id: 'codex-sub-tester',
+          thread_settings: { model: 'vz/gpt-6.1-sol' }
+        }
+      },
+      {
+        timestamp: '2026-12-23T07:52:36.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'agent_message',
+          sender: '/root',
+          recipient: '/root/flowkit_tester',
+          content: [{ type: 'input_text', text: 'Sender: /root\nPayload:\n你是本会话首次且唯一 flowkit-tester，执行 P5。' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T07:53:00.000Z',
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          phase: 'final_answer',
+          content: [{ type: 'output_text', text: 'COMPLETED。两份测试产物已落盘。' }]
+        }
+      },
+      {
+        timestamp: '2026-12-23T07:53:01.000Z',
+        type: 'token_usage_record',
+        payload: {
+          thread_id: 'codex-sub-tester',
+          response_id: 'resp_sub_1',
+          model: 'vz/gpt-6.1-sol',
+          usage: { input_tokens: 20000, cached_input_tokens: 15000, output_tokens: 300, total_tokens: 20300 }
+        }
+      }
+    ]);
+
+    const parsed = parseSessionTraceJsonl(codexSubJsonl, { provider: 'codex' });
+    expect(parsed.isSubAgent).toBe(true);
+    expect(parsed.agentName).toBe('flowkit-tester');
+    expect(parsed.turns).toHaveLength(1);
+    expect(parsed.turns[0].userPrompt).toBe('你是本会话首次且唯一 flowkit-tester，执行 P5。');
+    expect(parsed.turns[0].assistantReply).toBe('COMPLETED。两份测试产物已落盘。');
+    expect(parsed.summary.totalTokens).toBe(20300);
+
+    const usage = summarizeSessionUsageJsonl(codexSubJsonl, { provider: 'codex' });
+    expect(usage.isSubAgent).toBe(true);
+    expect(usage.agentName).toBe('flowkit-tester');
+    expect(usage.turns).toBe(1);
+    expect(usage.title).toBe('你是本会话首次且唯一 flowkit-tester，执行 P5。');
+    expect(usage.summary.totalTokens).toBe(20300);
   });
 
   it('能透视展开 CodeBuddy PTC/REPL 子工具（ptc-execution）并精准计算 Edit 增删行数与语义动作摘要', () => {
@@ -1207,6 +1336,102 @@ describe('agent-session-context 多会话发现与 Trace 读取', () => {
       });
       expect(traceX.sessionContext?.sessionId).toBe('sess-old-15');
       expect(traceX.trace?.turns[0]?.userPrompt).toBe('旧会话提问');
+    } finally {
+      fs.rmSync(localTmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('无积分场景下 readUsageSummaryForDirectories 能精准汇总净新消耗（未命中+输出）、主/子缓存明细及模型净消耗占比', () => {
+    const localTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wtm-codex-net-usage-'));
+    try {
+      const codexRoot = path.join(localTmpDir, 'codex-sessions');
+      const dayDir = path.join(codexRoot, '2026', '12', '23');
+      fs.mkdirSync(dayDir, { recursive: true });
+      const targetCwd = 'D:\\ws\\codex-net-demo\\app';
+
+      // 主会话：input=100k, cached=80k (miss=20k), output=2k -> net=22k
+      fs.writeFileSync(
+        path.join(dayDir, 'rollout-2026-12-23T10-00-00-11111111-1111-1111-1111-111111111111.jsonl'),
+        toJsonl([
+          { timestamp: '2026-12-23T02:00:00Z', type: 'session_meta', payload: { id: '11111111-1111-1111-1111-111111111111', cwd: targetCwd } },
+          { timestamp: '2026-12-23T02:00:01Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '主会话需求任务' }] } },
+          {
+            timestamp: '2026-12-23T02:00:05Z',
+            type: 'token_usage_record',
+            payload: {
+              thread_id: '11111111-1111-1111-1111-111111111111',
+              response_id: 'resp_main_1',
+              model: 'vz/gpt-6.1-sol',
+              usage: { input_tokens: 100000, cached_input_tokens: 80000, output_tokens: 2000, reasoning_output_tokens: 500, total_tokens: 102000 }
+            }
+          }
+        ]),
+        'utf8'
+      );
+
+      // 子代理：input=200k, cached=150k (miss=50k), output=5k -> net=55k
+      fs.writeFileSync(
+        path.join(dayDir, 'rollout-2026-12-23T10-01-00-22222222-2222-2222-2222-222222222222.jsonl'),
+        toJsonl([
+          {
+            timestamp: '2026-12-23T02:01:00Z',
+            type: 'session_meta',
+            payload: {
+              id: '22222222-2222-2222-2222-222222222222',
+              cwd: targetCwd,
+              source: { subagent: { thread_spawn: { parent_thread_id: '11111111-1111-1111-1111-111111111111', agent_path: '/root/flowkit_tester' } } }
+            }
+          },
+          {
+            timestamp: '2026-12-23T02:01:02Z',
+            type: 'response_item',
+            payload: { type: 'agent_message', sender: '/root', recipient: '/root/flowkit_tester', content: [{ type: 'input_text', text: 'Payload:\n执行测试' }] }
+          },
+          {
+            timestamp: '2026-12-23T02:01:10Z',
+            type: 'token_usage_record',
+            payload: {
+              thread_id: '22222222-2222-2222-2222-222222222222',
+              response_id: 'resp_sub_1',
+              model: 'vz/gpt-6.2-astra',
+              usage: { input_tokens: 200000, cached_input_tokens: 150000, output_tokens: 5000, reasoning_output_tokens: 1000, total_tokens: 205000 }
+            }
+          }
+        ]),
+        'utf8'
+      );
+
+      const summary = readUsageSummaryForDirectories([{ label: 'app', path: targetCwd }], {
+        candidateRoots: [{ provider: 'codex', root: codexRoot }]
+      });
+
+      expect(summary.summary.total.hasCredit).toBe(false);
+      expect(summary.summary.total.netTokens).toBe(77000);
+      expect(summary.summary.main.netTokens).toBe(22000);
+      expect(summary.summary.main.cacheHitTokens).toBe(80000);
+      expect(summary.summary.main.cacheMissTokens).toBe(20000);
+      expect(summary.summary.subagents.netTokens).toBe(55000);
+      expect(summary.summary.subagents.cacheHitTokens).toBe(150000);
+      expect(summary.summary.subagents.cacheMissTokens).toBe(50000);
+
+      expect(summary.models).toHaveLength(2);
+      // 按净新消耗降序：gpt-6.2-astra (55k) 排在 gpt-6.1-sol (22k) 前面
+      expect(summary.models[0].model).toBe('vz/gpt-6.2-astra');
+      expect(summary.models[0].netTokens).toBe(55000);
+      expect(summary.models[0].subagentNetTokens).toBe(55000);
+      expect(summary.models[0].netTokenSharePercent).toBeCloseTo(71.4, 1);
+      expect(summary.models[1].model).toBe('vz/gpt-6.1-sol');
+      expect(summary.models[1].mainNetTokens).toBe(22000);
+      expect(summary.models[1].netTokenSharePercent).toBeCloseTo(28.6, 1);
+
+      // 同时验证主链路 combinedSummary.main 包含完整缓存与输出字段
+      const traceRes = readSessionTraceForCwd(targetCwd, {
+        preferredProvider: 'codex',
+        candidateRoots: [{ provider: 'codex', root: codexRoot }]
+      });
+      expect(traceRes.trace?.combinedSummary?.main?.cacheMissTokens).toBe(20000);
+      expect(traceRes.trace?.combinedSummary?.main?.outputTokens).toBe(2000);
+      expect(traceRes.trace?.combinedSummary?.subagents?.cacheMissTokens).toBe(50000);
     } finally {
       fs.rmSync(localTmpDir, { recursive: true, force: true });
     }

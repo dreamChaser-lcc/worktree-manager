@@ -268,8 +268,11 @@ function listCodexSessionIndex(codexSessionsRoot) {
         if (stat.size <= 0) continue;
         let cwd = '';
         let sessionId = ent.name.replace(/\.jsonl$/i, '');
+        let isSubagent = false;
+        let parentSessionId = '';
+        let agentName = '';
         try {
-          const readLen = Math.min(stat.size, 4096);
+          const readLen = Math.min(stat.size, 8192);
           const buf = Buffer.alloc(readLen);
           const fd = fs.openSync(fullPath, 'r');
           try {
@@ -279,7 +282,7 @@ function listCodexSessionIndex(codexSessionsRoot) {
           }
           const headStr = buf.toString('utf8').split(/\r?\n/)[0] || '';
           if (headStr.includes('"session_meta"')) {
-            // session_meta 单行常因 base_instructions 超过 4KB，优先用 JSON 字符串字段安全提取 cwd 与 id
+            // session_meta 单行常因 base_instructions 超过 4KB，优先用 JSON 字符串字段安全提取 cwd / id / subagent 关联
             const cwdMatch = headStr.match(/"cwd"\s*:\s*("(?:\\.|[^"\\])*")/);
             if (cwdMatch) {
               try {
@@ -288,13 +291,36 @@ function listCodexSessionIndex(codexSessionsRoot) {
                 // 忽略
               }
             }
-            const idMatch = headStr.match(/"(?:session_id|id)"\s*:\s*("(?:\\.|[^"\\])*")/);
+            const idMatch = headStr.match(/"id"\s*:\s*("(?:\\.|[^"\\])*")/) || headStr.match(/"session_id"\s*:\s*("(?:\\.|[^"\\])*")/);
             if (idMatch) {
               try {
                 sessionId = JSON.parse(idMatch[1]) || sessionId;
               } catch {
                 // 忽略
               }
+            }
+            const parentMatch = headStr.match(/"parent_thread_id"\s*:\s*("(?:\\.|[^"\\])*")/);
+            if (parentMatch) {
+              try {
+                parentSessionId = JSON.parse(parentMatch[1]) || '';
+              } catch {
+                // 忽略
+              }
+            }
+            if (parentSessionId || /"thread_source"\s*:\s*"subagent"/.test(headStr) || /"subagent"\s*:\s*\{/.test(headStr)) {
+              isSubagent = true;
+              const pathMatch = headStr.match(/"agent_path"\s*:\s*("(?:\\.|[^"\\])*")/);
+              const nickMatch = headStr.match(/"agent_nickname"\s*:\s*("(?:\\.|[^"\\])*")/);
+              let rawPath = '';
+              let rawNick = '';
+              if (pathMatch) {
+                try { rawPath = JSON.parse(pathMatch[1]) || ''; } catch {}
+              }
+              if (nickMatch) {
+                try { rawNick = JSON.parse(nickMatch[1]) || ''; } catch {}
+              }
+              const lastSeg = rawPath ? rawPath.split('/').filter(Boolean).pop() : '';
+              agentName = lastSeg ? lastSeg.replace(/_/g, '-') : rawNick || 'subagent';
             }
           }
         } catch {
@@ -306,6 +332,9 @@ function listCodexSessionIndex(codexSessionsRoot) {
           filePath: fullPath,
           sessionId,
           cwd,
+          isSubagent,
+          parentSessionId,
+          agentName,
           normKey: normalizePathCompareKey(cwd),
           mtimeMs: stat.mtimeMs,
           size: stat.size,
@@ -449,6 +478,7 @@ export function listSessionFilesForCwd(cwd, { candidateRoots, limit = 20, prefer
     if (provider === 'codex') {
       const codexEntries = listCodexSessionIndex(root);
       for (const entry of codexEntries) {
+        if (entry.isSubagent) continue;
         if (entry.normKey !== targetNormKey) continue;
         matches.push({
           provider: 'codex',
@@ -841,9 +871,70 @@ export function readSessionContextForCwd(
   };
 }
 
-/** 扫描并带缓存解析指定主会话目录下的 subagents/agent-*.jsonl 子 Agent 轨迹 */
-function readSubagentTracesForSession(sessionFilePath, sessionId, provider) {
+function resolveCodexSessionsRoot(sessionFilePath, explicitRoot = '') {
+  if (explicitRoot) return explicitRoot;
+  if (sessionFilePath) {
+    const dirDay = path.dirname(sessionFilePath);
+    const dirMonth = path.dirname(dirDay);
+    const dirYear = path.dirname(dirMonth);
+    if (/^\d{2}$/.test(path.basename(dirDay)) && /^\d{2}$/.test(path.basename(dirMonth)) && /^\d{4}$/.test(path.basename(dirYear))) {
+      return path.dirname(dirYear);
+    }
+  }
+  return path.join(os.homedir(), '.codex', 'sessions');
+}
+
+/** 扫描并带缓存解析指定主会话目录下的子 Agent 轨迹（支持 CodeBuddy subagents/ 与 Codex parent_thread_id 关联） */
+function readSubagentTracesForSession(sessionFilePath, sessionId, provider, explicitCodexRoot = '') {
   if (!sessionFilePath || !sessionId) return [];
+
+  // Codex 子代理保存在 ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl，通过 parent_thread_id 关联主会话
+  if (provider === 'codex') {
+    const codexSessionsRoot = resolveCodexSessionsRoot(sessionFilePath, explicitCodexRoot);
+    const codexEntries = listCodexSessionIndex(codexSessionsRoot);
+    const matchedChildren = codexEntries
+      .filter((entry) => entry.isSubagent && entry.parentSessionId === sessionId)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const results = [];
+    for (const child of matchedChildren) {
+      if (child.size <= 0 || child.size > MAX_TRACE_FILE_BYTES) continue;
+      let parsedTrace = null;
+      const cached = sessionTraceCache.get(child.filePath);
+      if (cached && cached.mtimeMs === child.mtimeMs && cached.size === child.size) {
+        parsedTrace = cached.trace;
+      } else {
+        try {
+          const content = fs.readFileSync(child.filePath, 'utf8');
+          parsedTrace = parseSessionTraceJsonl(content, {
+            provider: 'codex',
+            sessionId: child.sessionId
+          });
+          sessionTraceCache.set(child.filePath, {
+            mtimeMs: child.mtimeMs,
+            size: child.size,
+            trace: parsedTrace
+          });
+        } catch {
+          continue;
+        }
+      }
+      if (parsedTrace) {
+        if (!parsedTrace.agentName && child.agentName) {
+          parsedTrace.agentName = child.agentName;
+        }
+        results.push({
+          subagentId: child.sessionId,
+          fileName: path.basename(child.filePath),
+          filePath: child.filePath,
+          size: child.size,
+          updatedAt: child.updatedAt,
+          trace: parsedTrace
+        });
+      }
+    }
+    return results;
+  }
+
   const subagentsDir = path.join(path.dirname(sessionFilePath), sessionId, 'subagents');
   let dirEntries;
   try {
@@ -1142,8 +1233,38 @@ function readCachedSessionUsage(filePath, stat, provider, sessionId) {
   }
 }
 
-/** 扫描单个主会话旗下的全部子 Agent 用量统计 */
-function readSubagentUsagesForSession(sessionFilePath, sessionId, provider) {
+/** 扫描单个主会话旗下的全部子 Agent 用量统计（支持 CodeBuddy 与 Codex） */
+function readSubagentUsagesForSession(sessionFilePath, sessionId, provider, explicitCodexRoot = '') {
+  if (provider === 'codex') {
+    const codexSessionsRoot = resolveCodexSessionsRoot(sessionFilePath, explicitCodexRoot);
+    const codexEntries = listCodexSessionIndex(codexSessionsRoot);
+    const matchedChildren = codexEntries
+      .filter((entry) => entry.isSubagent && entry.parentSessionId === sessionId)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const list = [];
+    for (const child of matchedChildren) {
+      let stat;
+      try {
+        stat = fs.statSync(child.filePath);
+      } catch {
+        continue;
+      }
+      if (stat.size <= 0) continue;
+      const parsed = readCachedSessionUsage(child.filePath, stat, 'codex', child.sessionId);
+      if (!parsed) continue;
+      list.push({
+        subagentId: child.sessionId,
+        agentName: parsed.agentName || child.agentName || 'subagent',
+        model: parsed.model || parsed.models[0]?.model || '',
+        turns: parsed.turns,
+        summary: parsed.summary,
+        models: parsed.models,
+        updatedAt: child.updatedAt
+      });
+    }
+    return list;
+  }
+
   const subDir = path.join(path.dirname(sessionFilePath), sessionId, 'subagents');
   let entries;
   try {
@@ -1224,6 +1345,7 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
       if (provider === 'codex') {
         const codexEntries = listCodexSessionIndex(root);
         for (const entry of codexEntries) {
+          if (entry.isSubagent) continue;
           const isMatch =
             entry.normKey === target.normKey ||
             (target.isRoot && entry.normKey.startsWith(`${target.normKey}-`));
@@ -1246,6 +1368,7 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
             provider: 'codex',
             filePath: entry.filePath,
             sessionId: entry.sessionId,
+            codexRoot: root,
             projectLabel,
             targetPath: target.path,
             stat
@@ -1320,9 +1443,14 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         outputTokens: 0,
         thinkingTokens: 0,
         totalTokens: 0,
+        mainTotalTokens: 0,
+        subagentTotalTokens: 0,
         cacheHitTokens: 0,
         cacheMissTokens: 0,
         cacheWriteTokens: 0,
+        netTokens: 0,
+        mainNetTokens: 0,
+        subagentNetTokens: 0,
         credit: 0,
         mainCredit: 0,
         subagentCredit: 0,
@@ -1330,16 +1458,34 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
       };
       globalModelMap.set(key, bucket);
     }
-    bucket.modelCalls += Number(modelItem.modelCalls || 0);
-    if (isSubagent) bucket.subagentCalls += Number(modelItem.modelCalls || 0);
-    else bucket.mainCalls += Number(modelItem.modelCalls || 0);
-    bucket.inputTokens += Number(modelItem.inputTokens || 0);
-    bucket.outputTokens += Number(modelItem.outputTokens || 0);
-    bucket.thinkingTokens += Number(modelItem.thinkingTokens || 0);
-    bucket.totalTokens += Number(modelItem.totalTokens || 0);
-    bucket.cacheHitTokens += Number(modelItem.cacheHitTokens || 0);
-    bucket.cacheMissTokens += Number(modelItem.cacheMissTokens || 0);
-    bucket.cacheWriteTokens += Number(modelItem.cacheWriteTokens || 0);
+    const itemCalls = Number(modelItem.modelCalls || 0);
+    const itemInput = Number(modelItem.inputTokens || 0);
+    const itemOutput = Number(modelItem.outputTokens || 0);
+    const itemThinking = Number(modelItem.thinkingTokens || 0);
+    const itemTotal = Number(modelItem.totalTokens || 0);
+    const itemCacheHit = Number(modelItem.cacheHitTokens || 0);
+    const itemCacheMiss = Number(modelItem.cacheMissTokens || 0);
+    const itemCacheWrite = Number(modelItem.cacheWriteTokens || 0);
+    const itemNet = itemCacheMiss + itemOutput;
+
+    bucket.modelCalls += itemCalls;
+    if (isSubagent) {
+      bucket.subagentCalls += itemCalls;
+      bucket.subagentTotalTokens += itemTotal;
+      bucket.subagentNetTokens += itemNet;
+    } else {
+      bucket.mainCalls += itemCalls;
+      bucket.mainTotalTokens += itemTotal;
+      bucket.mainNetTokens += itemNet;
+    }
+    bucket.inputTokens += itemInput;
+    bucket.outputTokens += itemOutput;
+    bucket.thinkingTokens += itemThinking;
+    bucket.totalTokens += itemTotal;
+    bucket.cacheHitTokens += itemCacheHit;
+    bucket.cacheMissTokens += itemCacheMiss;
+    bucket.cacheWriteTokens += itemCacheWrite;
+    bucket.netTokens += itemNet;
     if (modelItem.hasCredit) {
       const c = Number(modelItem.credit || 0);
       bucket.credit += c;
@@ -1378,7 +1524,7 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
     if (!mainUsage) continue;
 
     const ms = mainUsage.summary;
-    const subUsages = readSubagentUsagesForSession(rec.filePath, rec.sessionId, rec.provider);
+    const subUsages = readSubagentUsagesForSession(rec.filePath, rec.sessionId, rec.provider, rec.codexRoot || '');
 
     // 跳过完全空的 0 调用、0 轮次占位会话
     if (ms.modelCalls === 0 && ms.totalTokens === 0 && mainUsage.turns === 0 && subUsages.length === 0) {
@@ -1502,6 +1648,8 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         inputTokens: ms.inputTokens,
         outputTokens: ms.outputTokens,
         thinkingTokens: ms.thinkingTokens,
+        cacheHitTokens: ms.cacheHitTokens,
+        cacheMissTokens: ms.cacheMissTokens,
         cacheHitRate: ms.cacheHitRate,
         modelCalls: ms.modelCalls
       },
@@ -1533,6 +1681,8 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         inputTokens: sessSubInput,
         outputTokens: sessSubOutput,
         thinkingTokens: sessSubThinking,
+        cacheHitTokens: sessSubCacheHit,
+        cacheMissTokens: sessSubCacheMiss,
         cacheHitRate: computeCacheHitRate(sessSubCacheHit, sessSubInput),
         modelCalls: sessSubCalls
       },
@@ -1550,6 +1700,7 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
   const totalCacheMissTokens = mainCacheMissTokens + subCacheMissTokens;
   const totalHasCredit = Boolean(mainHasCredit || subHasCredit);
   const totalCredit = roundUsageDecimal(mainCredit + subCredit, 4);
+  const totalNetTokens = totalCacheMissTokens + totalOutputTokens;
 
   const models = Array.from(globalModelMap.values())
     .map((b) => {
@@ -1558,6 +1709,8 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         totalCredit > 0 && b.hasCredit ? roundUsageDecimal((creditVal / totalCredit) * 100, 1) : 0;
       const tokenSharePercent =
         totalTokens > 0 ? roundUsageDecimal((b.totalTokens / totalTokens) * 100, 1) : 0;
+      const netTokenSharePercent =
+        totalNetTokens > 0 ? roundUsageDecimal((b.netTokens / totalNetTokens) * 100, 1) : 0;
       return {
         ...b,
         credit: creditVal,
@@ -1565,10 +1718,11 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         subagentCredit: roundUsageDecimal(b.subagentCredit, 4),
         creditSharePercent,
         tokenSharePercent,
+        netTokenSharePercent,
         cacheHitRate: computeCacheHitRate(b.cacheHitTokens, b.inputTokens)
       };
     })
-    .sort((a, b) => (b.credit - a.credit) || (b.totalTokens - a.totalTokens));
+    .sort((a, b) => (b.credit - a.credit) || (b.netTokens - a.netTokens) || (b.totalTokens - a.totalTokens));
 
   return {
     scannedAt: new Date().toISOString(),
@@ -1590,6 +1744,7 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         outputTokens: totalOutputTokens,
         thinkingTokens: totalThinkingTokens,
         totalTokens,
+        netTokens: totalNetTokens,
         cacheHitTokens: totalCacheHitTokens,
         cacheMissTokens: totalCacheMissTokens,
         cacheHitRate: computeCacheHitRate(totalCacheHitTokens, totalInputTokens)
@@ -1601,6 +1756,9 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         inputTokens: mainInputTokens,
         outputTokens: mainOutputTokens,
         thinkingTokens: mainThinkingTokens,
+        netTokens: mainCacheMissTokens + mainOutputTokens,
+        cacheHitTokens: mainCacheHitTokens,
+        cacheMissTokens: mainCacheMissTokens,
         cacheHitRate: computeCacheHitRate(mainCacheHitTokens, mainInputTokens),
         modelCalls: mainModelCalls
       },
@@ -1611,6 +1769,9 @@ export function readUsageSummaryForDirectories(directoryTargets = [], { candidat
         inputTokens: subInputTokens,
         outputTokens: subOutputTokens,
         thinkingTokens: subThinkingTokens,
+        netTokens: subCacheMissTokens + subOutputTokens,
+        cacheHitTokens: subCacheHitTokens,
+        cacheMissTokens: subCacheMissTokens,
         cacheHitRate: computeCacheHitRate(subCacheHitTokens, subInputTokens),
         modelCalls: subModelCalls
       }
