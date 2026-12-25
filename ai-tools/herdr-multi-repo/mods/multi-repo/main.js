@@ -379,6 +379,14 @@ export default class MultiRepo extends View {
       this.xDrag = null;
       this.activeHunk = 0;
       this.fileText = "";
+      this.diffRawText = "";
+      this.diffSelectMode = false;
+      this.diffEditor = null;
+      this.selAnchor = -1;
+      this.selStart = -1;
+      this.selEnd = -1;
+      this.lastLeftShift = false;
+      this.copyToast = "";
       this.initSearchState(cx);
       this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
       this.preview = p.preview;
@@ -401,6 +409,14 @@ export default class MultiRepo extends View {
     this.xDrag = null;
     this.activeHunk = 0;
     this.fileText = "";
+    this.diffRawText = "";
+    this.diffSelectMode = false;
+    this.diffEditor = null;
+    this.selAnchor = -1;
+    this.selStart = -1;
+    this.selEnd = -1;
+    this.lastLeftShift = false;
+    this.copyToast = "";
     this.initSearchState(cx);
     this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
     this.containerRoot = null;
@@ -498,7 +514,19 @@ export default class MultiRepo extends View {
       return;
     }
     const needle = this.searchCase ? q : q.toLowerCase();
-    if (this.preview.kind === "diff" && this.diffData?.rows?.length) {
+    if (this.preview.kind === "diff" && this.diffSelectMode && this.diffRawText) {
+      const hay = this.searchCase ? this.diffRawText : this.diffRawText.toLowerCase();
+      let pos = 0;
+      while (this.searchMatches.length < 2000) {
+        const idx = hay.indexOf(needle, pos);
+        if (idx < 0) break;
+        this.searchMatches.push({ start: idx, end: idx + q.length });
+        pos = idx + Math.max(1, q.length);
+      }
+      if (jumpFirst && this.searchMatches.length > 0 && this.diffEditor) {
+        this.diffEditor.set_selected_range(this.searchMatches[0]);
+      }
+    } else if (this.preview.kind === "diff" && this.diffData?.rows?.length) {
       const rows = this.diffData.rows;
       for (let i = 0; i < rows.length; i++) {
         if (rows[i].kind === "@") continue;
@@ -534,12 +562,89 @@ export default class MultiRepo extends View {
     const nextIdx = ((index % total) + total) % total;
     this.searchIndex = nextIdx;
     const match = this.searchMatches[nextIdx];
-    if (this.preview?.kind === "diff") {
+    if (this.preview?.kind === "diff" && this.diffSelectMode && this.diffEditor && match) {
+      this.diffEditor.set_selected_range(match);
+    } else if (this.preview?.kind === "diff") {
       this.diffScroll?.scroll_to_item(match, "center");
     } else if (this.preview?.kind === "file" && this.code && match) {
       this.code.set_selected_range(match);
     }
     if (cx) cx.notify();
+  }
+
+  selectDiffRow(rowIdx, cx) {
+    if (!Number.isInteger(rowIdx) || rowIdx < 0) return;
+    if (this.lastLeftShift && this.selAnchor >= 0) {
+      this.selStart = Math.min(this.selAnchor, rowIdx);
+      this.selEnd = Math.max(this.selAnchor, rowIdx);
+    } else if (this.selStart === rowIdx && this.selEnd === rowIdx) {
+      this.selAnchor = -1;
+      this.selStart = -1;
+      this.selEnd = -1;
+    } else {
+      this.selAnchor = rowIdx;
+      this.selStart = rowIdx;
+      this.selEnd = rowIdx;
+    }
+    if (cx) cx.notify();
+  }
+
+  clearDiffSelection(cx) {
+    if (this.selStart < 0) return;
+    this.selAnchor = -1;
+    this.selStart = -1;
+    this.selEnd = -1;
+    if (cx) cx.notify();
+  }
+
+  copySelectedDiffLines(cx) {
+    const rows = this.diffData?.rows;
+    if (!rows?.length || this.selStart < 0 || this.selEnd < this.selStart) return;
+    const picked = [];
+    for (let i = this.selStart; i <= Math.min(this.selEnd, rows.length - 1); i++) {
+      if (rows[i].kind === "@") continue;
+      picked.push(rows[i].text);
+    }
+    if (!picked.length) return;
+    cx.write_to_clipboard(picked.join("\n"));
+    this.copyToast = `已复制 ${picked.length} 行`;
+    cx.notify();
+    const msg = this.copyToast;
+    cx.timer.after(1800, (cx) => {
+      if (this.copyToast === msg) {
+        this.copyToast = "";
+        cx.notify();
+      }
+    });
+  }
+
+  buildDiffEditor() {
+    this.diffEditor?.release();
+    this.diffEditor = null;
+    if (!this.diffRawText) return;
+    const t = theme();
+    this.diffEditor = EditorState.new({
+      language: "diff",
+      readonly: true,
+      value: this.diffRawText,
+      syntax: {
+        keyword: t.ansi5, string: t.ansi2, comment: t.dim,
+        function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
+      },
+    });
+  }
+
+  toggleDiffSelectMode(cx) {
+    if (this.preview?.kind !== "diff") return;
+    this.diffSelectMode = !this.diffSelectMode;
+    if (this.diffSelectMode) {
+      this.buildDiffEditor();
+    } else {
+      this.diffEditor?.release();
+      this.diffEditor = null;
+    }
+    if (this.searchQuery) this.recomputeSearch(true, null);
+    cx.notify();
   }
 
   renderSearchBar(t, idPrefix) {
@@ -759,7 +864,14 @@ export default class MultiRepo extends View {
   hydratePreview(pv, cx) {
     this.code?.release();
     this.code = null;
+    this.diffEditor?.release();
+    this.diffEditor = null;
+    this.diffRawText = "";
     this.diffData = null;
+    this.selAnchor = -1;
+    this.selStart = -1;
+    this.selEnd = -1;
+    this.copyToast = "";
     this.previewError = null;
     this.previewLoading = true;
     const target = pv;
@@ -780,6 +892,7 @@ export default class MultiRepo extends View {
           const clipped = lines.slice(0, limit).map((l) => (l.length > 4000 ? l.slice(0, 4000) + "… (truncated)" : l));
           const rows = diffRows(clipped);
           const hunks = extractDiffHunks(rows);
+          this.diffRawText = clipped.join("\n");
           this.activeHunk = 0;
           this.scrollX = 0;
           this.xDrag = null;
@@ -789,6 +902,9 @@ export default class MultiRepo extends View {
             longest: Math.max(0, ...rows.map((r) => displayColumns(r.text))),
             gutterChars: Math.max(4, String(Math.max(0, ...rows.map((r) => r.number ?? 0))).length),
           };
+          if (this.diffSelectMode) {
+            this.buildDiffEditor();
+          }
           if (this.searchQuery) {
             this.recomputeSearch(true, null);
           } else if (full && hunks.length > 0) {
@@ -889,8 +1005,16 @@ export default class MultiRepo extends View {
   closePreview(cx) {
     this.code?.release();
     this.code = null;
+    this.diffEditor?.release();
+    this.diffEditor = null;
+    this.diffSelectMode = false;
+    this.diffRawText = "";
     this.fileText = "";
     this.diffData = null;
+    this.selAnchor = -1;
+    this.selStart = -1;
+    this.selEnd = -1;
+    this.copyToast = "";
     this.preview = null;
     this.previewError = null;
     this.previewLoading = false;
@@ -1117,6 +1241,11 @@ export default class MultiRepo extends View {
       const font = settings();
       return Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0);
     }
+    if (this.preview?.kind === "diff" && this.diffSelectMode) {
+      if (!this.diffEditor) return div().p(14).text_color(t.dim).child("Loading diff text…");
+      const font = settings();
+      return Editor.new(this.diffEditor).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0);
+    }
     if (!this.diffData) {
       return div().p(14).text_color(t.dim).child("No diff loaded");
     }
@@ -1133,17 +1262,19 @@ export default class MultiRepo extends View {
       }
       const isAdd = kind === "+";
       const isDel = kind === "-";
+      const isSelected = this.selStart >= 0 && rowIdx >= this.selStart && rowIdx <= this.selEnd;
       const isCurMatch = rowIdx === activeSearchRow;
       const isMatch = !isCurMatch && this.searchMatchSet.has(rowIdx);
       return h_flex().w_full().h(height).flex_none().gap(8).items_center()
-        .when(isCurMatch, (e) => e.bg(t.ansi3 + "55").border_l(3).border_color(t.ansi3))
-        .when(isMatch, (e) => e.bg(t.ansi3 + "28").border_l(3).border_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.ansi3))
-        .when(!isCurMatch && !isMatch && isAdd, (e) => e.bg(t.ansi2 + "33").border_l(3).border_color(t.ansi2))
-        .when(!isCurMatch && !isMatch && isDel, (e) => e.bg(t.ansi1 + "33").border_l(3).border_color(t.ansi1))
-        .when(!isCurMatch && !isMatch && !isAdd && !isDel, (e) => e.pl(3))
+        .when(isSelected, (e) => e.bg(t.accent + "38").border_l(3).border_color(t.accent))
+        .when(!isSelected && isCurMatch, (e) => e.bg(t.ansi3 + "55").border_l(3).border_color(t.ansi3))
+        .when(!isSelected && isMatch, (e) => e.bg(t.ansi3 + "28").border_l(3).border_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.ansi3))
+        .when(!isSelected && !isCurMatch && !isMatch && isAdd, (e) => e.bg(t.ansi2 + "33").border_l(3).border_color(t.ansi2))
+        .when(!isSelected && !isCurMatch && !isMatch && isDel, (e) => e.bg(t.ansi1 + "33").border_l(3).border_color(t.ansi1))
+        .when(!isSelected && !isCurMatch && !isMatch && !isAdd && !isDel, (e) => e.pl(3))
         .child(
           div().w(gutterW).flex_none().text_right()
-            .text_color(isCurMatch ? t.ansi3 : isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim)
+            .text_color(isSelected ? t.accent : isCurMatch ? t.ansi3 : isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim)
             .child(number === undefined ? "" : String(number)),
         )
         .child(
@@ -1235,6 +1366,11 @@ export default class MultiRepo extends View {
                   cx.notify();
                 }
               })
+              .on_mouse_down("left", (e) => {
+                this.lastLeftShift = Boolean(e.modifiers?.shift);
+                if (this.modal) this.modalFocus?.focus();
+                else this.panelFocus?.focus();
+              })
               .on_mouse_down("middle", (e, cx) => {
                 if (maxScrollX <= 0) return;
                 this.xDrag = { kind: "middle", startX: e.position.x, startScrollX: scrollX };
@@ -1265,7 +1401,7 @@ export default class MultiRepo extends View {
                       height,
                       (i) => String(i),
                       (range) => rows.slice(range.start, range.end).map((row, offset) => renderRow(row, range.start + offset)),
-                    ).track_scroll(this.diffScroll).size_full(),
+                    ).track_scroll(this.diffScroll).on_item_click((key, cx) => this.selectDiffRow(Number(key), cx)).size_full(),
                   ),
               )
               .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0()),
@@ -1325,8 +1461,12 @@ export default class MultiRepo extends View {
         if ((e.modifiers?.control || e.modifiers?.platform) && e.key?.toLowerCase() === "f") {
           this.openSearch(cx);
           cx.stop_propagation();
+        } else if ((e.modifiers?.control || e.modifiers?.platform) && e.key?.toLowerCase() === "c" && pv.kind === "diff" && !this.diffSelectMode && !this.searchOpen && this.selStart >= 0) {
+          this.copySelectedDiffLines(cx);
+          cx.stop_propagation();
         } else if (e.key === "escape") {
           if (this.searchOpen) this.closeSearch(cx);
+          else if (this.selStart >= 0) this.clearDiffSelection(cx);
           else close();
           cx.stop_propagation();
         }
@@ -1352,6 +1492,22 @@ export default class MultiRepo extends View {
                     .child(div().px(4).text_size(10.5).text_color(t.dim).child(`${this.activeHunk + 1}/${hunkCount}`))
                     .child(div().id("mr-modal-next").size(22).flex().items_center().justify_center().rounded(5).cursor_pointer().bg(t.raised).text_size(11).hover((s) => s.bg(t.hover)).tooltip("下一处改动").on_click((_e, cx) => this.jumpToHunk(this.activeHunk + 1, cx)).child("↓")),
                 ),
+              )
+              .when(Boolean(this.copyToast), (e) =>
+                e.child(div().px(6).py(2).rounded(4).bg(t.ansi2 + "28").text_size(10.5).text_color(t.ansi2).child(this.copyToast)),
+              )
+              .when(!this.copyToast && !this.diffSelectMode && this.selStart >= 0, (e) =>
+                e.child(
+                  div().id("mr-modal-copy-sel").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                    .bg(t.accent + "28").text_size(11).text_color(t.accent).hover((s) => s.bg(t.accent + "44")).tooltip("复制选中行纯代码 (Ctrl+C)")
+                    .on_click((_e, cx) => this.copySelectedDiffLines(cx)).child(`复制 ${this.selEnd - this.selStart + 1} 行`),
+                ),
+              )
+              .child(
+                div().id("mr-modal-select-mode").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                  .bg(this.diffSelectMode ? t.selected : t.raised).text_size(11).text_color(this.diffSelectMode ? t.accent : t.foreground)
+                  .hover((s) => s.bg(t.hover)).tooltip("切换只读编辑器自由划词复制")
+                  .on_click((_e, cx) => this.toggleDiffSelectMode(cx)).child(this.diffSelectMode ? "划词 ✓" : "划词"),
               )
               .child(
                 div().id("mr-modal-full").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
@@ -1713,9 +1869,12 @@ export default class MultiRepo extends View {
         if (this.preview && (e.modifiers?.control || e.modifiers?.platform) && e.key?.toLowerCase() === "f") {
           this.openSearch(cx);
           cx.stop_propagation();
-        } else if (e.key === "escape" && this.searchOpen) {
-          this.closeSearch(cx);
+        } else if (this.preview?.kind === "diff" && !this.diffSelectMode && !this.searchOpen && this.selStart >= 0 && (e.modifiers?.control || e.modifiers?.platform) && e.key?.toLowerCase() === "c") {
+          this.copySelectedDiffLines(cx);
           cx.stop_propagation();
+        } else if (e.key === "escape") {
+          if (this.searchOpen) { this.closeSearch(cx); cx.stop_propagation(); }
+          else if (this.selStart >= 0) { this.clearDiffSelection(cx); cx.stop_propagation(); }
         }
       })
       // Header bar
@@ -1761,6 +1920,22 @@ export default class MultiRepo extends View {
                       .child(div().px(2).text_size(10).text_color(t.dim).child(`${this.activeHunk + 1}/${hunkCount}`))
                       .child(div().id("mr-next").size(20).flex().items_center().justify_center().rounded(4).cursor_pointer().bg(t.raised).text_size(10.5).hover((s) => s.bg(t.hover)).tooltip("下一处改动").on_click((_e, cx) => this.jumpToHunk(this.activeHunk + 1, cx)).child("↓")),
                   ),
+                )
+                .when(Boolean(this.copyToast), (e) =>
+                  e.child(div().px(5).py(1).rounded(4).bg(t.ansi2 + "28").text_size(10.5).text_color(t.ansi2).child(this.copyToast)),
+                )
+                .when(!this.copyToast && !this.diffSelectMode && this.selStart >= 0, (e) =>
+                  e.child(
+                    div().id("mr-copy-sel").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                      .bg(t.accent + "28").text_size(11).text_color(t.accent).hover((s) => s.bg(t.accent + "44")).tooltip("复制选中行纯代码 (Ctrl+C)")
+                      .on_click((_e, cx) => this.copySelectedDiffLines(cx)).child(`复制 ${this.selEnd - this.selStart + 1} 行`),
+                  ),
+                )
+                .child(
+                  div().id("mr-select-mode").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                    .bg(this.diffSelectMode ? t.selected : t.raised).text_size(11).text_color(this.diffSelectMode ? t.accent : t.foreground)
+                    .hover((s) => s.bg(t.hover)).tooltip("切换只读编辑器自由划词复制")
+                    .on_click((_e, cx) => this.toggleDiffSelectMode(cx)).child(this.diffSelectMode ? "划词 ✓" : "划词"),
                 )
                 .child(
                   div().id("mr-full").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
