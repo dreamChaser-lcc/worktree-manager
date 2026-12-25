@@ -378,6 +378,8 @@ export default class MultiRepo extends View {
       this.scrollX = 0;
       this.xDrag = null;
       this.activeHunk = 0;
+      this.fileText = "";
+      this.initSearchState(cx);
       this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
       this.preview = p.preview;
       this.previewLoading = false;
@@ -389,6 +391,7 @@ export default class MultiRepo extends View {
       return;
     }
 
+    this.panelFocus = cx.focus_handle();
     this.mode = "changes"; // "changes" | "files"
     this.fullContext = false;
     this.diffScroll = VirtualListScrollHandle.new();
@@ -397,6 +400,8 @@ export default class MultiRepo extends View {
     this.scrollX = 0;
     this.xDrag = null;
     this.activeHunk = 0;
+    this.fileText = "";
+    this.initSearchState(cx);
     this.lastDiscardSeq = globalThis[DISCARD_SIGNAL_KEY]?.seq ?? 0;
     this.containerRoot = null;
     this.containerName = "";
@@ -433,6 +438,228 @@ export default class MultiRepo extends View {
     this.refresh(cx, true);
     cx.timer.every(350, (cx) => this.checkDiscardSignal(cx));
     cx.timer.every(1000, (cx) => this.refreshIfDue(cx));
+  }
+
+  initSearchState(_cx) {
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchCase = false;
+    this.searchMatches = [];
+    this.searchMatchSet = new Set();
+    this.searchIndex = 0;
+    this.searchInput = InputState.new({ placeholder: "搜索当前内容 (Enter 下一个)..." });
+    this.searchInput.on("change", (_e, cx) => {
+      this.searchQuery = this.searchInput.value();
+      this.recomputeSearch(true, cx);
+    });
+    this.searchInput.on("submit", (_e, cx) => {
+      this.jumpToSearchMatch(this.searchIndex + 1, cx);
+    });
+  }
+
+  openSearch(cx) {
+    if (!this.preview) return;
+    this.searchOpen = true;
+    this.recomputeSearch(false, null);
+    this.searchInput.focus();
+    if (cx) cx.notify();
+  }
+
+  closeSearch(cx) {
+    if (!this.searchOpen && !this.searchQuery) return;
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchMatches = [];
+    this.searchMatchSet = new Set();
+    this.searchIndex = 0;
+    this.searchInput.set_value("");
+    if (this.modal) this.modalFocus?.focus();
+    else this.panelFocus?.focus();
+    if (cx) cx.notify();
+  }
+
+  toggleSearch(cx) {
+    if (this.searchOpen) this.closeSearch(cx);
+    else this.openSearch(cx);
+  }
+
+  toggleSearchCase(cx) {
+    this.searchCase = !this.searchCase;
+    this.recomputeSearch(true, cx);
+  }
+
+  recomputeSearch(jumpFirst, cx) {
+    const q = this.searchQuery;
+    this.searchMatches = [];
+    this.searchMatchSet = new Set();
+    this.searchIndex = 0;
+    if (!q || !this.preview) {
+      if (cx) cx.notify();
+      return;
+    }
+    const needle = this.searchCase ? q : q.toLowerCase();
+    if (this.preview.kind === "diff" && this.diffData?.rows?.length) {
+      const rows = this.diffData.rows;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].kind === "@") continue;
+        const hay = this.searchCase ? rows[i].text : rows[i].text.toLowerCase();
+        if (hay.includes(needle)) {
+          this.searchMatches.push(i);
+          this.searchMatchSet.add(i);
+        }
+      }
+      if (jumpFirst && this.searchMatches.length > 0) {
+        this.diffScroll?.scroll_to_item(this.searchMatches[0], "center");
+      }
+    } else if (this.preview.kind === "file" && this.fileText) {
+      const hay = this.searchCase ? this.fileText : this.fileText.toLowerCase();
+      let pos = 0;
+      const maxMatches = 2000;
+      while (this.searchMatches.length < maxMatches) {
+        const idx = hay.indexOf(needle, pos);
+        if (idx < 0) break;
+        this.searchMatches.push({ start: idx, end: idx + q.length });
+        pos = idx + Math.max(1, q.length);
+      }
+      if (jumpFirst && this.searchMatches.length > 0 && this.code) {
+        this.code.set_selected_range(this.searchMatches[0]);
+      }
+    }
+    if (cx) cx.notify();
+  }
+
+  jumpToSearchMatch(index, cx) {
+    const total = this.searchMatches.length;
+    if (!total) return;
+    const nextIdx = ((index % total) + total) % total;
+    this.searchIndex = nextIdx;
+    const match = this.searchMatches[nextIdx];
+    if (this.preview?.kind === "diff") {
+      this.diffScroll?.scroll_to_item(match, "center");
+    } else if (this.preview?.kind === "file" && this.code && match) {
+      this.code.set_selected_range(match);
+    }
+    if (cx) cx.notify();
+  }
+
+  renderSearchBar(t, idPrefix) {
+    const count = this.searchMatches.length;
+    const countText = !this.searchQuery
+      ? ""
+      : count > 0
+        ? `${this.searchIndex + 1}/${count}`
+        : "0 匹配";
+    return h_flex()
+      .id(`${idPrefix}-search-bar`)
+      .h(34)
+      .flex_none()
+      .px(8)
+      .gap(6)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .bg(t.chrome)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          this.closeSearch(cx);
+          cx.stop_propagation();
+        } else if (e.key === "enter" && e.modifiers?.shift) {
+          this.jumpToSearchMatch(this.searchIndex - 1, cx);
+          cx.stop_propagation();
+        }
+      })
+      .child(
+        div()
+          .id(`${idPrefix}-search-box`)
+          .flex_1()
+          .min_w(0)
+          .h(24)
+          .px(8)
+          .flex()
+          .items_center()
+          .rounded(5)
+          .border_1()
+          .border_color(t.accent)
+          .bg(t.background)
+          .cursor_text()
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(t.foreground)),
+      )
+      .when(Boolean(countText), (el) =>
+        el.child(div().flex_none().text_size(10.5).text_color(count > 0 ? t.muted : t.ansi1).child(countText)),
+      )
+      .child(
+        div()
+          .id(`${idPrefix}-search-case`)
+          .h(22)
+          .px(6)
+          .flex_none()
+          .flex()
+          .items_center()
+          .rounded(4)
+          .cursor_pointer()
+          .bg(this.searchCase ? t.selected : t.raised)
+          .text_size(11)
+          .font_medium()
+          .text_color(this.searchCase ? t.accent : t.muted)
+          .hover((s) => s.bg(t.hover))
+          .tooltip("区分大小写")
+          .on_click((_e, cx) => this.toggleSearchCase(cx))
+          .child("Aa"),
+      )
+      .child(
+        div()
+          .id(`${idPrefix}-search-prev`)
+          .size(22)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(4)
+          .cursor_pointer()
+          .bg(t.raised)
+          .text_size(11)
+          .text_color(count > 0 ? t.foreground : t.dim)
+          .hover((s) => s.bg(t.hover))
+          .tooltip("上一个 (Shift+Enter)")
+          .on_click((_e, cx) => this.jumpToSearchMatch(this.searchIndex - 1, cx))
+          .child("↑"),
+      )
+      .child(
+        div()
+          .id(`${idPrefix}-search-next`)
+          .size(22)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(4)
+          .cursor_pointer()
+          .bg(t.raised)
+          .text_size(11)
+          .text_color(count > 0 ? t.foreground : t.dim)
+          .hover((s) => s.bg(t.hover))
+          .tooltip("下一个 (Enter)")
+          .on_click((_e, cx) => this.jumpToSearchMatch(this.searchIndex + 1, cx))
+          .child("↓"),
+      )
+      .child(
+        div()
+          .id(`${idPrefix}-search-close`)
+          .size(22)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(4)
+          .cursor_pointer()
+          .text_size(12)
+          .text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("关闭搜索 (Esc)")
+          .on_click((_e, cx) => this.closeSearch(cx))
+          .child("×"),
+      );
   }
 
   checkDiscardSignal(cx) {
@@ -562,7 +789,9 @@ export default class MultiRepo extends View {
             longest: Math.max(0, ...rows.map((r) => displayColumns(r.text))),
             gutterChars: Math.max(4, String(Math.max(0, ...rows.map((r) => r.number ?? 0))).length),
           };
-          if (full && hunks.length > 0) {
+          if (this.searchQuery) {
+            this.recomputeSearch(true, null);
+          } else if (full && hunks.length > 0) {
             this.diffScroll?.scroll_to_item(hunks[0].startIdx, "center");
           } else {
             this.diffScroll?.scroll_to_item(0, "top");
@@ -571,13 +800,16 @@ export default class MultiRepo extends View {
           const text = await readTextFile(under(target.repoRoot, target.path), { on: target.on });
           if (this.preview !== target) return;
           if (text === null) {
+            this.fileText = "";
             this.previewError = "This file is no longer available";
           } else if (text.includes("\0")) {
+            this.fileText = "";
             this.previewError = "Binary file · no text preview";
           } else {
             const t = theme();
             const ext = target.path.includes(".") ? target.path.split(".").pop().toLowerCase() : "txt";
             const value = text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text;
+            this.fileText = value;
             this.code = EditorState.new({
               language: LANG[ext] ?? ext,
               readonly: true,
@@ -587,7 +819,9 @@ export default class MultiRepo extends View {
                 function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6,
               },
             });
-            if (target.line && target.line > 0) {
+            if (this.searchQuery) {
+              this.recomputeSearch(true, null);
+            } else if (target.line && target.line > 0) {
               const range = lineRangeInText(value, target.line);
               if (range) {
                 this.code.set_selected_range(range);
@@ -655,10 +889,17 @@ export default class MultiRepo extends View {
   closePreview(cx) {
     this.code?.release();
     this.code = null;
+    this.fileText = "";
     this.diffData = null;
     this.preview = null;
     this.previewError = null;
     this.previewLoading = false;
+    this.searchOpen = false;
+    this.searchQuery = "";
+    this.searchMatches = [];
+    this.searchMatchSet = new Set();
+    this.searchIndex = 0;
+    this.searchInput?.set_value("");
     if (cx) cx.notify();
   }
 
@@ -885,19 +1126,24 @@ export default class MultiRepo extends View {
     const listId = this.modal ? "mr-modal-diff" : "mr-inline-diff";
     const xId = this.modal ? "mr-modal-diff-x" : "mr-inline-diff-x";
 
-    const renderRow = ({ kind, number, text }) => {
+    const activeSearchRow = this.searchMatches.length > 0 ? this.searchMatches[this.searchIndex] : -1;
+    const renderRow = ({ kind, number, text }, rowIdx) => {
       if (kind === "@") {
         return div().w_full().px(12).h(height).flex_none().whitespace_nowrap().bg(t.raised).text_color(t.accent).child(text);
       }
       const isAdd = kind === "+";
       const isDel = kind === "-";
+      const isCurMatch = rowIdx === activeSearchRow;
+      const isMatch = !isCurMatch && this.searchMatchSet.has(rowIdx);
       return h_flex().w_full().h(height).flex_none().gap(8).items_center()
-        .when(isAdd, (e) => e.bg(t.ansi2 + "33").border_l(3).border_color(t.ansi2))
-        .when(isDel, (e) => e.bg(t.ansi1 + "33").border_l(3).border_color(t.ansi1))
-        .when(!isAdd && !isDel, (e) => e.pl(3))
+        .when(isCurMatch, (e) => e.bg(t.ansi3 + "55").border_l(3).border_color(t.ansi3))
+        .when(isMatch, (e) => e.bg(t.ansi3 + "28").border_l(3).border_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.ansi3))
+        .when(!isCurMatch && !isMatch && isAdd, (e) => e.bg(t.ansi2 + "33").border_l(3).border_color(t.ansi2))
+        .when(!isCurMatch && !isMatch && isDel, (e) => e.bg(t.ansi1 + "33").border_l(3).border_color(t.ansi1))
+        .when(!isCurMatch && !isMatch && !isAdd && !isDel, (e) => e.pl(3))
         .child(
           div().w(gutterW).flex_none().text_right()
-            .text_color(isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim)
+            .text_color(isCurMatch ? t.ansi3 : isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim)
             .child(number === undefined ? "" : String(number)),
         )
         .child(
@@ -933,6 +1179,22 @@ export default class MultiRepo extends View {
         .cursor_pointer()
         .tooltip(`改动 #${i + 1} (第 ${h.line} 行)`)
         .on_click((_e, cx) => this.jumpToHunk(i, cx));
+    });
+    const searchRulerMarks = this.searchMatches.slice(0, 300).map((rowIdx, i) => {
+      const topPx = Math.floor((rowIdx / total) * rulerH);
+      const isCur = i === this.searchIndex;
+      return div()
+        .id(`${listId}-smark-${i}`)
+        .absolute()
+        .left(isCur ? 0 : 4)
+        .right(0)
+        .top(topPx)
+        .h(isCur ? 5 : 3)
+        .rounded(1)
+        .bg(t.ansi3)
+        .cursor_pointer()
+        .tooltip(`搜索命中 #${i + 1}`)
+        .on_click((_e, cx) => this.jumpToSearchMatch(i, cx));
     });
 
     const zoom = settings().zoom || 1;
@@ -1002,7 +1264,7 @@ export default class MultiRepo extends View {
                       rows.length,
                       height,
                       (i) => String(i),
-                      (range) => rows.slice(range.start, range.end).map(renderRow),
+                      (range) => rows.slice(range.start, range.end).map((row, offset) => renderRow(row, range.start + offset)),
                     ).track_scroll(this.diffScroll).size_full(),
                   ),
               )
@@ -1030,7 +1292,7 @@ export default class MultiRepo extends View {
             ),
           ),
       )
-      .when(hunks.length > 0, (el) =>
+      .when(hunks.length > 0 || searchRulerMarks.length > 0, (el) =>
         el.child(
           div()
             .id(`${listId}-ruler`)
@@ -1047,7 +1309,8 @@ export default class MultiRepo extends View {
                 cx.notify();
               }
             })
-            .children(rulerMarks),
+            .children(rulerMarks)
+            .children(searchRulerMarks),
         ),
       );
   }
@@ -1059,13 +1322,26 @@ export default class MultiRepo extends View {
     return v_flex().id("mr-modal").size_full().min_h(0).overflow_hidden().rounded(10).bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(13).track_focus(this.modalFocus)
       .on_key_down((e, cx) => {
-        if (e.key === "escape") { close(); cx.stop_propagation(); }
+        if ((e.modifiers?.control || e.modifiers?.platform) && e.key?.toLowerCase() === "f") {
+          this.openSearch(cx);
+          cx.stop_propagation();
+        } else if (e.key === "escape") {
+          if (this.searchOpen) this.closeSearch(cx);
+          else close();
+          cx.stop_propagation();
+        }
       })
       .child(
         h_flex().h(40).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
           .child(div().px(6).py(2).rounded(4).bg(t.selected).text_size(11).font_medium().text_color(t.foreground).child(pv.repoName))
           .child(div().flex_1().min_w(0).truncate().font_medium().child(pv.path))
           .when(Boolean(pv.subtitle), (el) => el.child(div().text_size(11).text_color(t.dim).child(pv.subtitle)))
+          .child(
+            div().id("mr-modal-search-btn").h(24).px(8).flex_none().flex().items_center().rounded(5).cursor_pointer()
+              .bg(this.searchOpen ? t.selected : t.raised).text_size(11).text_color(this.searchOpen ? t.accent : t.foreground)
+              .hover((s) => s.bg(t.hover)).tooltip("搜索 (Ctrl+F)")
+              .on_click((_e, cx) => this.toggleSearch(cx)).child("搜索"),
+          )
           .when(pv.kind === "diff", (el) => {
             const hunkCount = this.diffData?.hunks?.length ?? 0;
             return el
@@ -1110,6 +1386,7 @@ export default class MultiRepo extends View {
               .on_click(() => close()).child("×"),
           ),
       )
+      .when(this.searchOpen, (el) => el.child(this.renderSearchBar(t, "mr-modal")))
       .child(this.renderDiffBody(t, size));
   }
 
@@ -1431,6 +1708,16 @@ export default class MultiRepo extends View {
 
     return v_flex().id("multi-repo").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
       .when(!bare, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
+      .track_focus(this.panelFocus)
+      .on_key_down((e, cx) => {
+        if (this.preview && (e.modifiers?.control || e.modifiers?.platform) && e.key?.toLowerCase() === "f") {
+          this.openSearch(cx);
+          cx.stop_propagation();
+        } else if (e.key === "escape" && this.searchOpen) {
+          this.closeSearch(cx);
+          cx.stop_propagation();
+        }
+      })
       // Header bar
       .child(
         h_flex().h(36).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
@@ -1458,6 +1745,12 @@ export default class MultiRepo extends View {
             )
             .child(div().px(5).py(1).flex_none().rounded(4).bg(t.selected).text_size(10.5).text_color(t.foreground).child(this.preview.repoName))
             .child(div().flex_1().min_w(0).truncate().text_size(11.5).child(this.preview.path))
+            .child(
+              div().id("mr-search-btn").h(22).px(7).flex_none().flex().items_center().rounded(5).cursor_pointer()
+                .bg(this.searchOpen ? t.selected : t.raised).text_size(11).text_color(this.searchOpen ? t.accent : t.foreground)
+                .hover((s) => s.bg(t.hover)).tooltip("搜索 (Ctrl+F)")
+                .on_click((_e, cx) => this.toggleSearch(cx)).child("搜索"),
+            )
             .when(this.preview.kind === "diff", (el) => {
               const hunkCount = this.diffData?.hunks?.length ?? 0;
               return el
@@ -1521,6 +1814,7 @@ export default class MultiRepo extends View {
         ),
       )
       // Main body
+      .when(Boolean(this.preview) && this.searchOpen, (el) => el.child(this.renderSearchBar(t, "mr-inline")))
       .when(Boolean(this.preview), (el) => el.child(this.renderDiffBody(t, size)))
       .when(!this.preview && this.mode === "changes", (el) => el.child(this.renderChangesView(t, cx)))
       .when(!this.preview && this.mode === "files", (el) => el.child(this.renderFilesView(t, cx)));
