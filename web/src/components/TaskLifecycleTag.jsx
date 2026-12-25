@@ -45,6 +45,7 @@ function LifecycleMenu({ anchorRect, currentLifecycle, onSelect, onClose }) {
       ref={menuReference}
       className="stage-tag-menu"
       style={{ position: 'fixed', top: menuStyle.top, left: menuStyle.left, zIndex: 60 }}
+      onClick={(e) => e.stopPropagation()}
     >
       {LIFECYCLE_OPTION_LIST.map((optionItem) => (
         <button
@@ -56,7 +57,10 @@ function LifecycleMenu({ anchorRect, currentLifecycle, onSelect, onClose }) {
           ]
             .filter(Boolean)
             .join(' ')}
-          onClick={() => onSelect(optionItem)}
+          onClick={(clickEvent) => {
+            clickEvent.stopPropagation();
+            onSelect(optionItem);
+          }}
         >
           {optionItem}
         </button>
@@ -66,26 +70,37 @@ function LifecycleMenu({ anchorRect, currentLifecycle, onSelect, onClose }) {
 }
 
 /**
- * 生命周期标签：直接挂在任务主行里，点击弹出状态菜单。
+ * 生命周期标签：直接挂在任务主行或工作台需求卡片里，点击弹出状态菜单。
  *
  * 原先这段渲染在独立的「操作行」<tr> 里，每条任务因此固定多占一整行；
  * 提到主行后状态一眼可见，行数从 3 降到 1。
  */
-export function TaskLifecycleTag({ currentLifecycle, onSelectLifecycle }) {
+export function TaskLifecycleTag({
+  currentLifecycle,
+  onSelectLifecycle,
+  disabled = false,
+  className = '',
+  triggerClassName = ''
+}) {
   const [lifecycleAnchorRect, setLifecycleAnchorRect] = useState(null);
   const lifecycleText = currentLifecycle || '待开发';
-  const stageTagClass = ['stage-tag', STAGE_CLASS_MAP[lifecycleText] || 'stage-tag-wait']
-    .filter(Boolean)
-    .join(' ');
+  const stageTagClass = triggerClassName
+    ? [triggerClassName, className].filter(Boolean).join(' ')
+    : ['stage-tag', STAGE_CLASS_MAP[lifecycleText] || 'stage-tag-wait', className]
+        .filter(Boolean)
+        .join(' ');
 
   return (
     <>
       <button
         type="button"
         className={stageTagClass}
-        title="点击切换生命周期"
+        disabled={disabled}
+        title="点击切换需求状态"
         aria-label={`生命周期：${lifecycleText}，点击切换`}
         onClick={(clickEvent) => {
+          clickEvent.stopPropagation();
+          if (disabled) return;
           setLifecycleAnchorRect(clickEvent.currentTarget.getBoundingClientRect());
         }}
       >
@@ -97,7 +112,9 @@ export function TaskLifecycleTag({ currentLifecycle, onSelectLifecycle }) {
           currentLifecycle={lifecycleText}
           onSelect={(nextLifecycle) => {
             setLifecycleAnchorRect(null);
-            onSelectLifecycle(nextLifecycle);
+            if (nextLifecycle !== lifecycleText) {
+              onSelectLifecycle(nextLifecycle);
+            }
           }}
           onClose={() => setLifecycleAnchorRect(null)}
         />

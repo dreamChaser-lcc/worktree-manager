@@ -2320,8 +2320,24 @@ body {
 .agent-req-item-tags {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
   margin-top: 2px;
+}
+
+.agent-badge-clickable {
+  cursor: pointer;
+  font-family: inherit;
+  line-height: inherit;
+}
+
+.agent-badge-clickable:hover {
+  filter: brightness(0.96);
+}
+
+.agent-badge-clickable:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 .agent-badge {

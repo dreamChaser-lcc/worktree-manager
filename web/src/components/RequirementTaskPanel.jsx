@@ -330,7 +330,7 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
   }
 
   function refreshTaskList() {
-    fetchRequirementTaskPage({
+    return fetchRequirementTaskPage({
       status: activeStatusTab,
       page: currentPage,
       pageSize,
@@ -340,8 +340,14 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
       endDate: listFilterApplied.endDate
     })
       .then((listData) => {
-        setTaskList(listData.tasks || []);
-        setTotalTasks(listData.total || 0);
+        const nextTasks = listData.tasks || [];
+        const nextTotal = listData.total || 0;
+        if (currentPage > 1 && nextTasks.length === 0 && nextTotal > 0) {
+          setCurrentPage(Math.max(1, Math.ceil(nextTotal / pageSize)));
+          return;
+        }
+        setTaskList(nextTasks);
+        setTotalTasks(nextTotal);
         setListError(null);
       })
       .catch((loadError) => {
@@ -498,12 +504,11 @@ export function RequirementTaskPanel({ initialBrowsePath, workspaceDirectory, wo
   async function handleSetLifecycle(taskEntry, lifecycle) {
     try {
       await setRequirementLifecycle(taskEntry.id, lifecycle);
-      setTaskList((previousList) =>
-        previousList.map((taskEntryItem) =>
-          taskEntryItem.id === taskEntry.id ? { ...taskEntryItem, lifecycle } : taskEntryItem
-        )
-      );
+      if (lifecycle !== '测试中') {
+        setSelectedTestedTaskIdList((prev) => prev.filter((id) => id !== taskEntry.id));
+      }
       setActionMessage({ type: 'success', text: `已切换生命周期：${lifecycle}` });
+      await refreshTaskList();
       return { ok: true, text: `已切换生命周期：${lifecycle}` };
     } catch (lifecycleError) {
       setActionMessage({ type: 'error', text: lifecycleError.message });

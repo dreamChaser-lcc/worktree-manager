@@ -23,6 +23,7 @@ import { RequirementWorktreeTab } from './RequirementWorktreeTab.jsx';
 import { RequirementUsageTab } from './RequirementUsageTab.jsx';
 import { RequirementTaskForm } from './RequirementTaskForm.jsx';
 import { AgentSessionViewer } from './AgentSessionViewer.jsx';
+import { TaskLifecycleTag } from './TaskLifecycleTag.jsx';
 
 async function copyText(textValue) {
   const text = String(textValue || '');
@@ -1056,17 +1057,16 @@ export function AgentCommanderPanel({
     });
   }
 
-  async function handleChangeLifecycle(nextStage) {
-    if (!selectedItem || !nextStage) return;
+  async function handleChangeLifecycle(nextStage, targetItem = selectedItem) {
+    if (!targetItem || !nextStage) return;
+    const currentStage = targetItem.lifecycle || targetItem.stageTag || '待开发';
+    if (currentStage === nextStage) return;
     setActionError('');
     setNoticeText('');
-    await pending.run(`commander-lifecycle:${selectedItem.id}`, async () => {
+    await pending.run(`commander-lifecycle:${targetItem.id}`, async () => {
       try {
-        await setRequirementLifecycle(selectedItem.id, nextStage);
-        setNoticeText(`需求状态已更新为「${nextStage}」`);
-        if (lifecycleTab !== '全部' && lifecycleTab !== nextStage) {
-          setLifecycleTab(nextStage);
-        }
+        await setRequirementLifecycle(targetItem.id, nextStage);
+        setNoticeText(`「${targetItem.requirementName || targetItem.id}」状态已更新为「${nextStage}」`);
         await refreshOverview({ silent: true });
       } catch (err) {
         setActionError(err.message);
@@ -1668,27 +1668,36 @@ export function AgentCommanderPanel({
                 const stageText = item.lifecycle || item.stageTag || '待开发';
                 return (
                   <li key={item.id}>
-                    <button
-                      type="button"
+                    <div
+                      role="button"
+                      tabIndex={0}
                       className={isSelected ? 'agent-req-item agent-req-item-active' : 'agent-req-item'}
                       onClick={() => setSelectedReqId(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedReqId(item.id);
+                        }
+                      }}
                     >
                       <span className="agent-req-item-title">{item.requirementName || item.id}</span>
                       <span className="agent-req-item-branch">{item.branchName || '未设置分支'}</span>
                       <div className="agent-req-item-tags">
-                        <span
-                          className={
+                        <TaskLifecycleTag
+                          currentLifecycle={stageText}
+                          triggerClassName={
                             stageText === '已发布'
-                              ? 'agent-badge agent-badge-success'
+                              ? 'agent-badge agent-badge-success agent-badge-clickable'
                               : stageText === '测试中'
-                                ? 'agent-badge agent-badge-warning'
+                                ? 'agent-badge agent-badge-warning agent-badge-clickable'
                                 : stageText === '开发中'
-                                  ? 'agent-badge agent-badge-accent'
-                                  : 'agent-badge'
+                                  ? 'agent-badge agent-badge-accent agent-badge-clickable'
+                                  : 'agent-badge agent-badge-clickable'
                           }
-                        >
-                          {stageText}
-                        </span>
+                          disabled={pending.isPending(`commander-lifecycle:${item.id}`)}
+                          onSelectLifecycle={(nextStage) => handleChangeLifecycle(nextStage, item)}
+                        />
                         {item.flowkit?.gateWaiting ? (
                           <span className="agent-badge agent-badge-warning">{item.flowkit.gateLabel}</span>
                         ) : item.flowkit ? (
@@ -2280,7 +2289,9 @@ export function AgentCommanderPanel({
                                   disabled={pending.isPending(`term-interrupt:${activeTerminal.address}`)}
                                   title="发送中断信号暂停当前 Agent 生成（不关闭终端）"
                                 >
-                                  ⏹ 暂停
+                                  {pending.isPending(`term-interrupt:${activeTerminal.address}`)
+                                    ? '暂停中…'
+                                    : '⏹ 暂停'}
                                 </button>
                                 <button
                                   type="button"
