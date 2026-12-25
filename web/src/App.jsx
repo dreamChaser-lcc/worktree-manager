@@ -66,6 +66,15 @@ export function App() {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   // 跨页跳转至工作台指定需求/模式的指令
   const [commanderRequest, setCommanderRequest] = useState(null);
+  // 跨页跳转至需求文档页并聚焦指定 flowkit 任务的指令
+  const [docsFocusRequest, setDocsFocusRequest] = useState(null);
+
+  function handleNavigateTab(tabKey, options = {}) {
+    if (tabKey === 'requirement-docs' && options?.flowkitTaskId) {
+      setDocsFocusRequest({ taskId: options.flowkitTaskId, nonce: Date.now() });
+    }
+    setActiveTab(tabKey);
+  }
 
   function handleOverviewUpdate(nextOverview) {
     setGlobalOverview(nextOverview);
@@ -208,7 +217,7 @@ export function App() {
           ) : null}
           {activeTab === 'agent-commander' ? (
             <AgentCommanderPanel
-              onNavigateTab={setActiveTab}
+              onNavigateTab={handleNavigateTab}
               initialBrowsePath={projectDirectory}
               workspaceDirectory={workspaceDirectory}
               workspaceLayoutEnabled={workspaceLayoutEnabled}
@@ -232,7 +241,9 @@ export function App() {
           ) : null}
           {activeTab === 'codebuddy' ? <CodebuddyPanel /> : null}
           {activeTab === 'task-records' ? <TaskHistoryPanel /> : null}
-          {activeTab === 'requirement-docs' ? <FlowkitDocsPanel /> : null}
+          {activeTab === 'requirement-docs' ? (
+            <FlowkitDocsPanel focusRequest={docsFocusRequest} />
+          ) : null}
         </main>
       </div>
       {helpDialogVisible ? <HelpGuideDialog onClose={() => setHelpDialogVisible(false)} /> : null}

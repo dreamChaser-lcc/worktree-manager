@@ -57,7 +57,7 @@ function buildKnowledgeEntryList(knowledgeSummary) {
 }
 
 /** 需求文档面板：只读查看 flowkit 的任务记录与知识库，可把当前文件在本机编辑器里打开 */
-export function FlowkitDocsPanel() {
+export function FlowkitDocsPanel({ focusRequest = null } = {}) {
   const [overview, setOverview] = useState(null);
   const [overviewError, setOverviewError] = useState(null);
   const [viewTab, setViewTab] = useState('tasks');
@@ -70,6 +70,7 @@ export function FlowkitDocsPanel() {
   const [currentRelativePath, setCurrentRelativePath] = useState('');
   const [contentError, setContentError] = useState(null);
   const articleElementRef = useRef(null);
+  const handledFocusNonceRef = useRef(0);
   const [outlineItemList, setOutlineItemList] = useState([]);
   const [outlineVisible, setOutlineVisible] = useState(true);
   const [showRawSelfTest, setShowRawSelfTest] = useState(false);
@@ -93,6 +94,27 @@ export function FlowkitDocsPanel() {
   useEffect(() => {
     refreshOverview();
   }, []);
+
+  // 从工作台点击「知识库与全量文档 →」跳入时，自动切换到任务记录并聚焦选中当前需求
+  useEffect(() => {
+    if (!focusRequest?.taskId || !overview?.taskList?.length) return;
+    if (handledFocusNonceRef.current === focusRequest.nonce) return;
+    const targetTask = overview.taskList.find((item) => item.id === focusRequest.taskId);
+    handledFocusNonceRef.current = focusRequest.nonce;
+    if (!targetTask) return;
+    setViewTab('tasks');
+    setPhaseFilter('全部');
+    setLevelFilter('全部');
+    handleSelectTask(targetTask);
+    window.requestAnimationFrame(() => {
+      const targetButton = document.querySelector(
+        `[data-flowkit-task-id="${CSS.escape(targetTask.id)}"]`
+      );
+      if (targetButton) {
+        targetButton.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    });
+  }, [focusRequest, overview]);
 
   const filteredTaskList = useMemo(() => {
     if (!overview || !overview.taskList) {
@@ -329,6 +351,7 @@ export function FlowkitDocsPanel() {
                     <li key={taskItem.id}>
                       <button
                         type="button"
+                        data-flowkit-task-id={taskItem.id}
                         className={
                           selectedTaskId === taskItem.id
                             ? 'flowkit-docs-item flowkit-docs-item-active'

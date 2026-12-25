@@ -171,7 +171,7 @@ function appendSubagentReuseHint(rawText, latestRoleList) {
   const text = String(rawText || '').trim();
   if (!text || !Array.isArray(latestRoleList) || latestRoleList.length === 0) return text;
   const mappingText = latestRoleList.map((item) => `${item.agentName}=${item.subagentId}`).join(', ');
-  return `${text}\n\n[本会话已有子 Agent 映射（如需调用同角色请务必传 resume 复用原实例，严禁重复新开）：${mappingText}]`;
+  return `${text}\n\n[本会话已有子 Agent 映射（如需调用同角色请务必传 resume 复用原实例，且必须同步调用、严禁同时传 run_in_background: true 或 name，否则会忽略 resume 重复新开）：${mappingText}]`;
 }
 
 /** 封装定向向指定子 Agent 续聊的轻量路由提示词（指示主 Agent 零重读直接 Agent({ resume }) 透传） */
@@ -181,7 +181,7 @@ function formatSubagentDirectedPrompt(rawText, targetSubagent) {
   const roleLabel = targetSubagent.agentName ? `@${targetSubagent.agentName}` : '子 Agent';
   return [
     `[定向续聊子 Agent: ${roleLabel} | Agent ID: ${targetSubagent.subagentId}]`,
-    `请不要在主会话中自行重读业务源码或重写方案文件，请直接调用 Agent 工具并传入 resume: "${targetSubagent.subagentId}"，将下方用户消息原样转交给该子 Agent 续聊处理，并在收到后简明转述结论：`,
+    `请不要在主会话中自行重读业务源码或重写方案文件，请直接同步调用 Agent 工具并传入 resume: "${targetSubagent.subagentId}"（严禁传 run_in_background: true 或 name，否则会忽略 resume 新开实例），将下方用户消息原样转交给该子 Agent 续聊处理，并在收到后简明转述结论：`,
     '',
     text
   ].join('\n');
@@ -2372,7 +2372,12 @@ export function AgentCommanderPanel({
                         taskId={selectedItem.flowkit.taskId}
                         onCopyHandoff={handleCopyHandoff}
                         handoffPending={pending.isPending('commander-handoff-copy')}
-                        onOpenFullDocs={() => onNavigateTab && onNavigateTab('requirement-docs')}
+                        onOpenFullDocs={() =>
+                          onNavigateTab &&
+                          onNavigateTab('requirement-docs', {
+                            flowkitTaskId: selectedItem.flowkit.taskId
+                          })
+                        }
                       />
                     </>
                   ) : (

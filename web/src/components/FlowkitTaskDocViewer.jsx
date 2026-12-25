@@ -139,6 +139,51 @@ export function transformFlowkitMarkdownHtml(rawHtml, currentRelativePath) {
     codeElement.insertAdjacentElement('afterend', previewWrapper);
   }
 
+  // 自动将未包裹在链接中的「TAPD 11XXXXXXXX00XXXXXXX」19 位缺陷 ID 转为可点击 TAPD 外链
+  if (typeof NodeFilter !== 'undefined') {
+    const tapdPattern = /\bTAPD(?:\s*[#:：-]?\s*)(11(\d{8})\d{9})\b/gi;
+    const textNodes = [];
+    const walker = parsedDoc.createTreeWalker(parsedDoc.body, NodeFilter.SHOW_TEXT);
+    let currentNode = walker.nextNode();
+    while (currentNode) {
+      const parentEl = currentNode.parentElement;
+      if (
+        parentEl &&
+        !parentEl.closest('a, pre, code, script, style') &&
+        tapdPattern.test(currentNode.nodeValue || '')
+      ) {
+        textNodes.push(currentNode);
+      }
+      tapdPattern.lastIndex = 0;
+      currentNode = walker.nextNode();
+    }
+    for (const textNode of textNodes) {
+      const rawText = textNode.nodeValue || '';
+      const fragment = parsedDoc.createDocumentFragment();
+      let lastIndex = 0;
+      tapdPattern.lastIndex = 0;
+      let match = tapdPattern.exec(rawText);
+      while (match) {
+        if (match.index > lastIndex) {
+          fragment.appendChild(parsedDoc.createTextNode(rawText.slice(lastIndex, match.index)));
+        }
+        const [fullText, tapdId, workspaceId] = match;
+        const linkElement = parsedDoc.createElement('a');
+        linkElement.href = `https://www.tapd.cn/${workspaceId}/bugtrace/bugs/view/${tapdId}`;
+        linkElement.target = '_blank';
+        linkElement.rel = 'noopener noreferrer';
+        linkElement.textContent = `${fullText} ↗`;
+        fragment.appendChild(linkElement);
+        lastIndex = match.index + fullText.length;
+        match = tapdPattern.exec(rawText);
+      }
+      if (lastIndex < rawText.length) {
+        fragment.appendChild(parsedDoc.createTextNode(rawText.slice(lastIndex)));
+      }
+      textNode.replaceWith(fragment);
+    }
+  }
+
   return parsedDoc.body.innerHTML;
 }
 
