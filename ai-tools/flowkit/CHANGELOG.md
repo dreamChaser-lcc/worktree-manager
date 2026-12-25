@@ -7,7 +7,9 @@
 ### 变更
 
 - **`references/cross-cutting.md`、`references/phases.md`、`agents/flowkit-*.md`**：
-  - 规定 CodeBuddy / Claude Code 下单子 Agent 默认同步调用（不传 `name` / `run_in_background: true`），且四角色完成后仅通过最终输出汇报，禁止额外调 `SendMessage` 重复向 `team-lead` 发送报告，消除 Auto-Team 退出 `[Framework Auto-Notification]` 导致的双重唤醒与积分浪费。
+  - 规定 CodeBuddy / Claude Code 下单子 Agent 派发与 `resume` 续聊均默认同步调用（不传 `name` / `run_in_background: true`），且四角色完成后仅通过最终输出汇报，禁止额外调 `SendMessage` 重复向 `team-lead` 发送报告，既消除 Auto-Team 退出 `[Framework Auto-Notification]` 导致的双重唤醒与积分浪费，也防止 `run_in_background: true` 导致 CLI 忽略 `resume` 参数而重复新开实例。
+- **`scripts/flowkit.mjs`、`templates/修复轮次.md`、`references/bug-fix.md`、`skills/fk-fix/SKILL.md`**：
+  - 缺陷修复轮次文件改为按 `type === 'bug'` 独立从 1 开始计数（`fixRound`），首次缺陷修复生成 `修复-第1轮.md`（兼容已存在的旧总轮次命名文件）；要求 TAPD 缺陷必须附可点击 Markdown 链接。
 - **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
 
 ## 0.5.10 - 2026-12-23

@@ -5,8 +5,11 @@
 2026-12-25。
 
 - **消除 CodeBuddy 子 Agent 完成后「双重唤醒主会话」白烧积分的问题**：
-  - 在 `references/cross-cutting.md`、`references/phases.md` 中明确：CodeBuddy / Claude Code 派发单子 Agent 时**默认同步调用**，严禁传 `name` 或 `run_in_background: true`（避免误入 Auto-Team 后台 Teammate 模式并在子 Agent 退出后强行投递 `[Framework Auto-Notification]` 触发主会话二次空跑）；
+  - 在 `references/cross-cutting.md`、`references/phases.md` 中明确：CodeBuddy / Claude Code 派发或 `resume` 单子 Agent 时**默认同步调用**，严禁传 `name` 或 `run_in_background: true`（既避免误入 Auto-Team 后台 Teammate 模式并在子 Agent 退出后强行投递 `[Framework Auto-Notification]` 触发主会话二次空跑，也避免 `run_in_background: true` 导致 CLI 直接忽略 `resume` 而重复新开实例）；
   - 在 4 个子角色（`flowkit-analyst` / `flowkit-implementer` / `flowkit-reviewer` / `flowkit-tester`）约束中增加「单一通道汇报」：完成后仅通过最终输出返回精简摘要，禁止额外调 `SendMessage` 重复向 `team-lead` 汇报。
+- **修复缺陷修复轮次命名与 TAPD 链接规范**：
+  - `scripts/flowkit.mjs`：缺陷修复文件 `修复-第N轮.md` 改为按缺陷修复次数从第 1 轮独立计数（不再直接复用包含需求轮的总轮次号，导致首次修 Bug 就生成 `修复-第2轮.md`），同时兼容已存在的旧命名文件，并在首次生成时自动填入标题轮次号；
+  - `templates/修复轮次.md`、`references/bug-fix.md`、`skills/fk-fix/SKILL.md`：要求来自 TAPD 的缺陷必须附可点击的 Markdown 链接，严禁只写纯数字 ID。
 
 ## 0.5.10
 

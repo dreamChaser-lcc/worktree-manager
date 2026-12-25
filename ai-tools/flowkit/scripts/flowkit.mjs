@@ -510,13 +510,25 @@ function buildRoundList(taskObject) {
   ];
 }
 
+function resolveBugRoundNumber(taskObject, roundItem) {
+  if (!roundItem || roundItem.type !== 'bug') return null;
+  if (Number.isInteger(roundItem.fixRound) && roundItem.fixRound >= 1) {
+    return roundItem.fixRound;
+  }
+  const bugRoundList = buildRoundList(taskObject).filter((item) => item.type === 'bug');
+  const foundIndex = bugRoundList.findIndex((item) => item.round === roundItem.round);
+  return foundIndex >= 0 ? foundIndex + 1 : Math.max(1, bugRoundList.length);
+}
+
 function buildRoundSummary(taskObject) {
   const roundList = buildRoundList(taskObject);
   const currentRound = roundList[roundList.length - 1];
+  const bugRoundCount = roundList.filter((roundItem) => roundItem.type === 'bug').length;
   return {
     roundCount: roundList.length,
-    bugRoundCount: roundList.filter((roundItem) => roundItem.type === 'bug').length,
+    bugRoundCount,
     currentRound: currentRound.round,
+    currentBugRound: currentRound.type === 'bug' ? resolveBugRoundNumber(taskObject, currentRound) : null,
     currentRoundType: currentRound.type,
     currentRoundStatus: currentRound.type === 'bug' ? currentRound.status || null : null,
     currentRoundStatusLabel:
@@ -529,12 +541,23 @@ function buildBugRoundFileName(roundNumber) {
   return `修复-第${roundNumber}轮.md`;
 }
 
-/** 每轮一个修复文件：缺陷快照、归属、根因、改动、验证都在里面 */
+/** 每轮一个修复文件：按缺陷修复次数从第 1 轮开始计数（兼容已存在的旧总轮次命名文件） */
 function ensureBugRoundFile(workspaceDir, taskObject, roundItem) {
-  const roundFilePath = path.join(taskDirectoryPath(workspaceDir, taskObject.id), buildBugRoundFileName(roundItem.round));
+  const taskDir = taskDirectoryPath(workspaceDir, taskObject.id);
+  const fixRoundNumber = resolveBugRoundNumber(taskObject, roundItem) || 1;
+  const roundFilePath = path.join(taskDir, buildBugRoundFileName(fixRoundNumber));
   if (fs.existsSync(roundFilePath)) return roundFilePath;
+  if (roundItem?.round && roundItem.round !== fixRoundNumber) {
+    const legacyFilePath = path.join(taskDir, buildBugRoundFileName(roundItem.round));
+    if (fs.existsSync(legacyFilePath)) return legacyFilePath;
+  }
   const templatePath = path.join(templateDirectory, BUG_ROUND_FILE_TEMPLATE_NAME);
-  if (fs.existsSync(templatePath)) fs.copyFileSync(templatePath, roundFilePath);
+  if (fs.existsSync(templatePath)) {
+    const templateContent = fs
+      .readFileSync(templatePath, 'utf8')
+      .replace(/^#\s*修复-第\s*<N>\s*轮/m, `# 修复-第 ${fixRoundNumber} 轮`);
+    fs.writeFileSync(roundFilePath, templateContent, 'utf8');
+  }
   return roundFilePath;
 }
 
@@ -895,8 +918,10 @@ function handleFix({ values }, workspaceDir) {
     });
     return;
   }
+  const nextFixRound = roundList.filter((item) => item.type === 'bug').length + 1;
   const activeRound = {
     round: roundList.length + 1,
+    fixRound: nextFixRound,
     type: 'bug',
     status: 'locating',
     severity: severityValue || null,
@@ -1180,16 +1205,21 @@ function handleHandoff({ values, flags }, workspaceDir) {
       }
     : null;
 
-  const latestRoundFilePath =
-    roundSummary.currentRoundType === 'bug'
-      ? path.join(taskDirectory, buildBugRoundFileName(roundSummary.currentRound))
-      : null;
+  const latestRoundFilePath = (() => {
+    if (roundSummary.currentRoundType !== 'bug') return null;
+    const preferredPath = path.join(
+      taskDirectory,
+      buildBugRoundFileName(roundSummary.currentBugRound || roundSummary.currentRound)
+    );
+    if (fs.existsSync(preferredPath)) return preferredPath;
+    return path.join(taskDirectory, buildBugRoundFileName(roundSummary.currentRound));
+  })();
 
   const promptLines = [
     `# flowkit 任务接力上下文：${taskObject.title || taskId}`,
     '',
     `- 任务 ID：\`${taskId}\`（类型：${taskObject.taskType || 'requirement'}，当前阶段：${PHASE_LABEL_MAP[taskObject.phase] || taskObject.phase}，验收等级：${taskObject.verifyLevel || '未定'}）`,
-    `- 轮次：第 ${roundSummary.currentRound} 轮（${roundSummary.currentRoundType === 'bug' ? `缺陷修复 · ${roundSummary.currentRoundStatusLabel || roundSummary.currentRoundStatus}` : '需求开发'}，共 ${roundSummary.roundCount} 轮）`,
+    `- 轮次：${roundSummary.currentRoundType === 'bug' ? `缺陷修复第 ${roundSummary.currentBugRound || 1} 轮（${roundSummary.currentRoundStatusLabel || roundSummary.currentRoundStatus}，任务总第 ${roundSummary.currentRound} 轮）` : `第 ${roundSummary.currentRound} 轮（需求开发）`}，共 ${roundSummary.roundCount} 轮`,
     `- Gate：G1 方案确认=${taskObject.gates?.g1 ? '已确认' : '未确认'}，G2 验收确认=${taskObject.gates?.g2 ? '已确认' : '未确认'}`,
   ];
   if (taskObject.requirement) {

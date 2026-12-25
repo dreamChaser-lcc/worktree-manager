@@ -29,7 +29,7 @@ description: flowkit 命令：开始缺陷修复轮次。当用户输入 /fk-fix
 ## 3. 修复与静态自检（`fixing` → `verifying`）
 
 1. 命中复杂缺陷阈值（改 ≥3 个文件、跨端/改接口字段、改共用组件/公共样式、多根因或多种改法）时，**先列改动方案经用户确认再动代码**。
-2. 运行 `fix-status <任务ID> fixing` 实施最小修复，再转 `fix-status <任务ID> verifying` 跑 lint/诊断与代码走查（留 `文件:行号` 证据，确认无防御性吞异常与调试残留），将根因、改动点、静态验证证据、影响范围写入 `修复-第N轮.md`。
+2. 运行 `fix-status <任务ID> fixing` 实施最小修复，再转 `fix-status <任务ID> verifying` 跑 lint/诊断与代码走查（留 `文件:行号` 证据，确认无防御性吞异常与调试残留），将根因、改动点、静态验证证据、影响范围写入 `修复-第N轮.md`（来自 TAPD 的缺陷**必须附可点击 Markdown 链接**，严禁只写纯数字 ID）。
 
 ## 4. 汇总与「测试三选一」确认（`awaiting-confirm`）
 
