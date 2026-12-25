@@ -11,3 +11,4 @@ dist/
 # AI 工具：skill 源文件在 ai-tools/skill/ 下随仓库走，
 # .codebuddy/skills/ 里的副本由 ai-tools/install.mjs 生成，不入库
 .codebuddy/skills/worktree-manager/
+.codebuddy/marketplace/
