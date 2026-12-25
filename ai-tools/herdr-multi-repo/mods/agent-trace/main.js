@@ -1674,8 +1674,20 @@ export default class AgentTrace extends View {
                                         .flex_none()
                                         .text_size(11)
                                         .font_semibold()
-                                        .text_color(turn.status === "running" ? t.accent : goodColor)
-                                        .child(turn.status === "running" ? "●" : "✓")
+                                        .text_color(
+                                          turn.status === "running"
+                                            ? t.accent
+                                            : turn.status === "interrupted"
+                                              ? warnColor
+                                              : goodColor
+                                        )
+                                        .child(
+                                          turn.status === "running"
+                                            ? "●"
+                                            : turn.status === "interrupted"
+                                              ? "⏹"
+                                              : "✓"
+                                        )
                                     )
                                     .child(
                                       div()
@@ -1686,9 +1698,13 @@ export default class AgentTrace extends View {
                                         .child(
                                           turn.status === "running"
                                             ? "正在执行"
-                                            : turn.durationMs > 0
-                                              ? `已执行 ${fmtDur(turn.durationMs)}`
-                                              : "执行完成"
+                                            : turn.status === "interrupted"
+                                              ? turn.durationMs > 0
+                                                ? `已暂停 ${fmtDur(turn.durationMs)}`
+                                                : "已暂停"
+                                              : turn.durationMs > 0
+                                                ? `已执行 ${fmtDur(turn.durationMs)}`
+                                                : "执行完成"
                                         )
                                     )
                                     .when(Boolean(turn.activitySummary), (r) =>

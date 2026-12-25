@@ -1151,7 +1151,12 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
 
       if (record.type === 'reasoning') {
         const targetTurn = resolveTurnForRequest(reqId, ts);
-        if (!targetTurn._hasTurnMetrics) targetTurn.status = 'running';
+        if (pd.isPartialAborted) {
+          targetTurn.status = 'interrupted';
+          targetTurn._hasTurnMetrics = true;
+        } else if (!targetTurn._hasTurnMetrics) {
+          targetTurn.status = 'running';
+        }
         const stepKey = pd.messageId || (reqId ? `${reqId}:step-${pd.stepSeq || targetTurn.steps.length + 1}` : record.id);
         const step = ensureStepInTurn(targetTurn, stepKey, {
           stepSeq: pd.stepSeq,
@@ -1247,7 +1252,20 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
             ? `${targetTurn.assistantReply}\n\n${replyText}`
             : replyText;
         }
-        if (record.status === 'completed' || targetTurn._hasTurnMetrics) {
+        const errMsg = String(pd.error?.message || '').trim();
+        const isInterruptedMsg =
+          /interrupted by user/i.test(errMsg) ||
+          /^interrupted by user$/i.test(replyText) ||
+          (pd.skipRun === true && Boolean(pd.error) && !pd.error.isRetryable);
+        if (isInterruptedMsg) {
+          targetTurn.status = 'interrupted';
+          targetTurn._hasTurnMetrics = true;
+          for (const st of targetTurn.steps) {
+            for (const tc of st.toolCalls) {
+              if (tc.status === 'running') tc.status = 'failed';
+            }
+          }
+        } else if (record.status === 'completed' || targetTurn._hasTurnMetrics) {
           targetTurn.status = 'completed';
         }
         if (ts > targetTurn.endedAt) targetTurn.endedAt = ts;
@@ -1431,6 +1449,20 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
             }
             currentTurn._hasTurnMetrics = true;
             currentTurn.status = 'completed';
+            if (ts > currentTurn.endedAt) currentTurn.endedAt = ts;
+          }
+        } else if (payload.type === 'turn_aborted') {
+          if (currentTurn) {
+            if (!currentTurn.assistantReply) {
+              currentTurn.assistantReply = 'Interrupted by user';
+            }
+            currentTurn._hasTurnMetrics = true;
+            currentTurn.status = 'interrupted';
+            for (const st of currentTurn.steps) {
+              for (const tc of st.toolCalls) {
+                if (tc.status === 'running') tc.status = 'failed';
+              }
+            }
             if (ts > currentTurn.endedAt) currentTurn.endedAt = ts;
           }
         }
@@ -1765,12 +1797,15 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
 
     const isLastRaw = rawTurn === turns[turns.length - 1];
     const hasPendingTool = finalizedSteps.some((s) => s.toolCalls.some((tc) => tc.status === 'running'));
+    // 若明确记录了用户中断/中止事件，直接标记为 interrupted；
     // 只有收到 turn-metrics 或最终回复之后不再有新推理/工具调用时才判为 completed；
     // 若模型在轮次中途输出过过渡文本后又继续调用工具，仍必须保持 running
     const status =
-      isLastRaw && !rawTurn._hasTurnMetrics && (rawTurn.status === 'running' || hasPendingTool)
-        ? 'running'
-        : 'completed';
+      rawTurn.status === 'interrupted'
+        ? 'interrupted'
+        : isLastRaw && !rawTurn._hasTurnMetrics && (rawTurn.status === 'running' || hasPendingTool)
+          ? 'running'
+          : 'completed';
 
     finalizedTurns.push({
       turnIndex: finalizedTurns.length + 1,

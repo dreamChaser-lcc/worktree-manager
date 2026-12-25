@@ -659,6 +659,8 @@ function TraceTurnCard({
             <span className="trace-act-summary-left">
               {turn.status === 'running' ? (
                 <span className="trace-live-dot" />
+              ) : turn.status === 'interrupted' ? (
+                <span className="trace-tone-warn">⏹</span>
               ) : (
                 <span className="trace-act-check">✓</span>
               )}
@@ -667,9 +669,13 @@ function TraceTurnCard({
                   ? turn.durationMs > 0
                     ? `正在执行 ${formatDuration(turn.durationMs)}`
                     : '正在执行'
-                  : turn.durationMs > 0
-                    ? `已执行 ${formatDuration(turn.durationMs)}`
-                    : '执行完成'}
+                  : turn.status === 'interrupted'
+                    ? turn.durationMs > 0
+                      ? `已暂停 ${formatDuration(turn.durationMs)}`
+                      : '已暂停'
+                    : turn.durationMs > 0
+                      ? `已执行 ${formatDuration(turn.durationMs)}`
+                      : '执行完成'}
               </strong>
               {turn.activitySummary ? (
                 <span className="trace-act-summary-text">· {turn.activitySummary}</span>

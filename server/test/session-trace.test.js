@@ -1436,4 +1436,60 @@ describe('agent-session-context 多会话发现与 Trace 读取', () => {
       fs.rmSync(localTmpDir, { recursive: true, force: true });
     }
   });
+
+  it('CodeBuddy（Interrupted by user / isPartialAborted）与 Codex（turn_aborted）被中断的轮次应识别为 interrupted 而非 running', () => {
+    const cbInterrupted = toJsonl([
+      {
+        type: 'message',
+        role: 'user',
+        timestamp: 1700003000000,
+        content: [{ type: 'input_text', text: 'Q1 是 Q2 同意' }],
+        providerData: { conversationRequestId: 'req-abort-1', agent: 'cli' }
+      },
+      {
+        type: 'reasoning',
+        timestamp: 1700003002000,
+        content: [{ type: 'input_text', text: '正在思考...' }],
+        providerData: {
+          conversationRequestId: 'req-abort-1',
+          messageId: 'm-abort-1',
+          stepSeq: 1,
+          isPartialAborted: true
+        }
+      },
+      {
+        type: 'message',
+        role: 'assistant',
+        timestamp: 1700003003100,
+        content: [{ type: 'output_text', text: 'Interrupted by user' }],
+        providerData: {
+          conversationRequestId: 'req-abort-1',
+          skipRun: true,
+          error: { message: 'Interrupted by user', isRetryable: false }
+        }
+      }
+    ]);
+    const parsedCb = parseSessionTraceJsonl(cbInterrupted, { provider: 'codebuddy', sessionId: 's-abort-cb' });
+    expect(parsedCb.turns).toHaveLength(1);
+    expect(parsedCb.turns[0].status).toBe('interrupted');
+    expect(parsedCb.turns[0].assistantReply).toBe('Interrupted by user');
+
+    const codexInterrupted = toJsonl([
+      { timestamp: '2026-12-25T03:23:48Z', type: 'session_meta', payload: { id: 'cx-abort-1', cwd: 'D:\\ws\\demo' } },
+      {
+        timestamp: '2026-12-25T03:23:49Z',
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '跑个长命令' }] }
+      },
+      {
+        timestamp: '2026-12-25T03:23:51Z',
+        type: 'event_msg',
+        payload: { type: 'turn_aborted', reason: 'interrupted' }
+      }
+    ]);
+    const parsedCx = parseSessionTraceJsonl(codexInterrupted, { provider: 'codex', sessionId: 'cx-abort-1' });
+    expect(parsedCx.turns).toHaveLength(1);
+    expect(parsedCx.turns[0].status).toBe('interrupted');
+    expect(parsedCx.turns[0].assistantReply).toBe('Interrupted by user');
+  });
 });
