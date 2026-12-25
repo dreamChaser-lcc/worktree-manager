@@ -1380,7 +1380,7 @@ export function registerAgentCommanderRoutes(router) {
   });
 
   router.post('/api/agent-commander/terminal/:address/interrupt', async (context) => {
-    context.body = interruptHerdrTerminal(context.params.address);
+    context.body = await interruptHerdrTerminal(context.params.address);
   });
 
   router.post('/api/agent-commander/terminal/:address/kill', async (context) => {

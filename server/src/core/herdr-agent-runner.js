@@ -759,8 +759,84 @@ export function killHerdrTerminal(address) {
   }
 }
 
-/** 中断某个终端中正在执行的 Agent 回合（hc interrupt，不关闭终端进程） */
-export function interruptHerdrTerminal(address) {
+/** 读取单个 Herdr 终端元数据（hc get <address> --json），失败返回 null */
+function readHerdrTerminalMeta(hcExecutable, address) {
+  try {
+    const raw = execFileSync(hcExecutable, ['get', address, '--json'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    return JSON.parse(String(raw || '{}'));
+  } catch {
+    return null;
+  }
+}
+
+/** 识别 Herdr 终端内运行的 Agent CLI 类型（codebuddy / codex / claude / ''） */
+export function detectTerminalAgentApp(meta, screenText = '') {
+  const statusApp = String(meta?.status?.app || '').trim().toLowerCase();
+  if (statusApp === 'codebuddy' || statusApp === 'codex' || statusApp === 'claude') {
+    return statusApp;
+  }
+  const labelCli = String(meta?.labels?.cli || '').trim().toLowerCase();
+  if (labelCli === 'codebuddy' || labelCli === 'codex' || labelCli === 'claude') {
+    return labelCli;
+  }
+  const cmdBlob = [
+    ...(Array.isArray(meta?.argv) ? meta.argv : []),
+    ...(Array.isArray(meta?.foreground?.argv) ? meta.foreground.argv : []),
+    String(meta?.agent || '')
+  ]
+    .join(' ')
+    .toLowerCase();
+  if (cmdBlob.includes('codebuddy') || cmdBlob.includes('buddycn')) return 'codebuddy';
+  if (cmdBlob.includes('codex')) return 'codex';
+  if (cmdBlob.includes('claude')) return 'claude';
+
+  const cleaned = String(screenText || '').replace(ANSI_CSI_PATTERN, '');
+  if (/bypass permissions on|← for agents|Press Esc again to stop/i.test(cleaned)) return 'codebuddy';
+  if (/Ask Codex to do anything|OpenAI Codex|codex-cli/i.test(cleaned)) return 'codex';
+  return '';
+}
+
+/** 检测终端屏幕是否出现 CodeBuddy 的双按 Esc 中断确认提示 */
+export function hasCodeBuddyDoubleEscPrompt(screenText) {
+  const cleaned = String(screenText || '').replace(ANSI_CSI_PATTERN, '');
+  return /Press Esc again to stop/i.test(cleaned);
+}
+
+/** 判断屏幕尾部是否仍处于 Agent 活跃执行态（避免状态延迟导致误判） */
+function isAgentScreenWorking(screenText, agentApp) {
+  const cleaned = String(screenText || '').replace(ANSI_CSI_PATTERN, '');
+  const tail = cleaned
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-14)
+    .join('\n');
+  if (!tail) return false;
+  if (/Press Esc again to stop/i.test(tail)) return true;
+  if (/esc to interrupt/i.test(tail)) return true;
+  if (agentApp === 'codebuddy') {
+    return /(?:Waking…|Thinking\.\.\.|waiting for model|\(\d+s\s*·\s*(?:preparing|waiting|thinking|running))/i.test(tail);
+  }
+  if (agentApp === 'codex') {
+    return /Working\s*\(\d+s|Running\s+/i.test(tail);
+  }
+  return false;
+}
+
+/**
+ * 中断某个终端中正在执行的 Agent 回合（不关闭终端进程）：
+ * - 对 CodeBuddy / Codex / Claude 等 TUI Agent CLI：直接通过 `hc keys <t> esc` 发送 Esc
+ *   （避免无 OSC 7501 status 时 `hc interrupt` 误发 Ctrl+C 导致停不住）；
+ *   同时兼容新版 CodeBuddy 的双按 Esc 防误触机制（首按提示 `Press Esc again to stop`，
+ *   在 ~2s 窗口期内精准补发第 2 次 Esc，并轮询核实是否真正退出 working 状态）。
+ * - 对普通 Shell 终端：沿用 `hc interrupt --timeout 3 --json` 发送 Ctrl+C。
+ */
+export async function interruptHerdrTerminal(address) {
   const trimmedAddress = String(address || '').trim();
   if (!SAFE_TERMINAL_ADDRESS_PATTERN.test(trimmedAddress)) {
     throw new ValidationError(`非法的终端地址：${address}`);
@@ -769,18 +845,149 @@ export function interruptHerdrTerminal(address) {
   if (!hcExecutable) {
     throw new ValidationError('未找到 hc（herdr-core）可执行文件，无法暂停终端');
   }
+
+  const initialMeta = readHerdrTerminalMeta(hcExecutable, trimmedAddress);
+  let initialScreen = '';
   try {
-    const detail = execFileSync(hcExecutable, ['interrupt', trimmedAddress], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 10000,
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    return { interrupted: true, address: trimmedAddress, detail: String(detail || '').trim() };
-  } catch (interruptError) {
-    const message = String(interruptError.stderr || interruptError.message || '').trim();
-    throw new ValidationError(`暂停终端 ${trimmedAddress} 失败：${message}`);
+    initialScreen = readHerdrTerminalOutput(trimmedAddress, 2400);
+  } catch {
+    initialScreen = '';
   }
+
+  const agentApp = detectTerminalAgentApp(initialMeta, initialScreen);
+
+  // 非 Agent 的普通命令行终端，直接走 hc interrupt（发 Ctrl+C）
+  if (!agentApp) {
+    try {
+      const rawOut = execFileSync(hcExecutable, ['interrupt', '--timeout', '3', '--json', trimmedAddress], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 8000,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let parsed = null;
+      try {
+        parsed = JSON.parse(String(rawOut || '{}'));
+      } catch {
+        parsed = null;
+      }
+      const outcome = String(parsed?.outcome || 'unknown');
+      return {
+        interrupted: true,
+        stopped: outcome === 'stopped' || outcome === 'exited',
+        outcome,
+        key: String(parsed?.key || 'ctrl+c'),
+        agentApp: '',
+        address: trimmedAddress,
+        detail: String(rawOut || '').trim()
+      };
+    } catch (interruptError) {
+      const message = String(interruptError.stderr || interruptError.message || '').trim();
+      throw new ValidationError(`暂停终端 ${trimmedAddress} 失败：${message}`);
+    }
+  }
+
+  const initialState = String(initialMeta?.status?.state || '').toLowerCase();
+  const initiallyWorking =
+    initialState === 'working' ||
+    isAgentScreenWorking(initialScreen, agentApp) ||
+    (!initialState && agentApp !== '');
+
+  // 若 Agent 已明确处于空闲/已完成态且屏幕无运行中标志，仅发 1 次 Esc（防 CodeBuddy 空闲双击触发 Rewind）
+  if (!initiallyWorking && (initialState === 'idle' || initialState === 'done')) {
+    sendKeysToHerdrTerminal(trimmedAddress, ['esc']);
+    return {
+      interrupted: true,
+      stopped: true,
+      outcome: 'already_idle',
+      key: 'esc',
+      agentApp,
+      address: trimmedAddress,
+      detail: '终端当前已处于空闲状态'
+    };
+  }
+
+  const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const checkStopped = () => {
+    const meta = readHerdrTerminalMeta(hcExecutable, trimmedAddress);
+    const state = String(meta?.status?.state || '').toLowerCase();
+    let screen = '';
+    try {
+      screen = readHerdrTerminalOutput(trimmedAddress, 2400);
+    } catch {
+      screen = '';
+    }
+    const doubleEscPrompt = hasCodeBuddyDoubleEscPrompt(screen);
+    const screenWorking = isAgentScreenWorking(screen, agentApp);
+    if (doubleEscPrompt) {
+      return { stopped: false, doubleEscPrompt: true, state, screenWorking };
+    }
+    if (state && state !== 'working' && !screenWorking) {
+      return { stopped: true, doubleEscPrompt: false, state, screenWorking };
+    }
+    if (!state && !screenWorking) {
+      return { stopped: true, doubleEscPrompt: false, state, screenWorking };
+    }
+    return { stopped: false, doubleEscPrompt: false, state, screenWorking };
+  };
+
+  let keyPressCount = 0;
+
+  // 第 1 次 Esc
+  sendKeysToHerdrTerminal(trimmedAddress, ['esc']);
+  keyPressCount += 1;
+  await waitMs(280);
+
+  let statusCheck = checkStopped();
+  if (statusCheck.stopped) {
+    return {
+      interrupted: true,
+      stopped: true,
+      outcome: 'stopped',
+      key: 'esc',
+      agentApp,
+      address: trimmedAddress,
+      detail: '已通过 Esc 暂停当前对话'
+    };
+  }
+
+  // 检测到 `Press Esc again to stop` 或仍处于运行态：在 ~2s 防误触窗口期内立即补发第 2 次 Esc
+  if (statusCheck.doubleEscPrompt || statusCheck.state === 'working' || statusCheck.screenWorking) {
+    sendKeysToHerdrTerminal(trimmedAddress, ['esc']);
+    keyPressCount += 1;
+  }
+
+  // 轮询确认真正退出 working（最多 ~4.5s，兼容 CodeBuddy preparing 阶段延迟生效）
+  for (let i = 0; i < 9; i += 1) {
+    await waitMs(500);
+    statusCheck = checkStopped();
+    if (statusCheck.stopped) {
+      return {
+        interrupted: true,
+        stopped: true,
+        outcome: 'stopped',
+        key: keyPressCount >= 2 ? 'esc+esc' : 'esc',
+        agentApp,
+        address: trimmedAddress,
+        detail: keyPressCount >= 2 ? '已通过连续 Esc×2 暂停当前对话' : '已通过 Esc 暂停当前对话'
+      };
+    }
+    // 若中途屏幕再次出现双按提示（例如首轮刚好压在浮层/焦点切换上），立即再补一次 Esc
+    if (statusCheck.doubleEscPrompt && keyPressCount < 4) {
+      sendKeysToHerdrTerminal(trimmedAddress, ['esc']);
+      keyPressCount += 1;
+    }
+  }
+
+  return {
+    interrupted: true,
+    stopped: false,
+    outcome: 'still_working',
+    key: keyPressCount >= 2 ? 'esc+esc' : 'esc',
+    agentApp,
+    address: trimmedAddress,
+    detail: '已发送中断按键，但终端仍在执行中'
+  };
 }
 
 /** 给终端打业务标签（失败不阻断主流程） */

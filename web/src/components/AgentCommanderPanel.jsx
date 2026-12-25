@@ -916,23 +916,35 @@ export function AgentCommanderPanel({
     }
     await pending.run(`term-interrupt:${address}`, async () => {
       try {
-        await interruptHerdrTerminal(address);
+        const res = await interruptHerdrTerminal(address);
+        const keyHint = res?.key === 'esc+esc' ? 'Esc×2' : res?.key || 'Esc';
+        const isStopped = res?.stopped !== false;
+        const msg =
+          res?.outcome === 'already_idle'
+            ? `终端 ${address} 当前已处于空闲状态`
+            : isStopped
+              ? isSteward
+                ? `已暂停需求管家终端 ${address} 当前对话（${keyHint}）`
+                : `已暂停终端 ${address} 当前对话（${keyHint}）`
+              : `已向终端 ${address} 发送中断按键（${keyHint}），但终端仍显示运行中，可再点一次暂停或在 Herdr 中连按两次 Esc`;
         if (isSteward) {
-          setStewardStatusMsg(`已向需求管家终端 ${address} 发送暂停/中断信号`);
+          if (isStopped) setStewardStatusMsg(msg);
+          else setStewardErrorMsg(msg);
         } else {
-          setNoticeText(`已向终端 ${address} 发送暂停/中断信号`);
+          if (isStopped) setNoticeText(msg);
+          else setActionError(msg);
         }
         window.setTimeout(() => {
           if (isSteward) {
             setStewardRefreshNonce((v) => v + 1);
             fetchHerdrTerminalOutput(address)
-              .then((res) => setStewardTerminalOutput(res.output || ''))
+              .then((outRes) => setStewardTerminalOutput(outRes.output || ''))
               .catch(() => {});
           } else {
             setTerminalRefreshNonce((v) => v + 1);
             loadTerminalOutput(address, { silent: true });
           }
-        }, 600);
+        }, 400);
       } catch (err) {
         if (isSteward) {
           setStewardErrorMsg(err.message);
@@ -1569,7 +1581,9 @@ export function AgentCommanderPanel({
                         }
                         title="发送中断信号暂停当前 Agent 生成（不关闭终端）"
                       >
-                        ⏹ 暂停
+                        {pending.isPending(`term-interrupt:${stewardActiveTerminalAddress}`)
+                          ? '暂停中…'
+                          : '⏹ 暂停'}
                       </button>
                       <button
                         type="button"
@@ -1696,7 +1710,7 @@ export function AgentCommanderPanel({
                           </span>
                         ) : null}
                       </div>
-                    </button>
+                    </div>
                   </li>
                 );
               })}
