@@ -14,7 +14,7 @@
   - **`flowkit-implementer` 返回后严禁主 agent 重复复检（强制）**：基础 lint / 语法 / `git diff --check` 已由 `flowkit-implementer` 完成，深度审查统一留给用户确认后的 P4 `flowkit-reviewer`，测试留给 P5 `flowkit-tester`。`implementer` 返回后，主 agent **必须直接信任并转述其汇报的改动清单与诊断结果**，严禁主 agent 自己再跑 `eslint` / `git diff`（含全量 diff 或 `git diff --check`）/ `npm run test*` / `node --test`，严禁 `Read`/`Grep` 业务源码二次核对，严禁手写临时脚本做模拟测试；
   - **禁止默认触发耗时后置命令**：P3 阶段主 agent 与 `flowkit-implementer` 默认**不自动执行** `graphify update .`、知识图谱/索引重建、全量构建等项目级规则（如目标仓库 `CLAUDE.md` / `AGENTS.md`）触发的非必要耗时命令（避免每轮微调白等并弄脏工作区），仅在用户明确要求时执行。
 - **同会话单角色单实例强制复用铁律（详见 `references/cross-cutting.md` §6）**：
-  - 主 agent 派发任一子 agent 后（CodeBuddy/Claude 用 `Agent`；**Codex 显式调用 `spawn_agent`**），务必记住该角色返回末尾的 `[Agent ID: agent-...]` 或 Codex 子代理 ID，建立本会话角色映射（`analyst` / `implementer` / `reviewer` / `tester` 各 1 个）；
+  - 主 agent 派发任一子 agent 后（CodeBuddy/Claude 用 `Agent` **默认同步调用，严禁传 `name` 或 `run_in_background: true`**，避免触发后台 Teammate 双重唤醒白烧积分；**Codex 显式调用 `spawn_agent`**），务必记住该角色返回末尾的 `[Agent ID: agent-...]` 或 Codex 子代理 ID，建立本会话角色映射（`analyst` / `implementer` / `reviewer` / `tester` 各 1 个）；
   - **严禁在同一主会话内重复新建同角色子 agent**（CodeBuddy/Claude 传 `resume: "<id>"`；**Codex 调 `followup_task` 复用原实例**）：
     - **G1 方案讨论 / 需求调整**：必须传 `resume: "<analystAgentId>"` 唤醒原 `flowkit-analyst` 续聊解答并局部 `Edit` 更新 `plan.md`（主 agent 严禁自己翻业务源码或全量重写 `plan.md`）；
     - **P3 开发后调整 / 重构 / P4 阻断项返工**：必须传 `resume: "<implementerAgentId>"` 唤醒原 `flowkit-implementer` 衔接已有代码上下文继续修改；

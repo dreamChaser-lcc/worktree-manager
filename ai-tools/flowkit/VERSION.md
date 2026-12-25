@@ -1,5 +1,13 @@
 # 版本记录
 
+## 0.5.11
+
+2026-12-25。
+
+- **消除 CodeBuddy 子 Agent 完成后「双重唤醒主会话」白烧积分的问题**：
+  - 在 `references/cross-cutting.md`、`references/phases.md` 中明确：CodeBuddy / Claude Code 派发单子 Agent 时**默认同步调用**，严禁传 `name` 或 `run_in_background: true`（避免误入 Auto-Team 后台 Teammate 模式并在子 Agent 退出后强行投递 `[Framework Auto-Notification]` 触发主会话二次空跑）；
+  - 在 4 个子角色（`flowkit-analyst` / `flowkit-implementer` / `flowkit-reviewer` / `flowkit-tester`）约束中增加「单一通道汇报」：完成后仅通过最终输出返回精简摘要，禁止额外调 `SendMessage` 重复向 `team-lead` 汇报。
+
 ## 0.5.10
 
 2026-12-23。

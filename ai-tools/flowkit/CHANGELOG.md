@@ -2,6 +2,14 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.11 - 2026-12-25
+
+### 变更
+
+- **`references/cross-cutting.md`、`references/phases.md`、`agents/flowkit-*.md`**：
+  - 规定 CodeBuddy / Claude Code 下单子 Agent 默认同步调用（不传 `name` / `run_in_background: true`），且四角色完成后仅通过最终输出汇报，禁止额外调 `SendMessage` 重复向 `team-lead` 发送报告，消除 Auto-Team 退出 `[Framework Auto-Notification]` 导致的双重唤醒与积分浪费。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
 ## 0.5.10 - 2026-12-23
 
 ### 变更
