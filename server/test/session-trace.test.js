@@ -1492,4 +1492,65 @@ describe('agent-session-context 多会话发现与 Trace 读取', () => {
     expect(parsedCx.turns[0].status).toBe('interrupted');
     expect(parsedCx.turns[0].assistantReply).toBe('Interrupted by user');
   });
+
+  it('能剥离 <teammate-message> XML 标签美化标题，并将 [Framework Auto-Notification] 标记为自动折叠系统通知', () => {
+    const teamJsonl = toJsonl([
+      {
+        type: 'message',
+        role: 'user',
+        timestamp: 1700004000000,
+        content: [
+          {
+            type: 'input_text',
+            text: '<teammate-message teammate_id="flowkit-implementer-1" summary="F1~F4 代码实现完成">\n改动 14 个文件完成\n</teammate-message>'
+          }
+        ]
+      },
+      {
+        type: 'message',
+        role: 'assistant',
+        timestamp: 1700004002000,
+        content: [{ type: 'output_text', text: 'P3 开发已完成，请确认是否进入 P4。' }]
+      },
+      {
+        type: 'turn-metrics',
+        timestamp: 1700004002100,
+        durationMs: 2100
+      },
+      {
+        type: 'message',
+        role: 'user',
+        timestamp: 1700004005000,
+        content: [
+          {
+            type: 'input_text',
+            text: '<teammate-message teammate_id="system" summary="flowkit-implementer-1 completed: 按方案实现 F1~F4 代码">\n[Framework Auto-Notification]\nTeammate "flowkit-implementer-1" completed successfully.\n</teammate-message>'
+          }
+        ]
+      },
+      {
+        type: 'message',
+        role: 'assistant',
+        timestamp: 1700004007000,
+        content: [{ type: 'output_text', text: '代码实现已完成并已汇报，等待你确认。' }]
+      },
+      {
+        type: 'turn-metrics',
+        timestamp: 1700004007100,
+        durationMs: 2100
+      }
+    ]);
+
+    const parsed = parseSessionTraceJsonl(teamJsonl, { provider: 'codebuddy', sessionId: 's-team-1' });
+    expect(parsed.turns).toHaveLength(2);
+    expect(parsed.turns[0].turnKind).toBe('subagent-report');
+    expect(parsed.turns[0].senderLabel).toBe('@flowkit-implementer-1 汇报');
+    expect(parsed.turns[0].autoCollapse).toBe(false);
+    expect(parsed.turns[0].userPrompt).toBe('F1~F4 代码实现完成');
+
+    expect(parsed.turns[1].turnKind).toBe('system-notification');
+    expect(parsed.turns[1].senderLabel).toBe('系统通知');
+    expect(parsed.turns[1].autoCollapse).toBe(true);
+    expect(parsed.turns[1].userPrompt).toBe('flowkit-implementer-1 completed: 按方案实现 F1~F4 代码');
+  });
 });

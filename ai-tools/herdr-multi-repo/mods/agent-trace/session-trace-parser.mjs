@@ -910,9 +910,53 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
   const subagentLinkByMessageId = new Map(); // messageId -> { subagentId, memberName }
   let currentTurn = null;
 
+  const parseTeammateMessagePrompt = (rawText) => {
+    const raw = String(rawText || '').trim();
+    if (!raw || !raw.startsWith('<teammate-message')) {
+      return { turnKind: 'user', senderLabel: '', autoCollapse: false, cleanPrompt: raw };
+    }
+    const openMatch = raw.match(/^<teammate-message\b([^>]*)>([\s\S]*?)(?:<\/teammate-message>\s*)?$/i);
+    if (!openMatch) {
+      return { turnKind: 'user', senderLabel: '', autoCollapse: false, cleanPrompt: raw };
+    }
+    const attrs = openMatch[1] || '';
+    const body = String(openMatch[2] || '').trim();
+    const idMatch = attrs.match(/\bteammate_id\s*=\s*"([^"]*)"/i);
+    const summaryMatch = attrs.match(/\bsummary\s*=\s*"([^"]*)"/i);
+    const teammateId = String(idMatch?.[1] || '').trim();
+    const summary = String(summaryMatch?.[1] || '').trim();
+    const bodyFirstLine =
+      body
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l && !/^\[Framework Auto-Notification\]$/i.test(l)) || '';
+
+    const isSystemAuto =
+      teammateId.toLowerCase() === 'system' ||
+      /\[Framework Auto-Notification\]/i.test(body);
+    if (isSystemAuto) {
+      return {
+        turnKind: 'system-notification',
+        senderLabel: '系统通知',
+        autoCollapse: true,
+        cleanPrompt: summary || bodyFirstLine || '子 Agent 状态自动通知'
+      };
+    }
+    return {
+      turnKind: 'subagent-report',
+      senderLabel: teammateId ? `@${teammateId} 汇报` : '子 Agent 汇报',
+      autoCollapse: false,
+      cleanPrompt: summary || bodyFirstLine || '子 Agent 执行汇报'
+    };
+  };
+
   const startNewTurn = (timestamp, userPrompt = '') => {
     const turn = createEmptyTurn(turns.length + 1, timestamp);
-    turn.userPrompt = userPrompt;
+    const parsedPrompt = parseTeammateMessagePrompt(userPrompt);
+    turn.userPrompt = parsedPrompt.cleanPrompt;
+    turn.turnKind = parsedPrompt.turnKind;
+    turn.senderLabel = parsedPrompt.senderLabel;
+    turn.autoCollapse = parsedPrompt.autoCollapse;
     turns.push(turn);
     currentTurn = turn;
     return turn;
@@ -1814,6 +1858,9 @@ export function parseSessionTraceJsonl(jsonlText, options = {}) {
       startedAt: rawTurn.startedAt ? new Date(rawTurn.startedAt).toISOString() : null,
       endedAt: rawTurn.endedAt ? new Date(rawTurn.endedAt).toISOString() : null,
       status,
+      turnKind: rawTurn.turnKind || 'user',
+      senderLabel: rawTurn.senderLabel || '',
+      autoCollapse: Boolean(rawTurn.autoCollapse),
       userPrompt: rawTurn.userPrompt,
       assistantReply: rawTurn.assistantReply,
       reasoningCount,

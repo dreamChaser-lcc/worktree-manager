@@ -620,6 +620,7 @@ function TraceTurnCard({
   onChatWithSubagent
 }) {
   const [manualActOpen, setManualActOpen] = useState(null);
+  const [systemExpanded, setSystemExpanded] = useState(false);
   const replyHtml = useMemo(() => renderSafeMarkdownHtml(turn.assistantReply), [turn.assistantReply]);
   const m = turn.metrics || {};
   const spikeCount = turn.steps.filter(isStepSpike).length;
@@ -627,6 +628,35 @@ function TraceTurnCard({
   const hasActivities = activities.length > 0;
   // 已完成轮次默认折叠仅占 1 行；运行中轮次自动展开紧凑语义动作行，方便实时盯进度
   const actExpanded = manualActOpen !== null ? manualActOpen : turn.status === 'running';
+  const isSystemCollapsed = Boolean(turn.autoCollapse) && turn.status !== 'running' && !systemExpanded;
+
+  if (isSystemCollapsed) {
+    const netTok = calcNetTokens(m);
+    return (
+      <article className="trace-card trace-card-system-collapsed">
+        <button
+          type="button"
+          className="trace-system-collapse-btn"
+          onClick={() => setSystemExpanded(true)}
+          title="系统自动唤醒通知（点击展开查看完整内容与消耗明细）"
+        >
+          <span className="trace-card-head-left">
+            <span className="trace-card-idx">#{turn.turnIndex}</span>
+            <span className="trace-card-sender-badge trace-card-sender-system">
+              {turn.senderLabel || '系统通知'}
+            </span>
+            <span className="trace-system-collapse-prompt">{turn.userPrompt || '子 Agent 自动通知'}</span>
+          </span>
+          <span className="trace-system-collapse-meta">
+            {m.hasCredit ? <span>{formatCredit(m.credit)} 分</span> : netTok > 0 ? <span>净 {formatTokens(netTok)}</span> : null}
+            {m.totalTokens > 0 ? <span>{formatTokens(m.totalTokens)} tok</span> : null}
+            {turn.durationMs > 0 ? <span>{formatDuration(turn.durationMs)}</span> : null}
+            <span className="trace-act-caret">▾ 展开</span>
+          </span>
+        </button>
+      </article>
+    );
+  }
 
   return (
     <article className={turn.status === 'running' ? 'trace-card trace-card-running' : 'trace-card'}>
@@ -634,6 +664,17 @@ function TraceTurnCard({
         <div className="trace-card-head-left">
           <span className="trace-card-idx">#{turn.turnIndex}</span>
           {turn.status === 'running' ? <span className="trace-live-dot" title="执行中" /> : null}
+          {turn.senderLabel ? (
+            <span
+              className={
+                turn.turnKind === 'system-notification'
+                  ? 'trace-card-sender-badge trace-card-sender-system'
+                  : 'trace-card-sender-badge trace-card-sender-subagent'
+              }
+            >
+              {turn.senderLabel}
+            </span>
+          ) : null}
           <span className="trace-card-prompt" title={turn.userPrompt}>
             {turn.userPrompt || '（会话延续）'}
           </span>
@@ -642,6 +683,16 @@ function TraceTurnCard({
           {m.model ? <span className="trace-card-model">{m.model}</span> : null}
           {turn.startedAt ? (
             <span className="trace-card-time">{formatClockTime(turn.startedAt)}</span>
+          ) : null}
+          {turn.autoCollapse ? (
+            <button
+              type="button"
+              className="trace-card-collapse-btn"
+              onClick={() => setSystemExpanded(false)}
+              title="折叠回紧凑灰条"
+            >
+              ▴ 折叠
+            </button>
           ) : null}
         </div>
       </header>

@@ -4159,6 +4159,85 @@ body {
   color: var(--color-text-secondary);
 }
 
+.trace-card-sender-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.trace-card-sender-system {
+  background-color: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+}
+
+.trace-card-sender-subagent {
+  background-color: var(--color-accent-subtle);
+  border: 1px solid var(--color-accent-border);
+  color: var(--color-accent);
+}
+
+.trace-card-system-collapsed {
+  border-style: dashed;
+  border-color: var(--color-border);
+  background-color: var(--color-surface-subtle);
+}
+
+.trace-system-collapse-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+}
+
+.trace-system-collapse-btn:hover {
+  background-color: var(--color-surface-sunken);
+}
+
+.trace-system-collapse-prompt {
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-system-collapse-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.trace-card-collapse-btn {
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.trace-card-collapse-btn:hover {
+  color: var(--color-text);
+  border-color: var(--color-border-strong);
+}
+
 .trace-card-body {
   padding: 13px 16px;
 }

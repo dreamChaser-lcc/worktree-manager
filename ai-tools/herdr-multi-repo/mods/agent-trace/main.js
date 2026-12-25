@@ -169,6 +169,7 @@ export default class AgentTrace extends View {
     this.lastUpdatedAt = "";
     this.maxTurns = 40;
     this.expandedActTurns = new Map(); // turnIndex -> boolean 手动覆写展开态
+    this.expandedSystemTurns = new Set(); // turnIndex -> boolean 系统自动通知展开态
 
     if (checking()) return;
 
@@ -1598,6 +1599,60 @@ export default class AgentTrace extends View {
                     const actOpen = manualOpen !== null ? manualOpen : turn.status === "running";
                     const goodColor = t.ansi2 || t.done || t.accent;
                     const delColor = t.ansi1 || warnColor;
+                    const isSystemCollapsed =
+                      Boolean(turn.autoCollapse) &&
+                      turn.status !== "running" &&
+                      !this.expandedSystemTurns.has(turn.turnIndex);
+
+                    if (isSystemCollapsed) {
+                      const costText = m.hasCredit
+                        ? `${fmtCredit(m.credit)}分`
+                        : calcNetTok(m) > 0
+                          ? `净${fmtTok(calcNetTok(m))}`
+                          : "";
+                      return h_flex()
+                        .id(`at-turn-sys-${turn.turnIndex}`)
+                        .flex_none()
+                        .px(10)
+                        .py(6)
+                        .gap(6)
+                        .items_center()
+                        .rounded(7)
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.raised)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click((_e, cx) => {
+                          this.expandedSystemTurns.add(turn.turnIndex);
+                          cx.notify();
+                        })
+                        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(`#${turn.turnIndex}`))
+                        .child(
+                          div()
+                            .flex_none()
+                            .px(5)
+                            .py(1)
+                            .rounded(4)
+                            .bg(t.background)
+                            .text_size(10)
+                            .text_color(t.muted)
+                            .child(turn.senderLabel || "系统通知")
+                        )
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(11)
+                            .text_color(t.muted)
+                            .child(turn.userPrompt || "子 Agent 自动通知")
+                        )
+                        .when(Boolean(costText), (r) =>
+                          r.child(div().flex_none().text_size(10.5).text_color(t.dim).child(costText))
+                        )
+                        .child(div().flex_none().text_size(10.5).text_color(t.dim).child("▾ 展开"));
+                    }
 
                     return v_flex()
                       .id(`at-turn-card-${turn.turnIndex}`)
@@ -1625,6 +1680,20 @@ export default class AgentTrace extends View {
                               .text_color(t.dim)
                               .child(`#${turn.turnIndex}`)
                           )
+                          .when(Boolean(turn.senderLabel), (hdr) =>
+                            hdr.child(
+                              div()
+                                .flex_none()
+                                .px(5)
+                                .py(1)
+                                .rounded(4)
+                                .bg(turn.turnKind === "system-notification" ? t.background : alphaBg(t.accent, "24"))
+                                .text_size(10)
+                                .font_semibold()
+                                .text_color(turn.turnKind === "system-notification" ? t.muted : t.accent)
+                                .child(turn.senderLabel)
+                            )
+                          )
                           .child(
                             div()
                               .flex_1()
@@ -1640,6 +1709,21 @@ export default class AgentTrace extends View {
                               .text_size(10.5)
                               .text_color(t.dim)
                               .child(fmtClock(turn.startedAt))
+                          )
+                          .when(Boolean(turn.autoCollapse), (hdr) =>
+                            hdr.child(
+                              div()
+                                .id(`at-turn-sys-collapse-${turn.turnIndex}`)
+                                .flex_none()
+                                .cursor_pointer()
+                                .text_size(10.5)
+                                .text_color(t.dim)
+                                .on_click((_e, cx) => {
+                                  this.expandedSystemTurns.delete(turn.turnIndex);
+                                  cx.notify();
+                                })
+                                .child("▴ 折叠")
+                            )
                           )
                       )
                       // Antigravity 风格轻折叠语义执行轨迹条
