@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { marked } from 'marked';
 import { fetchHerdrTerminalTrace } from '../api/client.js';
+import { UsageRulesModal } from './UsageRulesModal.jsx';
 
 /** 格式化 Token 数量（如 238.1K / 11.1M / 449） */
 function formatTokens(count) {
@@ -69,13 +70,28 @@ function getCacheTone(rate) {
   return 'mid';
 }
 
-/** 判断某一步是否为低缓存命中或单步高积分消耗步骤 */
+/** 计算净新消耗 Token（未命中缓存的新输入 + 输出，输出已含思考 Token 不重复计入） */
+function calcNetTokens(metrics) {
+  if (!metrics) return 0;
+  if (typeof metrics.netTokens === 'number' && Number.isFinite(metrics.netTokens)) {
+    return Math.max(0, metrics.netTokens);
+  }
+  const miss = Number(metrics.cacheMissTokens || 0);
+  const out = Number(metrics.outputTokens || 0);
+  if (miss > 0 || out > 0) return Math.max(0, miss + out);
+  const input = Number(metrics.inputTokens || 0);
+  const hit = Number(metrics.cacheHitTokens || 0);
+  return Math.max(0, Math.max(0, input - hit) + out);
+}
+
+/** 判断某一步是否为低缓存命中或单步高消耗步骤 */
 function isStepSpike(step) {
   const u = step?.usage;
   if (!u) return false;
+  const net = calcNetTokens(u);
   return Boolean(
     (u.cacheHitRate !== null && u.cacheHitRate < 50 && u.inputTokens >= 10_000) ||
-      (u.hasCredit && u.credit >= 5)
+      (u.hasCredit ? u.credit >= 5 : net >= 50_000)
   );
 }
 
@@ -262,14 +278,34 @@ function TraceInspectorModal({ trace, turnIndex, initialStepId = '', modalTitleP
           </div>
         </header>
 
-        {/* 本轮 3 格账单概览 */}
+        {/* 本轮 3 格账单概览（有积分显示积分；无积分自动切为「本轮净新消耗」） */}
         <div className="trace-modal-kpi-bar">
-          <div className="trace-modal-kpi">
-            <span className="trace-modal-kpi-label">本轮总积分</span>
-            <strong className={`trace-modal-kpi-val ${m.credit >= 20 ? 'trace-tone-warn' : ''}`}>
-              {m.hasCredit ? `${formatCredit(m.credit)} 积分` : '—'}
-            </strong>
-          </div>
+          {m.hasCredit ? (
+            <div className="trace-modal-kpi">
+              <span className="trace-modal-kpi-label">本轮总积分</span>
+              <strong className={`trace-modal-kpi-val ${m.credit >= 20 ? 'trace-tone-warn' : ''}`}>
+                {`${formatCredit(m.credit)} 积分`}
+              </strong>
+            </div>
+          ) : (
+            <div
+              className="trace-modal-kpi"
+              title="净新消耗 = 未命中缓存的新输入 + 输出（已含思考 Token），最贴近实际费用/配额消耗"
+            >
+              <span className="trace-modal-kpi-label">本轮净新消耗（未命中+输出）</span>
+              <div className="trace-modal-kpi-row">
+                <strong
+                  className={`trace-modal-kpi-val ${calcNetTokens(m) >= 150_000 ? 'trace-tone-warn' : ''}`}
+                >
+                  {formatTokens(calcNetTokens(m))}
+                </strong>
+                <span className="trace-modal-kpi-sub">
+                  未命中 {formatTokens(m.cacheMissTokens)} · 出 {formatTokens(m.outputTokens)}
+                  {m.thinkingTokens > 0 ? `（含思 ${formatTokens(m.thinkingTokens)}）` : ''}
+                </span>
+              </div>
+            </div>
+          )}
           <div className="trace-modal-kpi">
             <span className="trace-modal-kpi-label">本轮缓存命中</span>
             <div className="trace-modal-kpi-row">
@@ -379,6 +415,13 @@ function TraceInspectorModal({ trace, turnIndex, initialStepId = '', modalTitleP
                           <strong className={`trace-modal-step-cr ${spike ? 'trace-tone-warn' : ''}`}>
                             {formatCredit(u.credit)} 积分
                           </strong>
+                        ) : u && calcNetTokens(u) > 0 ? (
+                          <strong
+                            className={`trace-modal-step-cr ${spike ? 'trace-tone-warn' : ''}`}
+                            title={`净新消耗 = 未命中 ${formatTokens(u.cacheMissTokens)} + 输出 ${formatTokens(u.outputTokens)}`}
+                          >
+                            净 {formatTokens(calcNetTokens(u))}
+                          </strong>
                         ) : null}
                       </div>
                       {sub ? <div className="trace-modal-nav-sub">{sub}</div> : null}
@@ -418,6 +461,13 @@ function TraceInspectorModal({ trace, turnIndex, initialStepId = '', modalTitleP
                           className={`trace-stat-tag ${isStepSpike(activeStep) ? 'trace-stat-tag-warn' : ''}`}
                         >
                           积分 {formatCredit(au.credit)}
+                        </span>
+                      ) : calcNetTokens(au) > 0 ? (
+                        <span
+                          className={`trace-stat-tag ${isStepSpike(activeStep) ? 'trace-stat-tag-warn' : ''}`}
+                          title="净新消耗 = 未命中缓存输入 + 输出（已含思考 Token）"
+                        >
+                          净新 {formatTokens(calcNetTokens(au))}
                         </span>
                       ) : null}
                       {au.cacheHitRate !== null ? (
@@ -833,18 +883,31 @@ function TraceTurnCard({
             >
               积分 <strong>{formatCredit(m.credit)}</strong>
             </span>
+          ) : calcNetTokens(m) > 0 ? (
+            <span
+              className={`trace-card-metric-item ${calcNetTokens(m) >= 150_000 ? 'trace-tone-warn' : ''}`}
+              title={`本轮净新消耗 = 未命中 ${(m.cacheMissTokens || 0).toLocaleString()} + 输出 ${(m.outputTokens || 0).toLocaleString()}${m.thinkingTokens ? `（含思考 ${m.thinkingTokens.toLocaleString()}）` : ''}`}
+            >
+              净新 <strong>{formatTokens(calcNetTokens(m))}</strong>
+              <em>
+                (未命中 {formatTokens(m.cacheMissTokens)} / 出 {formatTokens(m.outputTokens)}
+                {m.thinkingTokens > 0 ? ` · 思 ${formatTokens(m.thinkingTokens)}` : ''})
+              </em>
+            </span>
           ) : null}
 
           {m.totalTokens > 0 ? (
             <span
               className="trace-card-metric-item"
-              title={`输入 ${m.inputTokens.toLocaleString()} / 输出 ${m.outputTokens.toLocaleString()}${m.thinkingTokens ? ` / 思考 ${m.thinkingTokens.toLocaleString()}` : ''}`}
+              title={`总计 ${m.totalTokens.toLocaleString()}（输入 ${m.inputTokens.toLocaleString()} / 命中 ${m.cacheHitTokens.toLocaleString()} / 未命中 ${m.cacheMissTokens.toLocaleString()} / 输出 ${m.outputTokens.toLocaleString()}${m.thinkingTokens ? ` / 思考 ${m.thinkingTokens.toLocaleString()}` : ''}）`}
             >
-              Token <strong>{formatTokens(m.totalTokens)}</strong>
-              <em>
-                (入 {formatTokens(m.inputTokens)} / 出 {formatTokens(m.outputTokens)}
-                {m.thinkingTokens > 0 ? ` / 思 ${formatTokens(m.thinkingTokens)}` : ''})
-              </em>
+              {m.hasCredit ? 'Token' : '总 Token'} <strong>{formatTokens(m.totalTokens)}</strong>
+              {m.hasCredit ? (
+                <em>
+                  (入 {formatTokens(m.inputTokens)} / 出 {formatTokens(m.outputTokens)}
+                  {m.thinkingTokens > 0 ? ` / 思 ${formatTokens(m.thinkingTokens)}` : ''})
+                </em>
+              ) : null}
             </span>
           ) : null}
 
@@ -912,6 +975,7 @@ export function AgentSessionViewer({
   const [activeSubagentId, setActiveSubagentId] = useState('');
   const [maxTurns, setMaxTurns] = useState(40);
   const [inspectorTarget, setInspectorTarget] = useState(null); // { turnIndex, stepId } | null
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
   const [traceState, setTraceState] = useState({
     loading: false,
     available: false,
@@ -1125,9 +1189,9 @@ export function AgentSessionViewer({
     }
   }
 
-  // 全屏时支持按 Esc 退出（若已打开检查器大弹窗，由弹窗优先处理 Esc，不误退全屏）
+  // 全屏时支持按 Esc 退出（若已打开检查器或规则弹窗，由弹窗优先处理 Esc，不误退全屏）
   useEffect(() => {
-    if (!effectiveFullscreen || inspectorTarget !== null) return undefined;
+    if (!effectiveFullscreen || inspectorTarget !== null || rulesModalOpen) return undefined;
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -1140,7 +1204,7 @@ export function AgentSessionViewer({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [effectiveFullscreen, inspectorTarget, onToggleFullscreen]);
+  }, [effectiveFullscreen, inspectorTarget, rulesModalOpen, onToggleFullscreen]);
 
   const effectiveMode = isAgentTerminal && viewMode === 'trace' && traceState.available ? 'trace' : 'raw';
   const combined = traceState.trace?.combinedSummary || null;
@@ -1215,16 +1279,44 @@ export function AgentSessionViewer({
                     </em>
                   ) : null}
                 </span>
+              ) : calcNetTokens(activeSummary) > 0 ? (
+                <span
+                  className="trace-summary-chip trace-summary-chip-credit"
+                  title={
+                    hasSubagentCost
+                      ? `净新消耗（未命中输入+输出）= ${calcNetTokens(activeSummary).toLocaleString()}（未命中 ${(activeSummary.cacheMissTokens || 0).toLocaleString()} + 输出 ${(activeSummary.outputTokens || 0).toLocaleString()}）\n主会话 ${formatTokens(calcNetTokens(combined.main))} + ${combined.subagents.count} 个子 Agent ${formatTokens(calcNetTokens(combined.subagents))}`
+                      : `净新消耗（未命中输入+输出）= ${calcNetTokens(activeSummary).toLocaleString()}\n未命中 ${(activeSummary.cacheMissTokens || 0).toLocaleString()} · 输出 ${(activeSummary.outputTokens || 0).toLocaleString()}${activeSummary.thinkingTokens ? `（含思考 ${activeSummary.thinkingTokens.toLocaleString()}）` : ''} · 缓存命中 ${(activeSummary.cacheHitTokens || 0).toLocaleString()}`
+                  }
+                >
+                  {viewingSubagent ? '子净新' : '净新'}{' '}
+                  <strong>{formatTokens(calcNetTokens(activeSummary))}</strong>
+                  {hasSubagentCost ? (
+                    <em className="trace-summary-split">
+                      主 {formatTokens(calcNetTokens(combined.main))} / 子{' '}
+                      {formatTokens(calcNetTokens(combined.subagents))}
+                    </em>
+                  ) : (
+                    <em className="trace-summary-split">
+                      未命中 {formatTokens(activeSummary.cacheMissTokens)} / 出{' '}
+                      {formatTokens(activeSummary.outputTokens)}
+                    </em>
+                  )}
+                </span>
               ) : null}
               <span
                 className="trace-summary-chip"
                 title={
                   hasSubagentCost
-                    ? `总 Token ${activeSummary.totalTokens.toLocaleString()}（主 ${formatTokens(combined.main.totalTokens)} / 子 ${formatTokens(combined.subagents.totalTokens)}）`
-                    : `累计输入 ${(activeSummary.inputTokens || 0).toLocaleString()} · 输出 ${(activeSummary.outputTokens || 0).toLocaleString()}${activeSummary.thinkingTokens ? ` · 思考 ${activeSummary.thinkingTokens.toLocaleString()}` : ''}`
+                    ? `总 Token ${activeSummary.totalTokens.toLocaleString()}（主 ${formatTokens(combined.main.totalTokens)} / 子 ${formatTokens(combined.subagents.totalTokens)}）\n输入 ${(activeSummary.inputTokens || 0).toLocaleString()} · 命中 ${(activeSummary.cacheHitTokens || 0).toLocaleString()} · 未命中 ${(activeSummary.cacheMissTokens || 0).toLocaleString()} · 输出 ${(activeSummary.outputTokens || 0).toLocaleString()}${activeSummary.thinkingTokens ? `（含思考 ${activeSummary.thinkingTokens.toLocaleString()}）` : ''}`
+                    : `累计输入 ${(activeSummary.inputTokens || 0).toLocaleString()} · 命中 ${(activeSummary.cacheHitTokens || 0).toLocaleString()} · 未命中 ${(activeSummary.cacheMissTokens || 0).toLocaleString()} · 输出 ${(activeSummary.outputTokens || 0).toLocaleString()}${activeSummary.thinkingTokens ? ` · 思考 ${activeSummary.thinkingTokens.toLocaleString()}` : ''}`
                 }
               >
                 累计 <strong>{formatTokens(activeSummary.totalTokens)}</strong> tok
+                {!activeSummary.hasCredit && hasSubagentCost ? (
+                  <em className="trace-summary-split">
+                    主 {formatTokens(combined.main.totalTokens)} / 子 {formatTokens(combined.subagents.totalTokens)}
+                  </em>
+                ) : null}
               </span>
               {activeSummary.cacheHitRate !== null && activeSummary.cacheHitRate !== undefined ? (
                 <span
@@ -1275,6 +1367,14 @@ export function AgentSessionViewer({
           ) : null}
           <button
             type="button"
+            className="trace-fullscreen-btn"
+            onClick={() => setRulesModalOpen(true)}
+            title="查看 Token 计费公式、272K 翻倍红线与上下文传递规则"
+          >
+            📘 计费规则
+          </button>
+          <button
+            type="button"
             className={
               effectiveFullscreen
                 ? 'trace-fullscreen-btn trace-fullscreen-btn-active'
@@ -1303,11 +1403,17 @@ export function AgentSessionViewer({
             <span className="trace-subagent-pill-name">主会话</span>
             {combined?.main?.hasCredit ? (
               <span className="trace-subagent-pill-meta">{formatCredit(combined.main.credit)}分</span>
+            ) : combined?.main && calcNetTokens(combined.main) > 0 ? (
+              <span className="trace-subagent-pill-meta">净 {formatTokens(calcNetTokens(combined.main))}</span>
             ) : null}
           </button>
 
           {subagents.map((sa, idx) => {
             const isSelected = activeSubagentId === sa.subagentId;
+            const saNet = calcNetTokens(sa.summary);
+            const saCostHint = sa.summary?.hasCredit
+              ? `${formatCredit(sa.summary.credit)} 积分`
+              : `净新 ${formatTokens(saNet)}（未命中 ${formatTokens(sa.summary?.cacheMissTokens)} / 出 ${formatTokens(sa.summary?.outputTokens)}）· 总 ${formatTokens(sa.summary?.totalTokens)} tok`;
             return (
               <button
                 key={sa.subagentId}
@@ -1322,7 +1428,7 @@ export function AgentSessionViewer({
                       : 'trace-subagent-pill'
                 }
                 onClick={() => handleSelectSubagentView(sa)}
-                title={`@${sa.agentName} (${sa.subagentId})\n${sa.description}\n模型：${sa.model || '未知'} · ${sa.stepCount} 步 · ${sa.toolCallCount} 工具 · ${formatCredit(sa.summary.credit)} 积分\n点击切入查看其思考链路，并锁定底部输入框向它续聊`}
+                title={`@${sa.agentName} (${sa.subagentId})\n${sa.description}\n模型：${sa.model || '未知'} · ${sa.stepCount} 步 · ${sa.toolCallCount} 工具 · ${saCostHint}\n点击切入查看其思考链路，并锁定底部输入框向它续聊`}
               >
                 {sa.status === 'running' ? (
                   <span className="trace-live-dot" />
@@ -1338,6 +1444,8 @@ export function AgentSessionViewer({
                 ) : null}
                 {sa.summary.hasCredit ? (
                   <span className="trace-subagent-pill-meta">{formatCredit(sa.summary.credit)}分</span>
+                ) : saNet > 0 ? (
+                  <span className="trace-subagent-pill-meta">净 {formatTokens(saNet)}</span>
                 ) : null}
               </button>
             );
@@ -1454,6 +1562,7 @@ export function AgentSessionViewer({
           {terminalOutput || emptyRawPlaceholder}
         </pre>
       )}
+      <UsageRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
     </div>
   );
 }

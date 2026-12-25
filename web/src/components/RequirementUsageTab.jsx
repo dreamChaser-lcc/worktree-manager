@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { fetchRequirementUsageSummary } from '../api/client.js';
+import { UsageRulesModal } from './UsageRulesModal.jsx';
 
 function formatTokens(count) {
   const n = Number(count || 0);
@@ -40,6 +41,27 @@ function getCacheTone(rate) {
   return 'mid';
 }
 
+function calcNetTokens(metrics) {
+  if (!metrics) return 0;
+  if (typeof metrics.netTokens === 'number' && Number.isFinite(metrics.netTokens)) {
+    return Math.max(0, metrics.netTokens);
+  }
+  const miss = Number(metrics.cacheMissTokens || 0);
+  const out = Number(metrics.outputTokens || 0);
+  if (miss > 0 || out > 0) return Math.max(0, miss + out);
+  const input = Number(metrics.inputTokens || 0);
+  const hit = Number(metrics.cacheHitTokens || 0);
+  return Math.max(0, Math.max(0, input - hit) + out);
+}
+
+function formatProviderLabel(provider) {
+  const key = String(provider || '').toLowerCase();
+  if (key === 'codex') return 'Codex';
+  if (key === 'codebuddy') return 'CodeBuddy';
+  if (key === 'claude') return 'Claude';
+  return '';
+}
+
 /**
  * 单需求内联第 4 个子 Tab：消耗统计（按需点击获取，绝不自动轮询扫描）。
  * 展示该需求工作区及全部关联项目 worktree 下所有会话（含历史接力与子 Agent）的：
@@ -54,6 +76,7 @@ export function RequirementUsageTab({ requirementItem }) {
   const [data, setData] = useState(null);
   const [expandedSessions, setExpandedSessions] = useState(() => new Set());
   const [dirsExpanded, setDirsExpanded] = useState(false);
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
 
   // 切换需求时自动重置，保持「点击获取才扫描」的按需体验
   useEffect(() => {
@@ -130,8 +153,16 @@ export function RequirementUsageTab({ requirementItem }) {
             >
               📊 获取统计
             </button>
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={() => setRulesModalOpen(true)}
+            >
+              📘 计费与上下文规则
+            </button>
           </div>
         </div>
+        <UsageRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
       </div>
     );
   }
@@ -157,6 +188,11 @@ export function RequirementUsageTab({ requirementItem }) {
   const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
   const scannedDirs = Array.isArray(data?.scannedDirectories) ? data.scannedDirectories : [];
   const cacheTone = getCacheTone(total.cacheHitRate);
+  const totalNetTokens = calcNetTokens(total);
+  const mainNetTokens = calcNetTokens(mainPart);
+  const subNetTokens = calcNetTokens(subPart);
+  const hasSubagentsInSummary = Number(summary?.subagentCount || 0) > 0;
+  const nonCreditSessionCount = sessions.filter((s) => !s?.total?.hasCredit).length;
 
   return (
     <div className="usage-tab-root">
@@ -178,14 +214,24 @@ export function RequirementUsageTab({ requirementItem }) {
             </button>
           ) : null}
         </div>
-        <button
-          type="button"
-          className="button-secondary usage-refresh-btn"
-          onClick={handleFetchUsage}
-          disabled={loading}
-        >
-          {loading ? '统计中…' : '🔄 重新获取'}
-        </button>
+        <div className="usage-toolbar-actions">
+          <button
+            type="button"
+            className="button-secondary usage-rules-trigger-btn"
+            onClick={() => setRulesModalOpen(true)}
+            title="查看 Token 计费公式、272K 翻倍红线、单价表与上下文传递机制"
+          >
+            📘 计费与上下文规则
+          </button>
+          <button
+            type="button"
+            className="button-secondary usage-refresh-btn"
+            onClick={handleFetchUsage}
+            disabled={loading}
+          >
+            {loading ? '统计中…' : '🔄 重新获取'}
+          </button>
+        </div>
       </div>
 
       {dirsExpanded && scannedDirs.length > 0 ? (
@@ -206,30 +252,64 @@ export function RequirementUsageTab({ requirementItem }) {
         <div className="usage-idle-card">
           <div className="usage-idle-title">未检测到本地会话记录</div>
           <p className="usage-idle-desc">
-            当前需求关联的工作目录下尚未找到 CodeBuddy 或 Claude Code 的本地 JSONL 会话日志。
+            当前需求关联的工作目录下尚未找到 CodeBuddy、Codex CLI 或 Claude Code 的本地 JSONL 会话日志。
           </p>
         </div>
       ) : (
         <>
-          {/* 1. 顶部 KPI 总览 */}
+          {/* 1. 顶部 KPI 总览（有积分展示总积分；无积分自动切为「净新消耗 + 主/子总 Token」） */}
           <div className="usage-kpi-grid">
-            <div className="usage-kpi-card">
-              <span className="usage-kpi-label">需求总积分</span>
-              <strong className="usage-kpi-value usage-kpi-accent">
-                {total.hasCredit ? formatCredit(total.credit) : '—'}
-              </strong>
-              <span className="usage-kpi-sub">
-                主会话 {formatCredit(mainPart.credit)} · 子 Agent {formatCredit(subPart.credit)}
-              </span>
-            </div>
+            {total.hasCredit ? (
+              <div className="usage-kpi-card">
+                <span className="usage-kpi-label">需求总积分</span>
+                <strong className="usage-kpi-value usage-kpi-accent">
+                  {formatCredit(total.credit)}
+                </strong>
+                <span className="usage-kpi-sub">
+                  主会话 {formatCredit(mainPart.credit)} · 子 Agent {formatCredit(subPart.credit)}
+                  {nonCreditSessionCount > 0 ? ` · 另有 ${nonCreditSessionCount} 个无积分会话` : ''}
+                </span>
+              </div>
+            ) : (
+              <div
+                className="usage-kpi-card"
+                title="净新消耗 = 未命中缓存的新输入 + 输出（已含思考 Token），最贴近实际 API 费用/配额消耗"
+              >
+                <span className="usage-kpi-label">净新消耗（未命中+输出）</span>
+                <strong className="usage-kpi-value usage-kpi-accent">
+                  {formatTokens(totalNetTokens)}
+                </strong>
+                <span className="usage-kpi-sub">
+                  未命中 {formatTokens(total.cacheMissTokens)} · 出 {formatTokens(total.outputTokens)}
+                  {total.thinkingTokens > 0 ? `（含思 ${formatTokens(total.thinkingTokens)}）` : ''}
+                </span>
+                {hasSubagentsInSummary ? (
+                  <span className="usage-kpi-sub">
+                    主会话 {formatTokens(mainNetTokens)} · 子 Agent {formatTokens(subNetTokens)}
+                  </span>
+                ) : null}
+              </div>
+            )}
 
             <div className="usage-kpi-card">
-              <span className="usage-kpi-label">累计 Token</span>
+              <span className="usage-kpi-label">累计总 Token</span>
               <strong className="usage-kpi-value">{formatTokens(total.totalTokens)}</strong>
-              <span className="usage-kpi-sub">
-                入 {formatTokens(total.inputTokens)} · 出 {formatTokens(total.outputTokens)}
-                {total.thinkingTokens > 0 ? ` · 思 ${formatTokens(total.thinkingTokens)}` : ''}
-              </span>
+              {!total.hasCredit && hasSubagentsInSummary ? (
+                <>
+                  <span className="usage-kpi-sub">
+                    主会话 {formatTokens(mainPart.totalTokens)} · 子 Agent {formatTokens(subPart.totalTokens)}
+                  </span>
+                  <span className="usage-kpi-sub">
+                    入 {formatTokens(total.inputTokens)} · 出 {formatTokens(total.outputTokens)}
+                  </span>
+                </>
+              ) : (
+                <span className="usage-kpi-sub">
+                  {total.hasCredit ? `净新 ${formatTokens(totalNetTokens)} · ` : ''}
+                  入 {formatTokens(total.inputTokens)} · 出 {formatTokens(total.outputTokens)}
+                  {total.thinkingTokens > 0 ? `（含思 ${formatTokens(total.thinkingTokens)}）` : ''}
+                </span>
+              )}
             </div>
 
             <div className="usage-kpi-card">
@@ -273,15 +353,22 @@ export function RequirementUsageTab({ requirementItem }) {
                 <thead>
                   <tr>
                     <th>模型</th>
-                    <th>积分（占比）</th>
-                    <th>累计 Token（入 / 出 / 思）</th>
+                    <th>{total.hasCredit ? '积分（占比）' : '净新消耗（占比）'}</th>
+                    <th>累计 Token（未命中 / 命中 / 出）</th>
                     <th>缓存命中</th>
                     <th>调用次数（主 / 子）</th>
                   </tr>
                 </thead>
                 <tbody>
                   {models.map((m) => {
-                    const sharePct = m.hasCredit ? m.creditSharePercent : m.tokenSharePercent;
+                    const mNet = calcNetTokens(m);
+                    const sharePct = total.hasCredit
+                      ? m.hasCredit
+                        ? m.creditSharePercent
+                        : m.tokenSharePercent
+                      : typeof m.netTokenSharePercent === 'number'
+                        ? m.netTokenSharePercent
+                        : m.tokenSharePercent;
                     const mTone = getCacheTone(m.cacheHitRate);
                     return (
                       <tr key={m.modelId || m.model}>
@@ -291,7 +378,11 @@ export function RequirementUsageTab({ requirementItem }) {
                         <td>
                           <div className="usage-share-cell">
                             <span className="usage-num-strong">
-                              {m.hasCredit ? `${formatCredit(m.credit)} 分` : '—'}
+                              {total.hasCredit
+                                ? m.hasCredit
+                                  ? `${formatCredit(m.credit)} 分`
+                                  : `净新 ${formatTokens(mNet)}`
+                                : formatTokens(mNet)}
                             </span>
                             <span className="usage-share-pct">{sharePct}%</span>
                             <span className="usage-share-track">
@@ -301,17 +392,22 @@ export function RequirementUsageTab({ requirementItem }) {
                               />
                             </span>
                           </div>
-                          {m.hasCredit && (m.mainCredit > 0 || m.subagentCredit > 0) ? (
+                          {total.hasCredit && m.hasCredit && (m.mainCredit > 0 || m.subagentCredit > 0) ? (
                             <div className="usage-cell-sub">
                               主 {formatCredit(m.mainCredit)} / 子 {formatCredit(m.subagentCredit)}
+                            </div>
+                          ) : !m.hasCredit && (m.mainNetTokens > 0 || m.subagentNetTokens > 0) ? (
+                            <div className="usage-cell-sub">
+                              主 {formatTokens(m.mainNetTokens)} / 子 {formatTokens(m.subagentNetTokens)}
                             </div>
                           ) : null}
                         </td>
                         <td>
                           <div className="usage-num-strong">{formatTokens(m.totalTokens)}</div>
                           <div className="usage-cell-sub">
-                            入 {formatTokens(m.inputTokens)} · 出 {formatTokens(m.outputTokens)}
-                            {m.thinkingTokens > 0 ? ` · 思 ${formatTokens(m.thinkingTokens)}` : ''}
+                            未命中 {formatTokens(m.cacheMissTokens)} · 命中 {formatTokens(m.cacheHitTokens)} · 出{' '}
+                            {formatTokens(m.outputTokens)}
+                            {m.thinkingTokens > 0 ? `（思 ${formatTokens(m.thinkingTokens)}）` : ''}
                           </div>
                         </td>
                         <td>
@@ -362,10 +458,17 @@ export function RequirementUsageTab({ requirementItem }) {
                             outputTokens: sess.main.outputTokens || 0,
                             thinkingTokens: sess.main.thinkingTokens || 0,
                             totalTokens: sess.main.totalTokens || 0,
+                            cacheHitTokens: sess.main.cacheHitTokens || 0,
+                            cacheMissTokens: sess.main.cacheMissTokens || 0,
                             cacheHitRate: sess.main.cacheHitRate
                           }
                         ]
                       : [];
+                const sessProviderLabel = formatProviderLabel(sess.provider);
+                const sessTotalNet = calcNetTokens(sess.total);
+                const sessMainNet = calcNetTokens(sess.main);
+                const sessSubNet = calcNetTokens(sess.subagentsSummary);
+                const sessHasCredit = Boolean(sess.total?.hasCredit);
                 const expandBtnLabel = (() => {
                   const parts = [];
                   if (mainRowItems.length > 1) parts.push(`主会话 ${mainRowItems.length} 模型`);
@@ -379,6 +482,11 @@ export function RequirementUsageTab({ requirementItem }) {
                     <div className="usage-session-head">
                       <div className="usage-session-title-row">
                         <span className="usage-session-project">{sess.projectLabel}</span>
+                        {sessProviderLabel ? (
+                          <span className={`usage-provider-badge usage-provider-${String(sess.provider || '').toLowerCase()}`}>
+                            {sessProviderLabel}
+                          </span>
+                        ) : null}
                         <span className="usage-session-title" title={sess.title}>
                           {sess.title || sess.sessionId.slice(0, 8)}
                         </span>
@@ -398,7 +506,7 @@ export function RequirementUsageTab({ requirementItem }) {
 
                     <div className="usage-session-foot">
                       <div className="usage-session-metrics">
-                        {sess.total?.hasCredit ? (
+                        {sessHasCredit ? (
                           <span className="usage-metric-chip usage-metric-chip-accent">
                             合计 <strong>{formatCredit(sess.total.credit)}</strong> 积分
                             {hasSubs ? (
@@ -408,20 +516,35 @@ export function RequirementUsageTab({ requirementItem }) {
                               </em>
                             ) : null}
                           </span>
-                        ) : null}
+                        ) : (
+                          <span
+                            className="usage-metric-chip usage-metric-chip-accent"
+                            title="净新消耗 = 未命中缓存输入 + 输出（已含思考 Token）"
+                          >
+                            净新 <strong>{formatTokens(sessTotalNet)}</strong>
+                            <em>
+                              （未命中 {formatTokens(sess.total?.cacheMissTokens)} / 出{' '}
+                              {formatTokens(sess.total?.outputTokens)}
+                              {sess.total?.thinkingTokens > 0
+                                ? ` · 思 ${formatTokens(sess.total.thinkingTokens)}`
+                                : ''}
+                              {hasSubs ? ` · 主 ${formatTokens(sessMainNet)} / 子 ${formatTokens(sessSubNet)}` : ''}）
+                            </em>
+                          </span>
+                        )}
                         <span className="usage-metric-chip">
-                          Token <strong>{formatTokens(sess.total?.totalTokens)}</strong>
+                          总 Token <strong>{formatTokens(sess.total?.totalTokens)}</strong>
                           <em>
-                            （入 {formatTokens(sess.total?.inputTokens)} / 出{' '}
-                            {formatTokens(sess.total?.outputTokens)}
-                            {sess.total?.thinkingTokens > 0
-                              ? ` / 思 ${formatTokens(sess.total.thinkingTokens)}`
-                              : ''}
-                            ）
+                            {!sessHasCredit && hasSubs
+                              ? `（主 ${formatTokens(sess.main?.totalTokens)} / 子 ${formatTokens(sess.subagentsSummary?.totalTokens)}）`
+                              : `（入 ${formatTokens(sess.total?.inputTokens)} / 出 ${formatTokens(sess.total?.outputTokens)}${sess.total?.thinkingTokens > 0 ? ` / 思 ${formatTokens(sess.total.thinkingTokens)}` : ''}）`}
                           </em>
                         </span>
                         {sess.total?.cacheHitRate !== null && sess.total?.cacheHitRate !== undefined ? (
-                          <span className="usage-metric-chip">
+                          <span
+                            className="usage-metric-chip"
+                            title={`缓存命中 ${formatTokens(sess.total?.cacheHitTokens)} / 未命中 ${formatTokens(sess.total?.cacheMissTokens)}`}
+                          >
                             缓存{' '}
                             <strong className={`trace-tone-${sTone}`}>{sess.total.cacheHitRate}%</strong>
                           </span>
@@ -450,8 +573,8 @@ export function RequirementUsageTab({ requirementItem }) {
                             <tr>
                               <th>角色 / 来源</th>
                               <th>使用模型</th>
-                              <th>积分</th>
-                              <th>Token（入 / 出 / 思）</th>
+                              <th>{sessHasCredit ? '积分' : '净新消耗（未命中 / 出）'}</th>
+                              <th>总 Token（命中 / 未命中 / 出）</th>
                               <th>缓存命中</th>
                               <th>轮数 / 请求</th>
                             </tr>
@@ -459,6 +582,7 @@ export function RequirementUsageTab({ requirementItem }) {
                           <tbody>
                             {mainRowItems.map((mm, idx) => {
                               const mmTone = getCacheTone(mm.cacheHitRate);
+                              const mmNet = calcNetTokens(mm);
                               return (
                                 <tr key={`main-${mm.modelId || mm.model}-${idx}`} className="usage-main-detail-row">
                                   <td>
@@ -468,15 +592,25 @@ export function RequirementUsageTab({ requirementItem }) {
                                     <span className="usage-model-name">{mm.model || '—'}</span>
                                   </td>
                                   <td>
-                                    <span className="usage-num-strong">
-                                      {mm.hasCredit ? `${formatCredit(mm.credit)} 分` : '—'}
-                                    </span>
+                                    {sessHasCredit ? (
+                                      <span className="usage-num-strong">
+                                        {mm.hasCredit ? `${formatCredit(mm.credit)} 分` : `净新 ${formatTokens(mmNet)}`}
+                                      </span>
+                                    ) : (
+                                      <>
+                                        <span className="usage-num-strong">{formatTokens(mmNet)}</span>
+                                        <span className="usage-cell-sub-inline">
+                                          （未命中 {formatTokens(mm.cacheMissTokens)} / 出 {formatTokens(mm.outputTokens)}
+                                          {mm.thinkingTokens > 0 ? ` · 思 ${formatTokens(mm.thinkingTokens)}` : ''}）
+                                        </span>
+                                      </>
+                                    )}
                                   </td>
                                   <td>
                                     <span className="usage-num-strong">{formatTokens(mm.totalTokens)}</span>
                                     <span className="usage-cell-sub-inline">
-                                      （入 {formatTokens(mm.inputTokens)} / 出 {formatTokens(mm.outputTokens)}
-                                      {mm.thinkingTokens > 0 ? ` / 思 ${formatTokens(mm.thinkingTokens)}` : ''}）
+                                      （命中 {formatTokens(mm.cacheHitTokens)} / 未命中 {formatTokens(mm.cacheMissTokens)} / 出{' '}
+                                      {formatTokens(mm.outputTokens)}）
                                     </span>
                                   </td>
                                   <td>
@@ -496,6 +630,7 @@ export function RequirementUsageTab({ requirementItem }) {
                             })}
                             {(sess.subagents || []).map((sa) => {
                               const saTone = getCacheTone(sa.cacheHitRate);
+                              const saNet = calcNetTokens(sa);
                               return (
                                 <tr key={sa.subagentId}>
                                   <td>
@@ -508,15 +643,25 @@ export function RequirementUsageTab({ requirementItem }) {
                                     </span>
                                   </td>
                                   <td>
-                                    <span className="usage-num-strong">
-                                      {sa.hasCredit ? `${formatCredit(sa.credit)} 分` : '—'}
-                                    </span>
+                                    {sessHasCredit ? (
+                                      <span className="usage-num-strong">
+                                        {sa.hasCredit ? `${formatCredit(sa.credit)} 分` : `净新 ${formatTokens(saNet)}`}
+                                      </span>
+                                    ) : (
+                                      <>
+                                        <span className="usage-num-strong">{formatTokens(saNet)}</span>
+                                        <span className="usage-cell-sub-inline">
+                                          （未命中 {formatTokens(sa.cacheMissTokens)} / 出 {formatTokens(sa.outputTokens)}
+                                          {sa.thinkingTokens > 0 ? ` · 思 ${formatTokens(sa.thinkingTokens)}` : ''}）
+                                        </span>
+                                      </>
+                                    )}
                                   </td>
                                   <td>
                                     <span className="usage-num-strong">{formatTokens(sa.totalTokens)}</span>
                                     <span className="usage-cell-sub-inline">
-                                      （入 {formatTokens(sa.inputTokens)} / 出 {formatTokens(sa.outputTokens)}
-                                      {sa.thinkingTokens > 0 ? ` / 思 ${formatTokens(sa.thinkingTokens)}` : ''}）
+                                      （命中 {formatTokens(sa.cacheHitTokens)} / 未命中 {formatTokens(sa.cacheMissTokens)} / 出{' '}
+                                      {formatTokens(sa.outputTokens)}）
                                     </span>
                                   </td>
                                   <td>
@@ -543,6 +688,7 @@ export function RequirementUsageTab({ requirementItem }) {
           </section>
         </>
       )}
+      <UsageRulesModal open={rulesModalOpen} onClose={() => setRulesModalOpen(false)} />
     </div>
   );
 }

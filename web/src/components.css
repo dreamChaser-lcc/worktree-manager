@@ -5927,6 +5927,10 @@ body {
 
 .usage-idle-actions {
   margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .usage-toolbar {
@@ -5994,7 +5998,8 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.usage-refresh-btn {
+.usage-refresh-btn,
+.usage-rules-trigger-btn {
   height: 28px;
   padding: 0 10px;
   font-size: 12px;
@@ -6194,6 +6199,23 @@ body {
   font-weight: 600;
 }
 
+.usage-provider-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.usage-provider-codex {
+  border-color: var(--color-success-border);
+  background-color: var(--color-success-subtle);
+  color: var(--color-success);
+}
+
 .usage-session-title {
   font-size: var(--font-size-sm);
   font-weight: 600;
@@ -6368,4 +6390,190 @@ body {
   outline: none;
   border-color: var(--color-accent);
   background-color: var(--color-surface);
+}
+
+/* 计费公式与上下文规则说明弹窗 */
+.usage-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.usage-rules-dialog {
+  width: min(880px, 94vw);
+  max-height: 88vh;
+}
+
+.usage-rules-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.usage-rules-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.usage-rules-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.usage-rules-heading {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  font-weight: 700;
+  color: var(--color-text);
+}
+
+.usage-rules-tag {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-success-border);
+  background-color: var(--color-success-subtle);
+  color: var(--color-success);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.usage-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.usage-rules-card {
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background-color: var(--color-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.usage-rules-card-title {
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  color: var(--color-accent);
+}
+
+.usage-rules-text {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.65;
+  color: var(--color-text-secondary);
+}
+
+.usage-rules-text strong,
+.usage-rules-hint strong,
+.usage-rules-tips strong {
+  color: var(--color-text);
+}
+
+.usage-rules-text code,
+.usage-rules-hint code,
+.usage-rules-list code,
+.usage-rules-tips code {
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface-sunken);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.usage-rules-formula-box {
+  padding: 10px 14px;
+  border: 1px solid var(--color-accent-border);
+  border-radius: var(--radius);
+  background-color: var(--color-accent-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.usage-rules-formula-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.usage-rules-formula-label {
+  flex-shrink: 0;
+  min-width: 78px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--color-accent-strong);
+}
+
+.usage-rules-formula-code {
+  flex: 1 1 360px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--color-text);
+}
+
+.usage-rules-hint {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--color-text-muted);
+}
+
+.usage-rules-alert {
+  padding: 12px 14px;
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+  background-color: var(--color-warning-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.usage-rules-alert-title {
+  font-size: var(--font-size-xs);
+  font-weight: 700;
+  color: var(--color-warning);
+}
+
+.usage-rules-list,
+.usage-rules-tips {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--color-text-secondary);
+}
+
+.usage-rules-alert-foot {
+  margin: 2px 0 0;
+  padding-top: 6px;
+  border-top: 1px dashed var(--color-warning-border);
+  font-size: var(--font-size-xs);
+  line-height: 1.6;
+  color: var(--color-text);
+}
+
+.usage-rules-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-rules-high-tier strong {
+  color: var(--color-warning);
 }
