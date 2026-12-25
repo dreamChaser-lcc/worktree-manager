@@ -5199,6 +5199,59 @@ body {
   flex-shrink: 0;
 }
 
+.mr-preset-chip.is-opened:not(.is-active) {
+  border-color: var(--color-success-border);
+  background-color: var(--color-success-subtle);
+  color: var(--color-success);
+}
+
+.mr-preset-opened-mark {
+  margin-right: 4px;
+  font-weight: 700;
+}
+
+.mr-opened-hint {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-success-border);
+  background-color: var(--color-success-subtle);
+  color: var(--color-success);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mr-dialog-actions {
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mr-keep-open-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mr-keep-open-toggle input[type='checkbox'] {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--color-accent);
+  cursor: pointer;
+}
+
+.mr-dialog-action-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .mr-target-select-row {
   display: flex;
   align-items: center;

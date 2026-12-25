@@ -70,6 +70,8 @@ export default function MergeRequestDialog({ panel, onClose }) {
   const [errorText, setErrorText] = useState(null);
   const [editingPresets, setEditingPresets] = useState(false);
   const [newPresetInput, setNewPresetInput] = useState('');
+  const [keepOpenAfterOpen, setKeepOpenAfterOpen] = useState(false);
+  const [openedTargets, setOpenedTargets] = useState([]);
 
   useEffect(() => {
     if (!panel) {
@@ -84,6 +86,8 @@ export default function MergeRequestDialog({ panel, onClose }) {
     setErrorText(null);
     setEditingPresets(false);
     setNewPresetInput('');
+    setKeepOpenAfterOpen(false);
+    setOpenedTargets([]);
   }, [panel]);
 
   const combinedBranchOptions = useMemo(() => {
@@ -194,6 +198,11 @@ export default function MergeRequestDialog({ panel, onClose }) {
       return;
     }
     window.open(mergeRequestUrl, '_blank', 'noopener');
+    if (keepOpenAfterOpen) {
+      setErrorText(null);
+      setOpenedTargets((prev) => (prev.includes(targetBranch) ? prev : [...prev, targetBranch]));
+      return;
+    }
     onClose();
   }
 
@@ -227,16 +236,19 @@ export default function MergeRequestDialog({ panel, onClose }) {
                   <div className="mr-preset-chips">
                     {presetBranches.map((branch) => {
                       const isActive = targetBranch === branch;
+                      const isOpened = openedTargets.includes(branch);
                       return (
                         <span
                           key={branch}
-                          className={`mr-preset-chip ${isActive ? 'is-active' : ''}`}
+                          className={`mr-preset-chip ${isActive ? 'is-active' : ''} ${isOpened ? 'is-opened' : ''}`}
                         >
                           <button
                             type="button"
                             className="mr-preset-chip-btn"
+                            title={isOpened ? `本次已打开 ${branch} 的 MR 创建页` : undefined}
                             onClick={() => setTargetBranch(branch)}
                           >
+                            {isOpened ? <span className="mr-preset-opened-mark">✓</span> : null}
                             {branch}
                           </button>
                           {editingPresets ? (
@@ -328,23 +340,45 @@ export default function MergeRequestDialog({ panel, onClose }) {
                 {targetBranch ? buildMergeRequestTitle(panel.sourceBranch, targetBranch) : '—'}
               </span>
             </div>
+            {openedTargets.length > 0 ? (
+              <div className="mr-opened-hint">
+                已打开 MR：{openedTargets.join('、')}，可继续切换下一个目标分支
+              </div>
+            ) : null}
             {errorText ? <div className="alert-error">{errorText}</div> : null}
           </>
         )}
-        <div className="herdr-confirm-actions">
-          <button type="button" className="button-secondary" onClick={onClose}>
-            取消
-          </button>
+        <div className="herdr-confirm-actions mr-dialog-actions">
           {!missingWebUrl && !unsupported ? (
-            <button
-              type="button"
-              className="button-primary"
-              disabled={!targetBranch}
-              onClick={handleConfirmMergeRequest}
+            <label
+              className="mr-keep-open-toggle"
+              title="开启后点击「打开 GitLab 创建页」不会关闭本弹窗，方便连续向多个目标分支提 MR"
             >
-              打开 GitLab 创建页
+              <input
+                type="checkbox"
+                checked={keepOpenAfterOpen}
+                onChange={(e) => setKeepOpenAfterOpen(e.target.checked)}
+              />
+              <span>提完不关闭弹窗</span>
+            </label>
+          ) : (
+            <span />
+          )}
+          <div className="mr-dialog-action-btns">
+            <button type="button" className="button-secondary" onClick={onClose}>
+              {openedTargets.length > 0 ? '关闭' : '取消'}
             </button>
-          ) : null}
+            {!missingWebUrl && !unsupported ? (
+              <button
+                type="button"
+                className="button-primary"
+                disabled={!targetBranch}
+                onClick={handleConfirmMergeRequest}
+              >
+                打开 GitLab 创建页
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
     </div>
