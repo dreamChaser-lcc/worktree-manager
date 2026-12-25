@@ -2,6 +2,16 @@
 
 本文件记录技术层面的变更。面向使用者的版本说明见 `VERSION.md`。
 
+## 0.5.10 - 2026-12-23
+
+### 变更
+
+- **`references/cross-cutting.md`、`references/phases.md`、`references/bug-fix.md`、`skills/flowkit/SKILL.md`**：
+  - 新增跨 CLI 子 Agent 工具映射约定：CodeBuddy / Claude Code 使用 `Agent` + `resume`，Codex CLI 显式调用 `spawn_agent` 创建对应角色并使用 `followup_task`（或 `send_message`）复用原实例，确保 Codex 下也能正常开启并复用 4 个子代理。
+- **`agents/flowkit-analyst.md`、`references/knowledge.md`**：
+  - 明确 Flowkit 共享知识库（`knowledge/`，唯一读写沉淀位置）与业务仓库自带参考文档（如 `.docs/llm-knowledge/`，严格只读、按需可选参考 `meta.yaml` / `overview.md`）的职责边界，并写死冲突优先级：`当前 worktree 真实源码 > Flowkit 共享知识库 > 仓库自带参考文档`。
+- **同步文档**：更新 `USAGE.md`、`VERSION.md` 与两处 `plugin.json`。
+
 ## 0.5.9 - 2026-12-22
 
 ### 变更

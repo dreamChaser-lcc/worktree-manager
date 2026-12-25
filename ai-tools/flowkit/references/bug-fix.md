@@ -41,7 +41,7 @@
    - **选项 ②：派独立 `flowkit-tester`（`docs-only`）更新本轮核心自测要点与 `self-test.json`（不开浏览器）**；
    - **选项 ③：派独立 `flowkit-tester`（`with-browser`）更新自测卡片并打开浏览器（`Playwright MCP` / `ego`）实测本轮修复**（选此项时顺带确认浏览器工具与环境/账号）。
 3. **执行测试角色（选 ② 或 ③ 时）**：
-   - 派出 `flowkit-tester` 子 agent（场景 `bug`，指定当前第 N 轮；**同主会话内若此前已开过 `flowkit-tester` 或 `flowkit-implementer`，须按 `references/cross-cutting.md` §6 传 `resume` 复用原实例，不重复新开**），在独立上下文中合并更新 `self-test.json`（去重入口与账号、追加第 N 轮 `checklists`）并在 `mode=with-browser` 下执行浏览器回归（H5 须开启 CDP 移动端模拟；**默认不生成截图省 Token**，仅当用户确认开启或遇报错/接口返回异常需定责留证时才选择性截 1~2 张关键图存需求工作区 `.wtm-screenshots/roundN-xxx.png` 并用 `![说明](路径)` 嵌入文档，严禁存到 `C:/Users/.../ego-shots/`）；
+   - 派出 `flowkit-tester` 子 agent（场景 `bug`，指定当前第 N 轮；CodeBuddy/Claude 用 `Agent` + `resume`，**Codex 显式调用 `spawn_agent` 创建、`followup_task` 复用**；同主会话内若此前已开过同角色实例，须按 `references/cross-cutting.md` §6 复用原实例，不重复新开），在独立上下文中合并更新 `self-test.json`（去重入口与账号、追加第 N 轮 `checklists`）并在 `mode=with-browser` 下执行浏览器回归（H5 须开启 CDP 移动端模拟；**默认不生成截图省 Token**，仅当用户确认开启或遇报错/接口返回异常需定责留证时才选择性截 1~2 张关键图存需求工作区 `.wtm-screenshots/roundN-xxx.png` 并用 `![说明](路径)` 嵌入文档，严禁存到 `C:/Users/.../ego-shots/`）；
    - 测试完成后汇报结果，用户确认接受后执行 `fix-close <任务ID> --confirm`。用户不接受则回 `fixing` 返工。
 
 ## 5. 收尾沉淀与 TAPD

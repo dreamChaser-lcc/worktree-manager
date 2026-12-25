@@ -26,7 +26,7 @@ enabled: true
 ## 步骤
 
 1. 读插件目录下 `references/cross-cutting.md` 与 `references/phases.md`（P1/P2 小节）；若有 Figma 链接再读 `references/figma.md`（**无需读取** `verification.md`、`self-test.md`、`bug-fix.md`）。
-2. 读已确认的项目画像（`knowledge/profiles/<项目名>.md`）、`knowledge/INDEX.md` 中相关类别的 `lessons/`，以及项目内的规则文件。**若目标仓库自带分层知识库（如 `.docs/llm-knowledge/overview.md`）**，采用渐进式按需读取：先读 `overview.md` 定位涉及的业务域，再按需读取对应域的 `meta.yaml`、域文档与历史踩坑（不整库盲读），并以源码实际实现为准。
+2. 读已确认的 Flowkit 共享知识库项目画像（`knowledge/profiles/<项目名>.md`）、`knowledge/INDEX.md` 中相关类别的 `lessons/`，以及项目内的规则文件。**若目标仓库自带参考文档目录（如 `.docs/llm-knowledge/`）**，仅作为**只读、按需可选**参考：先看 `meta.yaml` 或 `overview.md` 索引，仅在命中当前需求业务域时按需读取对应域文档（不整库盲扫、不强求必读、严禁写入）；如与源码或 Flowkit 共享知识库不一致，优先级严格遵循 **当前 worktree 真实源码 > Flowkit 共享知识库（`knowledge/`） > 仓库自带参考文档**。
 3. 有 Figma 链接时读取对应节点关键规格（尺寸、间距、颜色、状态）。
 4. 读接口文档；无鉴权接口可直接请求核对实际响应字段名、大小写和嵌套结构。**若需求涉及接口新增或变更**，按 `templates/apidoc.md` 同步起草精简增量版 `apidoc.md`（顶部必保留原始接口文档在线链接；【修改】老接口只列变更字段表不重抄存量老字段、【新增】写全量、【前端不改】只在总表留一行；填入每个接口的前端 API 封装文件路径与实测核对状态；严禁混入后端猜测的前端 UI/交互建议）。纯样式/文案需求不生成 `apidoc.md`。
 5. 在项目 worktree 中深度检索现有实现：路由、页面、组件、状态管理、接口封装、样式与同类功能；梳理可复用部分，以及改动共用组件/函数可能影响的其他页面。

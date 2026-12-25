@@ -49,6 +49,9 @@
 ## 6. 同会话子 Agent 单实例复用铁律（强制）
 
 - **单角色单实例**：在同一次主会话内，`flowkit-analyst`、`flowkit-implementer`、`flowkit-reviewer`、`flowkit-tester` 四个角色**每个角色默认只新建 1 个实例**。
+- **跨 CLI 子 Agent 派发与复用工具映射（强制）**：
+  - **CodeBuddy / Claude Code**：首次新建调用 `Agent` 工具；同会话复用传入 `resume: "<该角色已有的 Agent ID>"`；
+  - **Codex CLI**：显式调用 `spawn_agent` 创建对应角色子代理（`flowkit-analyst` / `flowkit-implementer` / `flowkit-reviewer` / `flowkit-tester`，已部署于 `~/.codex/agents/`）；同会话后续续聊/返工/复审/复测必须调用 `followup_task`（或向运行中实例 `send_message`）复用原实例，**严禁因工具名不同而退回主会话自己干重活**。
 - **记住并强制 `resume` 复用**：首次派发任一角色后，主 agent 必须记住其返回末尾的 `[Agent ID: agent-xxx]`。后续同一次主会话内，无论需求调整、代码重构、局部返工、二轮/多轮复审、缺陷续修还是复测，**凡是调用已开过的角色，必须传入 `resume: "<该角色已有的 Agent ID>"` 复用原实例续聊**，严禁不传 `resume` 重复新建同角色子 agent（避免丢失上下文与重复读仓库浪费 Token）。
 - **允许新建的仅三种例外**：① 旧实例上下文接近上限或 `resume` 调用报错；② 用户明确要求“新开一个子 Agent 独立重做/盲审”；③ 切换到了全新主会话（CodeBuddy 禁止跨主会话 `resume` 旧主会话的 `agent-xxx`，新主会话首次用某角色时正常新建 1 次，之后仍按单实例复用）。
 - **响应平台定向/复用提示**：收到 `[定向续聊子 Agent: ... | Agent ID: agent-xxx]` 或 `[本会话已有子 Agent 映射 ...]` 时，必须严格按给出的 `Agent ID` 传 `resume` 复用。

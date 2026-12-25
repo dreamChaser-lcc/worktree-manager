@@ -16,6 +16,7 @@
 - 跨项目的集群域名映射、本地 hosts 规律与登录态注入规则写进 `verify-env.md`；
 - 跨项目通用的技术坑与经验写进 `lessons/<类别>.md`。
 - **敏感凭据（密码 / Token / Cookie）红线**：不得静默写入；仅在用户明确同意后才可写入项目画像或 `self-test.json`；一次性验证码不收录。
+- **与业务仓库自带参考文档（如 `.docs/llm-knowledge/`）的边界**：本目录（`knowledge/`）是 Flowkit 唯一的可读写共享知识库，所有收尾经验与画像均只沉淀于此；部分业务仓库内若自带历史参考文档（如 `.docs/llm-knowledge/`），仅限 `flowkit-analyst` 在 P1 调研时**只读、按需可选**参考（先看 `meta.yaml` / `overview.md` 索引，命中当前需求业务域才读，严禁写入），冲突优先级严格遵循 **真实源码 > Flowkit 共享知识库（`knowledge/`） > 仓库自带参考文档**。
 
 ## P1 怎么读与确认项目画像
 

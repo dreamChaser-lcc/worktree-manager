@@ -1,5 +1,14 @@
 # 版本记录
 
+## 0.5.10
+
+2026-12-23。
+
+- **跨 CLI 子 Agent 派发与复用工具映射（原生支持 Codex CLI 多代理协同）**：
+  - 在 `references/cross-cutting.md`、`references/phases.md`、`references/bug-fix.md` 与 `skills/flowkit/SKILL.md` 中补齐 Codex CLI 工具映射：明确在 Codex CLI 下显式调用 **`spawn_agent`** 派发 `flowkit-analyst` / `flowkit-implementer` / `flowkit-reviewer` / `flowkit-tester`（对应 `~/.codex/agents/flowkit-*.toml`），同会话复用调用 **`followup_task`**（运行中用 `send_message`），避免 Codex 因工具名差异退回主会话直做。
+- **理清 Flowkit 共享知识库与仓库自带参考文档的边界与优先级**：
+  - 在 `agents/flowkit-analyst.md` 与 `references/knowledge.md` 中明确：`flowkit-records/knowledge/` 是唯一可读写的 Flowkit 共享知识库；业务仓库内的 `.docs/llm-knowledge/` 仅作为只读、按需可选参考文档（先查 `meta.yaml` / `overview.md` 索引，命中当前需求业务域再读，不强求必读也不写入），优先级固定为 **`真实源码 > Flowkit 共享知识库 > 仓库自带参考文档`**。
+
 ## 0.5.9
 
 2026-12-22。
